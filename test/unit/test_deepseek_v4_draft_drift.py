@@ -9,6 +9,12 @@ changes what the draft step must compute and is caught only here. The digests ar
 the source text (no SGLang module is imported). When one fails: read the SGLang change
 next to the stand-in named below, update it if a routed draft step is affected, then
 put the new digest here in the same commit.
+
+Listed are definitions in the files of this model family and of the DSpark draft
+(``srt/speculative/dspark_components/``, ``srt/kernel_plugins/nvidia/dspark_binding.py``).
+A definition on a launch's path in a file that other models use as well -- the
+embedding the first launch reads -- is not listed: its source changes with those
+models. The package's README names those (Files, Tests).
 """
 
 import ast
@@ -93,22 +99,6 @@ PINNED = {
         "266a2f6017fc2199",
         "draft_stage's FFN (the t1 experts' launches at 6 rows)",
     ),
-    ("srt/layers/vocab_parallel_embedding.py", "VocabParallelEmbedding.forward"): (
-        "b7510b7dd22a5391",
-        "draft_embed.EmbedLaunch (the shard's rows summed over the TP ranks; "
-        "input_scattered keeps SGLang's)",
-    ),
-    (
-        "srt/layers/vocab_parallel_embedding.py",
-        "VocabParallelEmbedding._embed_local_shard",
-    ): (
-        "1de35029e137adf9",
-        "draft_embed's masked load (ids outside the shard read as zeros)",
-    ),
-    ("srt/layers/vocab_parallel_embedding.py", "get_masked_input_and_mask"): (
-        "cbadf8eabb7f2214",
-        "draft_embed.shard_of (refuses padding / added vocab)",
-    ),
     # SGLang #53221: the NPU's returns moved behind `_model_ops`, which is None off
     # NPU; what a HIP server runs is unchanged
     ("srt/models/deepseek_v4_mhc.py", "post"): (
@@ -153,10 +143,6 @@ PINNED = {
         "7dfe7879946a6b2f",
         "draft_markov: a step's bias (the previous token's row through markov_w2, on "
         "the rank's shard)",
-    ),
-    ("srt/models/deepseek_v4_dspark.py", "DSparkV4MarkovHead.project_bias"): (
-        "518d30c08a386d80",
-        "draft_markov: a step's bias (the projection step_bias calls)",
     ),
     ("srt/models/deepseek_v4_dspark.py", "DSparkV4MarkovHead.get_prev_embeddings"): (
         "92556be513843d8d",

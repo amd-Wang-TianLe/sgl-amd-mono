@@ -402,12 +402,49 @@ Tests:
   layer -- its code path, the layout of its tensors, held to a layer recorded on a server -- leaves the model to the
   one-launch layer. `test_deepseek_v4_forward_drift.py` and `test_deepseek_v4_draft_drift.py`: the source digests of the
   SGLang methods the launches stand in for, at one SGLang commit -- on a CPU, what notices that SGLang changed the
-  arithmetic a launch computes after. A digest is of a listed definition's own source: a helper it calls is held where
-  it is listed itself (not all are yet), a name that SGLang binds by assignment on a launch's path -- five: two
-  aliases of the compressors' step, three methods the HIP backend borrows -- is held to the expression it is bound
-  to, and the operators of other files (`sglang/kernels/ops/...`,
-  `aiter.fused_moe`) are not listed -- a change there shows on a GPU alone, in a kernel test whose reference is that
-  operator or in the first-step check. `test_deepseek_v4_span_host.py`, `test_deepseek_v4_span_stack.py`,
+  arithmetic a launch computes after. A digest is of a listed definition's own source; a helper it calls is held
+  where it is listed itself, and a name that SGLang binds by assignment on a launch's path -- five: two aliases of
+  the compressors' step, three methods the HIP backend borrows -- is held to the expression it is bound to. Listed
+  are definitions in the files of this model family: `sglang/srt/models/deepseek_*.py`,
+  `sglang/srt/models/deepseek_common/`, `sglang/srt/layers/attention/dsv4/` and `deepseek_v4_backend_hip_radix.py`,
+  the DSpark draft's files (`sglang/srt/speculative/dspark_components/`,
+  `sglang/srt/kernel_plugins/nvidia/dspark_binding.py`), and two files under `sglang/srt/layers/` that this family
+  alone imports (`moe/hash_topk.py`, `mori_gemm_ar.py`). Definitions on the same paths in files that other models use
+  as well are not listed: their source changes with those models, and a digest there would fail on an edit that
+  leaves this model's arithmetic as it was. At the pinned commit they are:
+
+  - The router of a gate-routed layer, in `srt/layers/moe/topk.py`. `TopK.forward_cuda` is the entry: it resolves
+    the step's routing inputs, takes the output format from the experts' runner and hands the logits to
+    `select_experts`. The rule is `biased_topk_jit_kernel_impl`, which `select_experts` calls: AITER's `topk_gating`
+    with sqrtsoftplus scores, the correction bias, the renormalisation and the routed scale. `_post_process_topk_ids`
+    then maps the picks to physical experts (an identity on this server) and adds the shared expert's slot
+    (`fused_append_shared_experts`). The helpers of this file that `HashTopK.forward` calls are with them.
+  - `srt/layers/rocm_linear_utils.py`: `rocm_dsv3_router_split_k`, the split-K router that `forward_gate` asks first
+    (it returns None while `gate.rocm_router_max_tokens` is -1, which it is for this model), and
+    `aiter_dsv3_router_gemm`, the gate's GEMM.
+  - `srt/layers/moe/fused_moe_triton/layer.py`: `FusedMoE.forward` and `FusedMoE.forward_impl`, the experts' entry,
+    the dispatch, the quantisation method's `apply`, the combine and the all-reduce; under them `Fp8MoEMethod.apply`,
+    `MoeRunner.run`, `AiterRunnerCore.run` and SGLang's wrapper of `aiter.fused_moe`.
+  - `srt/layers/linear.py` and `srt/layers/quantization/`: the linear layers' `forward` and their quantisation
+    methods' `apply` (`Fp8LinearMethod`, `UnquantizedLinearMethod`, `aiter_w8a8_block_fp8_linear`), which is every
+    projection a launch computes.
+  - `srt/layers/vocab_parallel_embedding.py`: `VocabParallelEmbedding.forward`, `_embed_local_shard` and
+    `get_masked_input_and_mask`, the embedding the draft's first launch reads.
+  - `sglang/kernels/ops/`: the operators themselves (the compress with its norm, RoPE and store, the fused Q / K
+    store, the FP4 indexer's query and K write, the hash top-k, the shared expert's append, the draft's norm, RoPE,
+    sparse attention and ring store, the Markov sampling step), and three small-batch kernels that SGLang asks at
+    every layer and that decline for this model: `moe/smallm_router_gfx950` (`glm_moe_topk_output`),
+    `moe/smallm_moe_gfx950` (`smallm_moe_supported`), `gemm/smallm_fp8_blockscale_gfx950`
+    (`try_smallm_fp8_bs_linear`).
+  - `srt/eplb/expert_location_dispatch.py`: the mapping of the picked experts to physical ones, an identity while the
+    server sets no dispatch algorithm; a server that sets one, an initial placement or redundant experts keeps the
+    one-launch layer ([Which server runs the span launches](#which-server-runs-the-span-launches)).
+
+  A change in one of these shows on a GPU alone: in a kernel test whose reference is that operator, in the first-step
+  checks ([What each first-step check compares](#what-each-first-step-check-compares)) and in the serving test's
+  `TestMonokernelCheck`. The list is read again against SGLang's source whenever the pinned commit moves.
+
+  `test_deepseek_v4_span_host.py`, `test_deepseek_v4_span_stack.py`,
   `test_deepseek_v4_span_bindings.py`, `test_deepseek_v4_span_fault.py` and `test_deepseek_v4_cross_layer_stack.py`: the
   spans the tree assembles, built, prepared and bound with the launch replaced by a recorder, and the tensors their
   `prepare` uses against the guard's table (they need FlyDSL and AITER to import, nothing is compiled).

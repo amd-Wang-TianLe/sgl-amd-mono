@@ -13,6 +13,13 @@ fails on any change of one of these methods, a comment included. When it does:
 read the SGLang change next to what is named below, update the launch or the glue
 if a routed verify step is affected, then put the new digest here in the same
 commit.
+
+Listed are definitions in the files of this model family: ``srt/models/deepseek_*``,
+``srt/models/deepseek_common/``, ``srt/layers/attention/dsv4/`` and the HIP backend's
+file, and two files that this family alone imports (``srt/layers/moe/hash_topk.py``,
+``srt/layers/mori_gemm_ar.py``). A definition on a launch's path in a file that other
+models use as well is not listed: its source changes with those models. The package's
+README names those (Files, Tests).
 """
 
 import ast
@@ -118,9 +125,12 @@ PINNED = {
         "b55e30234e41f588",
         "the post launch's router",
     ),
-    ("srt/layers/moe/fused_moe_triton/layer.py", "FusedMoE.forward"): (
-        "269cd7d728aac744",
-        "the post launch's experts",
+    ("srt/layers/moe/hash_topk.py", "HashTopK.forward"): (
+        "1e614ea78363163d",
+        "the post launch's router on a layer routed by the token id: what the hash "
+        "top-k is handed (tid2eid, the shared expert's slots, the routed scale, the "
+        "scoring function), the weights in float32 on HIP, the scale on the output, "
+        "the shared expert's slot after the picks",
     ),
     (
         "srt/layers/attention/dsv4/compressor_v2.py",
@@ -215,11 +225,6 @@ PINNED = {
     ("srt/models/deepseek_v2.py", "MoEGate.forward"): (
         "10552163574a1320",
         "the post launch's router logits (the draft's FFN as well)",
-    ),
-    ("srt/layers/moe/fused_moe_triton/layer.py", "FusedMoE.forward_impl"): (
-        "1b69f365b5e1d6c0",
-        "the post launch's experts: the dispatch, the quant method's apply, the "
-        "combine and the all-reduce (the draft's FFN as well)",
     ),
     ("srt/models/deepseek_v2.py", "DeepseekV2MoE._finalize_normal_output"): (
         "7ae90642edbc60f0",
