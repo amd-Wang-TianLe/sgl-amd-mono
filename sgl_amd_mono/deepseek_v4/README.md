@@ -423,14 +423,14 @@ Tests:
     (it returns None while `gate.rocm_router_max_tokens` is -1, which it is for this model), and
     `aiter_dsv3_router_gemm`, the gate's GEMM.
   - `srt/layers/moe/fused_moe_triton/layer.py`: `FusedMoE.forward` and `FusedMoE.forward_impl`, the experts' entry,
-    the dispatch, the quantisation method's `apply`, the combine and the all-reduce; under them `Fp8MoEMethod.apply`,
+    the dispatch, the quantisation method's `apply` and the combine; under them `Fp8MoEMethod.apply`,
     `MoeRunner.run`, `AiterRunnerCore.run`, the standard dispatcher's `dispatch` and `combine`
     (`srt/layers/moe/token_dispatcher/standard.py`) and SGLang's wrapper of `aiter.fused_moe`. After them the ranks'
     sum, `post_experts_all_reduce` (`srt/layers/moe/utils.py`), which the pinned `_finalize_normal_output` calls.
   - `srt/layers/linear.py`, `srt/layers/quantization/` and `srt/layers/layernorm.py`: the linear layers' `forward`
     and their quantisation methods' `apply` (`Fp8LinearMethod`, `UnquantizedLinearMethod`,
-    `aiter_w8a8_block_fp8_linear`), which is every projection a launch computes, and `RMSNorm.forward_aiter`, the
-    norms of the draft's stages.
+    `aiter_w8a8_block_fp8_linear`), which is every projection a launch computes through a linear layer, and
+    `RMSNorm.forward_aiter`, the norms of the draft's stages.
   - `srt/layers/vocab_parallel_embedding.py`: `VocabParallelEmbedding.forward`, `_embed_local_shard` and
     `get_masked_input_and_mask`, the embedding the draft's first launch reads.
   - `sglang/kernels/ops/`: the operators themselves (the compress with its norm, RoPE and store, the fused Q / K
