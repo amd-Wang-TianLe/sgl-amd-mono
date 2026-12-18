@@ -210,7 +210,7 @@ PINNED = {
     ("srt/models/deepseek_common/amd/deepseek_v2_hip_moe.py", "router_max_tokens"): (
         "78753b1643cd44ec",
         "the post launch's router: the rows up to which forward_gate's split-K "
-        "router applies",
+        "router applies (the draft's FFN as well)",
     ),
     ("srt/models/deepseek_v2.py", "MoEGate.forward"): (
         "10552163574a1320",
@@ -263,7 +263,9 @@ def test_what_a_launch_stands_in_for_has_not_drifted(file, name):
 
 # Names that SGLang binds by assignment on the launches' paths: the digest of a definition
 # does not see such a name pointed at another function. (file, class, name) -> (the
-# expression it is bound to, where a routed step reaches it)
+# expression it is bound to, where a routed step reaches it). Held: the assignment in the
+# class body. Not seen: the name assigned again outside the class body, a subclass that
+# overrides it, the text of the method it names (a digest's part, where one is pinned)
 BOUND = {
     (
         "srt/layers/attention/dsv4/compressor_v2.py",

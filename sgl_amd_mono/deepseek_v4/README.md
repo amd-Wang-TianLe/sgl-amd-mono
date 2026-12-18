@@ -402,7 +402,9 @@ Tests:
   one-launch layer. `test_deepseek_v4_forward_drift.py` and `test_deepseek_v4_draft_drift.py`: the source digests of the
   SGLang methods the launches stand in for, at one SGLang commit -- on a CPU, what notices that SGLang changed the
   arithmetic a launch computes after. A digest is of a listed definition's own source: a helper it calls is held where
-  it is listed itself (not all are yet), and the operators of other files (`sglang/kernels/ops/...`,
+  it is listed itself (not all are yet), a name that SGLang binds by assignment on a launch's path -- five: two
+  aliases of the compressors' step, three methods the HIP backend borrows -- is held to the expression it is bound
+  to, and the operators of other files (`sglang/kernels/ops/...`,
   `aiter.fused_moe`) are not listed -- a change there shows on a GPU alone, in a kernel test whose reference is that
   operator or in the first-step check. `test_deepseek_v4_span_host.py`, `test_deepseek_v4_span_stack.py`,
   `test_deepseek_v4_span_bindings.py`, `test_deepseek_v4_span_fault.py` and `test_deepseek_v4_cross_layer_stack.py`: the
