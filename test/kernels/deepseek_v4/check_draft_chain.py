@@ -371,6 +371,9 @@ def bound(name: str):
 
 # "a step in every value" (boundary.unfused_x's derivation) is this file's step size
 assert bound("boundary.unfused_x.rel") == STEP16
+# the embedding is held bit for bit (``same``), which is what the draft spec declares of it
+# (a max_abs bound of zero)
+assert bound("embed.x4.max_abs") == 0.0
 
 
 # ---------------------------------------------------------------- a draft made here
