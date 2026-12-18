@@ -82,6 +82,7 @@ group the vote is made over.
 | speculative decoding | DSpark at 7 tokens a request: a draft block of 6 and the anchor |
 | serving mode | no PD disaggregation: the span launches have not run on a server whose KV and compressor state the mori transfer handed over (not validated; no need of the kernels). Such a server keeps the one-launch layer |
 | the MoE's rows | not moved between the ranks: no attention DP, no MoE all-to-all backend |
+| the experts' placement | the checkpoint's, as the server publishes it: no expert dispatch algorithm (`--ep-dispatch-algorithm`, which SGLang sets itself for an initial placement), no initial placement but the trivial one (`--init-expert-location`), no redundant experts (`--ep-num-redundant-experts`). The `post` launch's router picks among the checkpoint's experts and the launches read no expert location; no server with placed experts was validated. Such a server keeps the one-launch layer |
 | the MoE | aiter's (`SGLANG_USE_AITER=1`), a routed MoE with the shared expert fused into the experts (`--enforce-shared-experts-fusion`), on its shuffled MXFP4 weights |
 | SGLang's compress | not the online c128 compress (`SGLANG_OPT_USE_ONLINE_COMPRESS` with `SGLANG_EXPERIMENTAL_ONLINE_C128_MTP`), which keeps the c128 layers' state where a `pre` does not write it |
 | every decoder layer's code path | SGLang's plain TP layer as `test/e2e/deepseek_v4_server.py` runs it: the unified FP8 KV cache with the fused store, the FP4 indexer on a CSA layer, wq_a and wkv fused, the query's heads normed, the q LoRA quant with float32 scales, the mHC post and pre fused, wo_b summed over the attention's TP group, a decode that hands wo_a its MXFP8 output (`layer_state.blockers`, `layer_state.moe_blockers`) |
@@ -90,11 +91,11 @@ group the vote is made over.
 
 A DSpark server that is not this one builds the one-launch layer and says why at INFO (`the verify steps run the
 one-launch layer (...)`: the condition, and for a model's the layers it holds for). What the launcher and the load
-refuse is the spec's, the same for both forwards. Three conditions are read through an accessor of SGLang's, and
-where the accessor does not answer the condition does not pass: the attention DP size, the MoE all-to-all backend, a
-layer's compress state ring's write pad. Such a server keeps the one-launch layer. The other conditions read
-attributes of SGLang's modules; an attribute a module does not have is read as that option being absent, and
-`test/unit/test_contract.py` holds SGLang's source to each name.
+refuse is the spec's, the same for both forwards. Four conditions are read through an accessor of SGLang's, and
+where the accessor does not answer the condition does not pass: the attention DP size, the MoE all-to-all backend,
+the experts' placement, a layer's compress state ring's write pad. Such a server keeps the one-launch layer. The
+other conditions read attributes of SGLang's modules; an attribute a module does not have is read as that option
+being absent, and `test/unit/test_contract.py` holds SGLang's source to each name.
 
 Every variable the serving recipe sets and every one the spec's `Requirements.env` names is accounted for
 (`test/unit/test_deepseek_v4_routing.py`: `ENVIRONMENT`): the launcher refuses a server on which a required one

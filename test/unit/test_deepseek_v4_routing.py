@@ -3,8 +3,9 @@
 The spec routes a plain decode step, or with DSpark one request's verify step, to one
 launch a layer (``gfx950/runner.py``). One server runs its verify steps in the span
 launches of ``layer_launch.py`` instead: DSpark at 7 tokens a request on SGLang's plain
-TP layers and aiter's MoE, with the shared expert fused into the experts
-(``layer_launch.serves``). Every other server starts, refuses and builds as it did
+TP layers and aiter's MoE, with the shared expert fused into the experts and the
+experts where the checkpoint has them (``layer_launch.serves``). Every other server
+starts, refuses and builds as it did
 before ``layer_launch.py``, and ``CASES`` says what that is, server by server: what
 the launcher refuses, the steps SGLang routes, the runner the build makes.
 
@@ -70,6 +71,9 @@ class Server:
     load_format: str = "auto"
     a2a: bool = False  # a MoE all-to-all backend
     fused: bool = True  # the shared expert fused into the experts
+    # (argument, value) of where the experts are, over SGLang's defaults: what the
+    # server is given (SGLang resolves what it publishes from it: ``_published``)
+    placement: tuple = ()
     env: tuple = ()  # (name, value or None) over the recipe's environment
     # what the spec does
     refused: tuple = ()  # the launcher's reasons
@@ -115,6 +119,26 @@ CASES = [
     ),
     dspark(7, "a MoE all-to-all backend", a2a=True, steps=ONE),
     dspark(7, "the shared expert not fused", fused=False, steps=ONE),
+    # the experts placed: SGLang hands its router's picks to its experts through
+    # their placement, which the span launches do not read
+    dspark(
+        7,
+        "an expert dispatch algorithm",
+        placement=(("ep_dispatch_algorithm", "dynamic"),),
+        steps=ONE,
+    ),
+    dspark(
+        7,
+        "an initial expert placement",
+        placement=(("init_expert_location", "placement.json"),),
+        steps=ONE,
+    ),
+    dspark(
+        7,
+        "redundant experts",
+        placement=(("ep_num_redundant_experts", 2),),
+        steps=ONE,
+    ),
     dspark(7, "SGLang's own MoE", env=(("SGLANG_USE_AITER", "0"),), steps=ONE),
     dspark(
         7,
@@ -155,6 +179,35 @@ ONE_LAUNCH = [c for c in CASES if c.steps and not c.refused and c not in SPANS]
 
 def _id(case):
     return case.name
+
+
+# where SGLang's experts are by its defaults, as a server publishes it (``exec.moe``):
+# no dispatch algorithm, the trivial placement, no redundant experts
+TRIVIAL = {
+    "ep_dispatch_algorithm": None,
+    "init_expert_location": "trivial",
+    "ep_num_redundant_experts": 0,
+}
+
+
+def _published(given=(), a2a=False):
+    """Where SGLang's experts are as a server publishes it that was given ``given``
+    over SGLang's defaults: SGLang's own resolution of the arguments
+    (``handle_eplb_and_dispatch``), run on a stand-in of them."""
+    from sglang.srt.arg_groups.model_override_base import resolved_view
+    from sglang.srt.arg_groups.parallel_hook import handle_eplb_and_dispatch
+
+    args = NS(
+        **TRIVIAL,
+        enable_eplb=False,
+        expert_distribution_recorder_mode=None,
+        moe_a2a_backend="mori" if a2a else "none",
+    )
+    for name, value in given:
+        setattr(args, name, value)
+    handle_eplb_and_dispatch(args)
+    view = resolved_view(args)
+    return {name: getattr(view, name) for name in TRIVIAL}
 
 
 class Runner:
@@ -275,6 +328,9 @@ def server(monkeypatch):
         monkeypatch.setattr(rc, "get_spec", lambda: spec)
         monkeypatch.setattr(rc, "get_parallel", lambda: parallel)
         monkeypatch.setattr(rc, "get_disagg", lambda: NS(disaggregation_mode=case.pd))
+        placed = _published(case.placement, case.a2a) if case.placement else TRIVIAL
+        published = NS(moe=NS(**placed))
+        monkeypatch.setattr(rc, "get_exec", lambda: published)
         try:
             import sglang.srt.layers.moe as moe
 
@@ -381,6 +437,20 @@ def test_the_one_server_builds_the_span_launches(server, monkeypatch, case):
     assert case.steps == ONE and case.refused == ()
 
 
+# the span launches' reasons of a server whose experts are placed
+DISPATCH = (
+    "the expert dispatch algorithm '{}': SGLang maps its router's picks through the "
+    "experts' placement"
+)
+LOCATION = (
+    "an initial expert placement (init_expert_location) other than the trivial one"
+)
+REDUNDANT = (
+    "redundant experts (ep_num_redundant_experts {}): more experts than the checkpoint "
+    "has"
+)
+
+
 @pytest.mark.skipif(ll is None, reason="a tree before the span launches")
 def test_serves_says_why_a_server_keeps_the_one_launch_layer(server):
     said = {}
@@ -404,11 +474,69 @@ def test_serves_says_why_a_server_keeps_the_one_launch_layer(server):
     assert why.startswith("the online c128 compress (SGLANG_OPT_USE_ONLINE_COMPRESS")
     (why,) = said["DSpark, 7 tokens a request, SGLang's own MoE"][1]
     assert why.startswith("not aiter's MoE")
+    assert said["DSpark, 7 tokens a request, an expert dispatch algorithm"][1] == [
+        DISPATCH.format("dynamic")
+    ]
+    # SGLang set the algorithm itself for the placement the server was given
+    assert said["DSpark, 7 tokens a request, an initial expert placement"][1] == [
+        DISPATCH.format("dynamic"),
+        LOCATION,
+    ]
+    assert said["DSpark, 7 tokens a request, redundant experts"][1] == [
+        REDUNDANT.format(2)
+    ]
+
+
+@pytest.mark.skipif(ll is None, reason="a tree before the span launches")
+def test_each_setting_of_the_experts_placement_keeps_the_one_launch_layer(
+    server, monkeypatch
+):
+    """Where SGLang's experts are is read as the server publishes it -- SGLang's own
+    resolution, not what the server was given: each of the three settings alone
+    keeps the one-launch layer, and a server given a placement alone is declined for
+    the dispatch algorithm SGLang set for it as well."""
+    import sglang.srt.runtime_context as rc
+
+    (case,) = SPANS
+    server(case)
+    assert ll.serves(_model(case), PRO) == (True, [])
+    # the stand-in's defaults are SGLang's, and the names the decision reads
+    assert tuple(TRIVIAL) == ll.PLACEMENT and _published() == TRIVIAL
+
+    def said(**placed):
+        published = NS(moe=NS(**{**TRIVIAL, **placed}))
+        monkeypatch.setattr(rc, "get_exec", lambda: published)
+        ok, why = ll.serves(_model(case), PRO)
+        assert ok is False
+        return why
+
+    for algorithm in ("static", "dynamic", "fake", "lp"):
+        assert said(ep_dispatch_algorithm=algorithm) == [DISPATCH.format(algorithm)]
+    assert said(init_expert_location="placement.json") == [LOCATION]
+    assert said(init_expert_location=None) == [LOCATION]
+    assert said(ep_num_redundant_experts=2) == [REDUNDANT.format(2)]
+    assert said(ep_num_redundant_experts=None) == [REDUNDANT.format(None)]
+    # a server given a placement alone: SGLang publishes a dispatch algorithm with it
+    given = (("init_expert_location", "placement.json"),)
+    placed = _published(given)
+    assert placed == {
+        **TRIVIAL,
+        "init_expert_location": "placement.json",
+        "ep_dispatch_algorithm": "dynamic",
+    }
+    assert said(**placed) == [DISPATCH.format("dynamic"), LOCATION]
+    # ... and one given redundant experts alone publishes no algorithm
+    placed = _published((("ep_num_redundant_experts", 2),))
+    assert placed == {**TRIVIAL, "ep_num_redundant_experts": 2}
+    assert said(**placed) == [REDUNDANT.format(2)]
+    # the trivial placement again: the span launches
+    monkeypatch.setattr(rc, "get_exec", lambda: NS(moe=NS(**TRIVIAL)))
+    assert ll.serves(_model(case), PRO) == (True, [])
 
 
 @pytest.mark.skipif(ll is None, reason="a tree before the span launches")
 def test_a_server_condition_that_cannot_be_read_does_not_pass(server, monkeypatch):
-    """The two conditions of the server that are read through an accessor: where
+    """The three conditions of the server that are read through an accessor: where
     SGLang does not say which the server has, it keeps the one-launch layer."""
     import sglang.srt.layers.moe as moe
     import sglang.srt.runtime_context as rc
@@ -421,6 +549,31 @@ def test_a_server_condition_that_cannot_be_read_does_not_pass(server, monkeypatc
     assert ll.serves(_model(case), PRO) == (
         False,
         ["the attention DP size cannot be read"],
+    )
+    server(case)
+    assert ll.serves(_model(case), PRO) == (True, [])
+    # a configuration without its MoE's settings, or without one of the three that
+    # say where the experts are
+    for name in (None, *TRIVIAL):
+        left = {n: v for n, v in TRIVIAL.items() if n != name}
+        published = NS(moe=NS(**left)) if name else NS()
+        monkeypatch.setattr(rc, "get_exec", lambda published=published: published)
+        assert ll.serves(_model(case), PRO) == (
+            False,
+            ["the experts' placement cannot be read"],
+        )
+
+    # ... and one that is not published at all, as SGLang's accessor says it
+    def unpublished():
+        raise ValueError("config namespace 'exec' not published")
+
+    monkeypatch.setattr(rc, "get_exec", unpublished)
+    assert ll.serves(_model(case), PRO) == (
+        False,
+        [
+            "the server's configuration cannot be read: ValueError: config namespace "
+            "'exec' not published"
+        ],
     )
     server(case)
     assert ll.serves(_model(case), PRO) == (True, [])

@@ -289,11 +289,16 @@ SGLANG_READS = {
         '"tp_size"',
         '"tp_group"',
     ),
-    # what a server's configuration says of its steps (server_blockers)
+    # what a server's configuration says of its steps and of where its experts are
+    # (server_blockers)
     "srt/arg_groups/fields/*.py": (
         "speculative_algorithm",
         "speculative_num_draft_tokens",
         "disaggregation_mode",
+        '"exec.moe"',
+        "ep_dispatch_algorithm",
+        "init_expert_location",
+        "ep_num_redundant_experts",
     ),
     "srt/environ.py": (
         "envs",
@@ -358,14 +363,28 @@ def decode_graphs() -> bool:
 
 # -- which server runs the span launches ------------------------------------------------
 
+# where SGLang's experts are, as its published configuration says it (exec.moe): the
+# dispatch algorithm, the initial placement, the redundant experts
+PLACEMENT = (
+    "ep_dispatch_algorithm",
+    "init_expert_location",
+    "ep_num_redundant_experts",
+)
+
 
 def server_blockers() -> list[str]:
     """Why this server's steps do not run the span launches, from its configuration
     as every rank reads it ([] where they do). The launches are built for DSpark
     verify steps of one request's 7 rows, and stand in for SGLang's plain TP layer
-    on aiter's MoE. Any other server runs the one-launch layer of ``spec.py``."""
+    on aiter's MoE, with no placement of the experts. Any other server runs the
+    one-launch layer of ``spec.py``."""
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_exec,
+        get_parallel,
+        get_spec,
+    )
 
     spec = get_spec()
     if spec.speculative_algorithm is None:
@@ -403,6 +422,35 @@ def server_blockers() -> list[str]:
         else:
             if not get_moe_a2a_backend().is_none():
                 reasons.append("a MoE all-to-all backend moves the rows")
+    # The post launch's router is in the kernel: it picks among the checkpoint's
+    # experts and reads their weights at those ids, and the launches read no expert
+    # location. SGLang's router hands its picks to its experts through one wherever
+    # a dispatch algorithm is set (ExpertLocationDispatchInfo.init_new), and SGLang
+    # sets one itself for an initial placement that is not the trivial one;
+    # redundant experts are more experts than the checkpoint has. No such server
+    # was validated. The values are the published ones -- what SGLang resolved, not
+    # what the server was given -- and a server that does not say is not taken
+    moe = getattr(get_exec(), "moe", None)
+    placed = [getattr(moe, name, _UNSET) for name in PLACEMENT]
+    if any(value is _UNSET for value in placed):
+        reasons.append("the experts' placement cannot be read")
+    else:
+        algorithm, location, redundant = placed
+        if algorithm is not None:
+            reasons.append(
+                f"the expert dispatch algorithm {algorithm!r}: SGLang maps its "
+                "router's picks through the experts' placement"
+            )
+        if location != "trivial":
+            reasons.append(
+                "an initial expert placement (init_expert_location) other than "
+                "the trivial one"
+            )
+        if redundant != 0:
+            reasons.append(
+                f"redundant experts (ep_num_redundant_experts {redundant!r}): more "
+                "experts than the checkpoint has"
+            )
     if not envs.SGLANG_USE_AITER.get():
         reasons.append(
             "not aiter's MoE (SGLANG_USE_AITER=1), whose weight layouts the launches "
