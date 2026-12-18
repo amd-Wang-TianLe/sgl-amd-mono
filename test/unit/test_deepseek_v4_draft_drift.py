@@ -12,8 +12,8 @@ put the new digest here in the same commit.
 
 Listed are definitions in the files of this model family and of the DSpark draft
 (``srt/speculative/dspark_components/``, ``srt/kernel_plugins/nvidia/dspark_binding.py``).
-A definition on a launch's path in a file that other models use as well -- the
-embedding the first launch reads -- is not listed: its source changes with those
+A definition on a launch's path in a file that other models use as well -- for one,
+the embedding the first launch reads -- is not listed: its source changes with those
 models. The package's README names those (Files, Tests).
 """
 
