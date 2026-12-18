@@ -131,6 +131,37 @@ PINNED = {
         "draft_sampler._Sampler.step (the base logits as here, then the launch in place "
         "of draft_markov_block: the tokens into the sampler's out, the step logits)",
     ),
+    ("srt/models/deepseek_v4.py", "MqaAttentionBase._normalize_q_lora"): (
+        "2ac0c682b160fdf7",
+        "draft_attn (t1): the q norm between wq_a and wq_b",
+    ),
+    ("srt/models/deepseek_common/amd/deepseek_v4_hip.py", "q_norm_for_wq_b"): (
+        "be33687bdbf49277",
+        "draft_attn (t1): that q norm on HIP (the plain q_norm, or the fake-quant "
+        "route)",
+    ),
+    ("srt/models/deepseek_v4.py", "_apply_wo_a_bf16_matmul"): (
+        "4b6b43bbdd8f0cfe",
+        "draft_attn (t1): the grouped wo_a in BF16",
+    ),
+    ("srt/speculative/dspark_components/dspark_draft.py", "_draft_step"): (
+        "ef7317a92b8d0392",
+        "draft_markov: one of the block's six steps (the bias or the fold, the "
+        "activation, the shard's gather, the sampling op's arguments)",
+    ),
+    ("srt/models/deepseek_v4_dspark.py", "DSparkV4MarkovHead.step_bias"): (
+        "7dfe7879946a6b2f",
+        "draft_markov: a step's bias (the previous token's row through markov_w2, on "
+        "the rank's shard)",
+    ),
+    ("srt/models/deepseek_v4_dspark.py", "DSparkV4MarkovHead.project_bias"): (
+        "518d30c08a386d80",
+        "draft_markov: a step's bias (the projection step_bias calls)",
+    ),
+    ("srt/models/deepseek_v4_dspark.py", "DSparkV4MarkovHead.get_prev_embeddings"): (
+        "92556be513843d8d",
+        "draft_markov: a step's bias (the previous token's row that step_bias reads)",
+    ),
 }
 
 

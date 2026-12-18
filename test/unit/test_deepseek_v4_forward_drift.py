@@ -122,6 +122,110 @@ PINNED = {
         "269cd7d728aac744",
         "the post launch's experts",
     ),
+    (
+        "srt/layers/attention/dsv4/compressor_v2.py",
+        "CompressorBackendMixin.forward_unified",
+    ): (
+        "20cd4841f06e81c7",
+        "the pre launch's compressors: a compressor's step around the pinned "
+        "compress (the kv / score projection, the state pool, the cache, the output "
+        "locations), which SGLang reaches as forward_core_compressor and "
+        "forward_indexer_compressor",
+    ),
+    ("srt/layers/attention/dsv4/compressor.py", "Compressor.compute_kv_score"): (
+        "fc8ca1dc3d1a8a75",
+        "the pre launch's compressor projections (it calls the pinned "
+        "_compute_wkv_gate)",
+    ),
+    (
+        "srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py",
+        "apply_mhc_post_pre_boundary",
+    ): (
+        "cc31e4fe51199a81",
+        "the pre launch's boundary A and the post launch's closing boundary: the "
+        "fused mHC post + pre of layers 1 and up, and what it returns",
+    ),
+    (
+        "srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py",
+        "try_mhc_fused_post_pre_boundary",
+    ): (
+        "c9312d8f5bfd3ccd",
+        "the same two boundaries (AITER's kernel first, else the Triton one)",
+    ),
+    (
+        "srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py",
+        "try_aiter_fused_mhc_post_pre",
+    ): (
+        "262862a4173d0ca9",
+        "the same two boundaries: the call of AITER's mhc_fused_post_pre (the eps "
+        "values, the post multiplier, the Sinkhorn repeats, the norm's weight and "
+        "eps, the order of the results)",
+    ),
+    ("srt/models/deepseek_v4.py", "DeepseekV4DecoderLayerBase.hc_pre"): (
+        "6ec07cdde8a4b0c1",
+        "the pre launch's boundary A of the model's first layer (hc_pre alone); also "
+        "every boundary of the draft's stages (draft_stage)",
+    ),
+    ("srt/models/deepseek_common/amd/deepseek_v4_hip.py", "input_norm"): (
+        "235cea667bc249aa",
+        "the pre launch's input norm where the boundary did not fuse it (the model's "
+        "first layer)",
+    ),
+    ("srt/models/deepseek_common/amd/deepseek_v4_hip.py", "_x_quant_e8m0"): (
+        "bfa9ba1956aa18c8",
+        "the pre launch's input norm: whether its quant goes out with e8m0 scales",
+    ),
+    ("srt/models/deepseek_v4.py", "_fused_rmsnorm_fp8_quant"): (
+        "d13800a7b23ee453",
+        "the pre launch's fused RMS norm + FP8 quant (the first layer's input norm, "
+        "every layer's q LoRA norm)",
+    ),
+    (
+        "srt/models/deepseek_common/amd/deepseek_v4_wo_a_fp8.py",
+        "apply_wo_a_fp8_mxscale_prequant",
+    ): (
+        "eb78565fbf89d254",
+        "the post launch's wo_a on the decode's MXFP8 codes and scales (the GEMM "
+        "that _project_wo_a's first branch calls)",
+    ),
+    ("srt/layers/mori_gemm_ar.py", "fused_wo_b_available"): (
+        "2d867ade0f65d295",
+        "the post launch's wo_b and the all-reduce after it: where this is true "
+        "SGLang runs both in one kernel of its own (off by default)",
+    ),
+    (
+        "srt/models/deepseek_common/amd/deepseek_v2_hip_moe.py",
+        "smallm_router_topk_output",
+    ): (
+        "ada31ca28b9bdec4",
+        "the post launch's router: a one-launch gate + top-k that gives None for "
+        "this model's shape; where it applied, the pinned gate_and_topk would not "
+        "run (the draft's FFN as well)",
+    ),
+    ("srt/models/deepseek_common/amd/deepseek_v2_hip_moe.py", "forward_gate"): (
+        "c4888a2be76740ee",
+        "the post launch's router: the split-K router, which this model does not "
+        "take (the draft's FFN as well)",
+    ),
+    ("srt/models/deepseek_common/amd/deepseek_v2_hip_moe.py", "router_max_tokens"): (
+        "78753b1643cd44ec",
+        "the post launch's router: the rows up to which forward_gate's split-K "
+        "router applies",
+    ),
+    ("srt/models/deepseek_v2.py", "MoEGate.forward"): (
+        "10552163574a1320",
+        "the post launch's router logits (the draft's FFN as well)",
+    ),
+    ("srt/layers/moe/fused_moe_triton/layer.py", "FusedMoE.forward_impl"): (
+        "1b69f365b5e1d6c0",
+        "the post launch's experts: the dispatch, the quant method's apply, the "
+        "combine and the all-reduce (the draft's FFN as well)",
+    ),
+    ("srt/models/deepseek_v2.py", "DeepseekV2MoE._finalize_normal_output"): (
+        "7ae90642edbc60f0",
+        "the post launch's sum of the ranks and the shared add (the draft's FFN as "
+        "well)",
+    ),
 }
 
 
@@ -154,4 +258,68 @@ def test_what_a_launch_stands_in_for_has_not_drifted(file, name):
         f"{name} ({file}) changed ({want} -> {got}). In sgl_amd_mono/deepseek_v4, "
         f"{mirror} stands in for it: read the diff, update the launch or the glue if "
         f"a routed verify step is affected, then put {got} here."
+    )
+
+
+# Names that SGLang binds by assignment on the launches' paths: the digest of a definition
+# does not see such a name pointed at another function. (file, class, name) -> (the
+# expression it is bound to, where a routed step reaches it)
+BOUND = {
+    (
+        "srt/layers/attention/dsv4/compressor_v2.py",
+        "CompressorBackendMixin",
+        "forward_core_compressor",
+    ): ("forward_unified", "the pre launch's compressor of the attention"),
+    (
+        "srt/layers/attention/dsv4/compressor_v2.py",
+        "CompressorBackendMixin",
+        "forward_indexer_compressor",
+    ): ("forward_unified", "the pre launch's compressor of the indexer"),
+    (
+        "srt/layers/attention/deepseek_v4_backend_hip_radix.py",
+        "DeepseekV4HipRadixBackend",
+        "forward",
+    ): (
+        "DeepseekV4AttnBackend.forward",
+        "SGLang's sparse attention between a layer's two launches, and the draft's",
+    ),
+    (
+        "srt/layers/attention/deepseek_v4_backend_hip_radix.py",
+        "DeepseekV4HipRadixBackend",
+        "get_dspark_swa_page_indices",
+    ): (
+        "DeepseekV4AttnBackend.get_dspark_swa_page_indices",
+        "the draft's sparse attention (its pages)",
+    ),
+    (
+        "srt/layers/attention/deepseek_v4_backend_hip_radix.py",
+        "DeepseekV4HipRadixBackend",
+        "_dspark_swa_ring_out_cache_loc",
+    ): (
+        "DeepseekV4AttnBackend._dspark_swa_ring_out_cache_loc",
+        "the draft's sparse attention (the ring's cache locations)",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("file", "owner", "name"), sorted(BOUND), ids=lambda p: p.rsplit("/", 1)[-1]
+)
+def test_a_name_bound_by_assignment_is_bound_as_it_was(file, owner, name):
+    want, where = BOUND[file, owner, name]
+    classes = [
+        node
+        for node in ast.parse((ROOT / file).read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == owner
+    ]
+    assert len(classes) == 1, f"{file} has {len(classes)} classes named {owner}"
+    bound = [
+        ast.unparse(node.value)
+        for node in classes[0].body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+    ]
+    assert bound == [want], (
+        f"{owner}.{name} ({file}) is bound to {bound}, not to {want}. It is on the path of "
+        f"{where}: read what it names now, then put the new expression here."
     )
