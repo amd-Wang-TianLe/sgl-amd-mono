@@ -1300,10 +1300,14 @@ def build_flash_kernel(key: FlashBuild):
             return lane + 64 * i
 
         def load_bias():
-            """This lane's candidate biases, bf16 as SGLang holds them (issue before the
-            scores wait)."""
+            """This lane's candidate biases, the f32 values the host hands over,
+            unrounded (issue before the scores wait). SGLang holds GLM-5.3-Flash's
+            bias in f32 (since sglang#44415), and its router on AITER
+            (``biased_grouped_topk_gpu``, sglang#44797) adds an f32 bias in f32 to the
+            sigmoid of the bf16 logits, widened to f32; a bf16 bias it adds as bf16,
+            the same number once the host has widened it."""
             return [
-                bf16_round(ld_f32(_rsrc(bias), fx.min(candidate(i), N_EXPERTS - 1)))
+                ld_f32(_rsrc(bias), fx.min(candidate(i), N_EXPERTS - 1))
                 for i in range(ROUTER_CANDIDATES)
             ]
 

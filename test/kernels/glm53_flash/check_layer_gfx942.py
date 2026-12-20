@@ -16,8 +16,9 @@ Every rank must finish with no error word set and the same output (the TP sums r
 rank order); the compiled launch must fit a resident workgroup (LDS, registers, no
 stack). ``--writes``: the launch changes exactly its valid rows' state;
 ``--compare-shuffled``: a dense launch on AITER-shuffled FP8 weights equals the
-row-major one bitwise; ``--check-routing``: the top-8 equals SGLang's on keys that
-tie in bf16; ``--check-dense``: the dense MLP's output
+row-major one bitwise; ``--check-routing``: the top-8 equals SGLang's router's and
+the route weights are within a bound of its, on keys that tie and on biases as a
+checkpoint holds them; ``--check-dense``: the dense MLP's output
 against an f32 MLP on the launch's own FFN input; ``--check-embed``: the launch from
 the tokens equals the dense launch on the gathered embedding rows, and writes the
 spec's step tables (with ``--verify`` L: both in their verify form); ``--check-head``: the tail's logits against a torch tail and an
@@ -509,17 +510,36 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
     return same
 
 
-# router weights and biases whose keys tie after bf16 rounding (see tie_router)
+# --check-routing's routers (see tie_router and bias_router). The biases are f32 values
+# in the ranges two layers of GLM-5.3-Flash's checkpoint hold (e_score_correction_bias,
+# between 5 and 14.5 over its layers): one where bf16 values are 2^-5 apart, one where
+# they are 2^-4 apart
 TIE_GROUPS, TIE_MEMBERS = 24, 12
 TIE_DELTA = 2.0**-12
+BIAS_RANGES = ((6.18, 6.56), (12.29, 12.67))
+# a bias rounded to bf16 must change one of a row's 8 experts in at least this share of
+# a bias_router's rows
+BF16_BIAS_SHARE = 0.15
+# the launch's route weights against SGLang's, both the 8 scores over their sum times
+# ROUTE_SCALE: the launch adds the 8 in pairs and multiplies by a reciprocal, AITER adds
+# them in turn and divides. In f32 roundings (2^-24 each): the sums 3 and 7, the
+# launch's reciprocal 2 and two products 2, AITER's quotient (a reciprocal and a product
+# at most) 3 and product 1
+ROUTE_WEIGHT_RTOL = 18 * 2.0**-24
+
+
+def _checkpoint_bias(g, n: int, span, device) -> torch.Tensor:
+    lo, hi = span
+    return lo + (hi - lo) * torch.rand(n, generator=g, device=device)
 
 
 def tie_router(ffn, device):
-    """``ffn`` with router weights and biases whose keys tie after bf16 rounding: 24
-    groups of 12 experts at random ids. Group g reads column j_g with weight 1 and has
-    bias b_g (bf16); its odd members add +-TIE_DELTA x column j2_g, and every member's
-    f32 bias is b_g plus less than a quarter bf16 ulp. The logits are exact in f32 (two
-    nonzero products), so the keys tie exactly in bf16 and differ in f32. Returns the
+    """``ffn`` with a router whose keys tie: 24 groups of 12 experts at random ids.
+    Group g reads column j_g with weight 1 and all its members have the bias b_g (a
+    bf16 value, so that rounding the bias changes nothing here); its odd members add
+    +-TIE_DELTA x column j2_g. A logit is one f32 sum of two exact products, the same
+    in any order: a group's keys are equal wherever the odd members' logits round to
+    column j_g's value in bf16 (most rows), and differ on f32 logits. Returns the
     weights and the plain router [288, HIDDEN] bf16."""
     from msgspec.structs import replace
 
@@ -532,9 +552,7 @@ def tie_router(ffn, device):
     )
     cols = torch.randperm(HIDDEN, generator=g, device=device)[: 2 * TIE_GROUPS]
     cols = cols.view(2, TIE_GROUPS)
-    b = ((torch.rand(TIE_GROUPS, generator=g, device=device) - 0.5) * 0.4).bfloat16()
-    b = b.float()
-    ulp = torch.exp2(torch.floor(torch.log2(b.abs())) - 7)
+    b = _checkpoint_bias(g, TIE_GROUPS, BIAS_RANGES[0], device).bfloat16().float()
     w = torch.zeros(N_EXPERTS, HIDDEN, device=device)
     bias = torch.zeros(N_EXPERTS, device=device)
     for grp in range(TIE_GROUPS):
@@ -543,9 +561,27 @@ def tie_router(ffn, device):
             w[e, cols[0, grp]] = 1.0
             if m % 2:
                 w[e, cols[1, grp]] = TIE_DELTA if m % 4 == 1 else -TIE_DELTA
-            eps = (torch.rand((), generator=g, device=device) - 0.5) * 0.5 * ulp[grp]
-            bias[e] = b[grp] + eps
+            bias[e] = b[grp]
     w = w.bfloat16()
+    return replace(ffn, w_r=pack_bf16(w), bias=bias), w
+
+
+def bias_router(ffn, device, span):
+    """``ffn`` with a router whose biases are as a checkpoint holds them: 288 f32
+    values in ``span``, far closer to each other than the bf16 values there, so that
+    rounding them to bf16 changes which experts come first. Expert e reads one
+    column of its own with weight 1: its logit is that column's bf16 value, in any
+    order of the sum. Returns the weights and the plain router [288, HIDDEN] bf16."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+
+    g = _gen(12, device)
+    cols = torch.randperm(HIDDEN, generator=g, device=device)[:N_EXPERTS]
+    w = torch.zeros(N_EXPERTS, HIDDEN, device=device)
+    w[torch.arange(N_EXPERTS, device=device), cols] = 1.0
+    w = w.bfloat16()
+    bias = _checkpoint_bias(g, N_EXPERTS, span, device)
     return replace(ffn, w_r=pack_bf16(w), bias=bias), w
 
 
@@ -555,54 +591,78 @@ def ffn_input(rt, rows: int) -> torch.Tensor:
     return a.contiguous().view(torch.bfloat16).view(rows, HIDDEN)
 
 
-def routed(rt, rows: int) -> torch.Tensor:
-    """The launch's 8 routed experts a row, best first (slot 0 is the shared expert)."""
-    from sgl_amd_mono.glm53_flash.gfx942.config import MOE_SLOTS
-
-    sel = rt.scratch[rt.sc["sel"] :].view(torch.int32)[: 2 * rows * MOE_SLOTS : 2]
-    return sel.view(rows, MOE_SLOTS)[:, 1:].clone()
-
-
-def stock_topk(x, w_r, bias) -> torch.Tensor:
-    """SGLang's top-8 for GLM-5.3-Flash with AITER: bf16 logits and bias into AITER's
-    ``biased_grouped_topk`` (one group, renormalized, scale 2.5), best first."""
-    from aiter import biased_grouped_topk
+def stock_topk(x, w_r, bias):
+    """SGLang's top-8 of the FFN input rows ``x``, best first, and their route
+    weights: its own router for one group on AITER (``biased_grouped_topk``, where
+    ``select_experts`` sends GLM-5.3-Flash's gate), given the gate's bf16 logits and
+    the bias as the weights hold it. What it makes of the two dtypes is SGLang's to
+    decide."""
+    # SGLANG_USE_AITER is the recipe's variable (a server runs with it), not a switch
+    # of this test: SGLang reads it once, when this module of its is imported. Set
+    # here, in the check's own process (a rank under torchrun), it reaches no other
+    # test
+    os.environ.setdefault("SGLANG_USE_AITER", "1")
+    from sglang.srt.layers.moe import topk as sglang_topk
 
     from sgl_amd_mono.glm53_flash.gfx942.config import ROUTE_SCALE, TOP_K
 
+    if not sglang_topk._use_aiter:
+        raise SystemExit("--check-routing: SGLang's router is not on AITER here")
     logits = (x.float() @ w_r.float().T).bfloat16()
-    weights = torch.empty(x.shape[0], TOP_K, dtype=torch.float32, device=x.device)
-    ids = torch.empty(x.shape[0], TOP_K, dtype=torch.int32, device=x.device)
-    biased_grouped_topk(logits, bias.bfloat16(), weights, ids, 1, 1, True, ROUTE_SCALE)
-    return ids
+    weights, ids = sglang_topk.biased_grouped_topk(
+        x,
+        logits,
+        bias,
+        TOP_K,
+        True,
+        num_expert_group=1,
+        topk_group=1,
+        routed_scaling_factor=ROUTE_SCALE,
+    )
+    return ids, weights
 
 
-def key_order(x, w_r, bias, rounded: bool, tie: str) -> torch.Tensor:
-    """Top-8 ids of sigmoid(logits) + bias, best first: logits and bias in bf16
-    (``rounded``) or f32; equal keys in AITER's lane order (``tie="aiter"``) or by
-    lower id (``tie="id"``)."""
+# the rules --check-routing's inputs must tell from SGLang's: (name, f32 logits, bias
+# rounded to bf16, equal keys to the lower id)
+OTHER_RULES = (
+    ("lower-id ties", False, False, True),
+    ("f32 logits", True, False, False),
+    ("a bf16 bias", False, True, False),
+)
+
+
+def key_order(x, w_r, bias, f32_logits=False, bf16_bias=False, by_id=False):
+    """Top-8 ids of f32(sigmoid(logits) + bias), best first. As SGLang's router has
+    them: the logits rounded to bf16, every bit of an f32 bias, equal keys in AITER's
+    lane order. ``f32_logits``: the logits unrounded; ``bf16_bias``: the bias rounded
+    to bf16; ``by_id``: equal keys to the lower id."""
     from sgl_amd_mono.glm53_flash.gfx942.config import TOP_K
     from sgl_amd_mono.glm53_flash.gfx942.kernel import tie_rank
 
     logits, b = x.float() @ w_r.float().T, bias.float()
-    if rounded:
-        logits, b = logits.bfloat16().float(), b.bfloat16().float()
+    if not f32_logits:
+        logits = logits.bfloat16().float()
+    if bf16_bias:
+        b = b.bfloat16().float()
     keys = torch.sigmoid(logits) + b
     ids = torch.arange(N_EXPERTS, device=x.device)
-    if tie == "aiter":
-        rank = torch.tensor([tie_rank(e) for e in range(N_EXPERTS)], device=x.device)
-    else:
+    if by_id:
         rank = ids
+    else:
+        rank = torch.tensor([tie_rank(e) for e in range(N_EXPERTS)], device=x.device)
     by_rank = torch.argsort(rank)
     order = torch.argsort(-keys[:, by_rank], dim=-1, stable=True)
     return by_rank[order][:, :TOP_K].int()
 
 
 def check_routing(args, rank, tp, group, device) -> bool:
-    """FFN launches on router keys that tie in bf16: the launch's top-8 (order
-    included) equals SGLang's (AITER's ``biased_grouped_topk`` on bf16 logits and bias)
-    on the launch's own FFN input, every draw; and the inputs tell that apart from
-    lower-id ties and from f32 keys (negative controls)."""
+    """FFN launches on three routers: the launch's top-8 (order included) equals
+    SGLang's router's on the launch's own FFN input and its route weights are within
+    ROUTE_WEIGHT_RTOL of SGLang's, every draw. The inputs tell SGLang's rule from the
+    others (negative controls): on keys that tie (``tie_router``) lower-id ties and
+    f32 logits pick other experts or another order; on biases as a checkpoint holds
+    them (``bias_router``, one router a range of BIAS_RANGES) a bias rounded to bf16
+    changes one of the 8 experts in BF16_BIAS_SHARE of the rows or more."""
     from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
     from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
 
@@ -614,37 +674,68 @@ def check_routing(args, rank, tp, group, device) -> bool:
         expert_fp8=args.fp8_experts,
         stop=False,
     )
-    ffn, w_r = tie_router(ffn_weights(rank, tp, device, args.fp8_experts), device)
+    base = ffn_weights(rank, tp, device, args.fp8_experts)
     rt = FlashRuntime(key, stand_in(rank, tp)[0], group, device)
     rt.set_deadline(args.deadline)
-    op = FlashLayerOp(rt, ffn, 0)
-    ok, by_id, by_f32, rows = True, 0, 0, 0
-    for draw in range(3):
-        g = _gen(20 + draw, device)
-        x = torch.randn(args.rows, HIDDEN, generator=g, device=device).bfloat16()
-        _, res, post, comb = layer_inputs(args.rows, device)
-        op.launch(x / tp, res, post, comb)
-        rt.advance_step()
-        torch.cuda.synchronize()
-        a, got = ffn_input(rt, args.rows), routed(rt, args.rows)
-        same = torch.equal(got, stock_topk(a, w_r, ffn.bias))
+    op = FlashLayerOp(rt, base, 0)
+    ok = True
+    routers = [("ties", tie_router(base, device), 3)]
+    for lo, hi in BIAS_RANGES:
+        routers.append(
+            (f"biases {lo} to {hi}", bias_router(base, device, (lo, hi)), 10)
+        )
+    for name, (weights, w_r), draws in routers:
+        op.w = weights
+        # per other rule: the rows it would order differently, and of them the rows
+        # where it would pick another expert
+        differ, rows = {rule[0]: [0, 0] for rule in OTHER_RULES}, 0
+        for draw in range(draws):
+            g = _gen(20 + draw, device)
+            x = torch.randn(args.rows, HIDDEN, generator=g, device=device).bfloat16()
+            _, res, post, comb = layer_inputs(args.rows, device)
+            op.launch(x / tp, res, post, comb)
+            rt.advance_step()
+            torch.cuda.synchronize()
+            a = ffn_input(rt, args.rows)
+            sel, prob = moe_slots(rt, args.rows)
+            got, got_w = sel[:, 1:], prob[:, 1:]
+            ids, ref_w = stock_topk(a, w_r, weights.bias)
+            same = torch.equal(got, ids)
+            off = (got_w - ref_w).abs()
+            near = bool((off <= ROUTE_WEIGHT_RTOL * ref_w.abs()).all())
+            print(
+                f"rank {rank} {name} draw {draw}: top-8 == SGLang's router {same}, "
+                f"route weights within {ROUTE_WEIGHT_RTOL:.3g} of its {near} (largest "
+                f"{float((off / ref_w.abs().clamp_min(1e-30)).max()):.3g}, "
+                f"{int((got_w == ref_w).sum())}/{got_w.numel()} the same bits)",
+                flush=True,
+            )
+            ok = ok and same and near
+            for rule, *how in OTHER_RULES:
+                other = key_order(a, w_r, weights.bias, *how)
+                differ[rule][0] += int((got != other).any(-1).sum())
+                differ[rule][1] += int(
+                    (got.sort(-1).values != other.sort(-1).values).any(-1).sum()
+                )
+            rows += args.rows
+        if name == "ties":
+            told = differ["lower-id ties"][0] > 0 and differ["f32 logits"][0] > 0
+            need = "lower-id ties and f32 logits differ"
+        else:
+            told = differ["a bf16 bias"][1] >= BF16_BIAS_SHARE * rows
+            need = f"a bf16 bias changes an expert in {BF16_BIAS_SHARE:.0%} of the rows"
         print(
-            f"rank {rank} draw {draw}: top-8 == AITER biased_grouped_topk {same}",
+            f"rank {rank} {name}: of {rows} rows, "
+            + ", ".join(
+                f"{rule} would differ in {n} ({m} with another expert)"
+                for rule, (n, m) in differ.items()
+            )
+            + f"; {need}: {told}",
             flush=True,
         )
-        ok = ok and same
-        by_id += int((got != key_order(a, w_r, ffn.bias, True, "id")).any(-1).sum())
-        by_f32 += int(
-            (got != key_order(a, w_r, ffn.bias, False, "aiter")).any(-1).sum()
-        )
-        rows += args.rows
-    print(
-        f"rank {rank}: lower-id ties would differ in {by_id}/{rows} rows, f32 keys "
-        f"in {by_f32}/{rows}",
-        flush=True,
-    )
+        ok = ok and told
     rt.close()
-    return ok and by_id > 0 and by_f32 > 0
+    return ok
 
 
 KINDS = ("ffn", "kda", "dense", "embed", "head")

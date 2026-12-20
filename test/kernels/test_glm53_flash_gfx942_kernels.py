@@ -10,8 +10,10 @@ the dense launch's MLP output is within the spec's bound of an f32 MLP on its ow
 input, on shuffled and row-major FP8 alike; the launch from the step's tokens equals
 the dense launch on the gathered embedding rows; a verify launch of 6 rows a request
 equals its draft tokens' decode launches bitwise; a launch on a bf16 recurrent state
-equals the f32 launch on the same values; the router's top-8 equals SGLang's on keys
-that tie in bf16; the tail's logits match a torch tail and an f32 tail; the MoE is
+equals the f32 launch on the same values; the router's top-8 equals SGLang's router's
+and its route weights are within a bound of its, on keys that tie and on biases as a
+checkpoint holds them, where a bias rounded to bf16 picks other experts; the tail's
+logits match a torch tail and an f32 tail; the MoE is
 within a bound of an f32 MoE that quantizes its activations as the launch does (SGLang's
 rule on gfx942: one f32 scale a 128-value block, its largest magnitude times
 f32(1 / 240)), and the FP8 bytes and scales the launch makes of its FFN input rows and
