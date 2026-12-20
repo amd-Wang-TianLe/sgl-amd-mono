@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The GLM-5.3-Flash servers that the MI300X monokernel serving test launches: four
 MI300X, TP4 with expert parallel across the cards, the block-FP8 checkpoint, an FP8
 KV cache, and EAGLE (the NextN draft) with one chain of 5 draft tokens, so a verify

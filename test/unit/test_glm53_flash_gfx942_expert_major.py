@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The GLM-5.3-Flash expert-major MoE under expert parallel on gfx942 (MI300X), on
 CPU: its LDS budget at the two served widths, the polls that stage a unit's columns,
 the up/gate task split, and a model of the route table every workgroup builds (each

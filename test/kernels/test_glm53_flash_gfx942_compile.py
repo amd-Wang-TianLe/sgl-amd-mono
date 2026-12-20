@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """GLM-5.3-Flash on gfx942 (MI300X) at TP4: every launch kind the spec builds there
 at its two widths (6 rows: one EAGLE request; 12: two) compiles for gfx942 with a
 clean LLVM log and fits a resident workgroup: 64 KB of LDS, 256 vector registers and

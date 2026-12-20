@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The GLM-5.3-Flash gfx942 (MI300X) layer launch on random weights in SGLang's
 layouts there (FP8 as FNUZ, block-FP8 experts), under torchrun at TP4
 (``glm53_flash/check_layer_gfx942.py``), at the two widths the spec serves on gfx942

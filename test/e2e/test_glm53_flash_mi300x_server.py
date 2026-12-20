@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """GLM-5.3-Flash with --enable-amd-monokernel on four MI300X (gfx942), TP4 with
 expert parallel, on InferenceX's MI300X recipe (``glm53_flash_mi300x_server.py``).
 
@@ -99,18 +100,16 @@ ALPHA = 0.05
 # Not the servers' lifetime averages: over GSM8K at temperature 1.0 the arms' texts
 # and lengths differ (one question that runs to max_tokens repeating itself is
 # accepted nearly whole, and can be half an arm's tokens), so those are printed only.
-# The arms' texts part on greedy prompts too: on four MI300X (2026-12-19) a prompt's
-# two values differed by 0.73 tokens a step (the standard deviation of 16 paired
-# differences, at a mean of 4.3), so the mean over ``ACCEPT_REQUESTS`` requests has
-# a standard error of about 2.5%
+# The arms' texts part on greedy prompts too, so one prompt's two values differ by
+# more than the bound; over ``ACCEPT_REQUESTS`` requests the mean's standard error
+# is about half of it
 ACCEPT_LOSS = 0.05
 ACCEPT_REQUESTS = 48
 # A covered step's KL against the prefill path: the MI355X test's bound and, to catch
-# a regression below it, a multiple of stock's on the same prompts. On four MI300X
-# (2026-12-19, three measurements of 8 prompts) stock's was 0.0026 to 0.0032 and the
-# monokernels' 0.0055 to 0.0059: 1.75 to 2.19 times stock's, where two measurements
-# of stock differed by 1.18. A second turn's is 1e-4 in both arms and varies tenfold
-# from run to run, so it has the bound only
+# a regression below it, a multiple of stock's on the same prompts. Two measurements
+# of stock differ from each other, so the multiple leaves room for that. A second
+# turn's is small in both arms and varies tenfold from run to run, so it has the
+# bound only
 KL_BOUND, KL_RATIO = 0.06, 3
 # the prompts a KL is the mean over (each decoded in batches of 1, then of 2), and a
 # second turn's

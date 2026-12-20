@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Run the GLM-5.3-Flash gfx942 (MI300X) layer launch on random weights in SGLang's
 layouts under torchrun (TP4): ``torchrun --nproc-per-node 4
 test/kernels/glm53_flash/check_layer_gfx942.py --kind kda --rows 8``. The gfx942 copy
@@ -820,11 +821,10 @@ def _rel(a, b) -> float:
 # order of its gate and up sums is not the GEMM's, which moves the bf16 rounding of
 # about one sum in 8,000 and with it a byte in 50,000 or so. The share of bytes that
 # may differ, and the distance between the two mids as their bytes and scales give
-# them: about ten times the largest measured. Measured 2026-12-20 on MI300X (AITER
-# 620fdaac5), 100 to 400 launches a rank at 6 and 12 rows: at most 16 of 307,200
-# bytes (5.2e-5) and rel 2.6e-4, both on a rank where the largest value of a block
-# was one of those sums, so that the block's scale moved (about 13 bytes at once).
-# Hold them on 100 launches or more.
+# them: about ten times the largest this check measured on MI300X at 6 and 12 rows.
+# The largest of both come where the largest value of a block is one of those sums,
+# so that the block's scale moves (about 13 bytes at once). Hold them on 100
+# launches or more.
 SHARED_MID_BYTES = 5e-4
 SHARED_MID_REL = 2.5e-3
 # The same comparison before the quantization, on the f32 mids. Two f32 values are a
@@ -837,9 +837,7 @@ SHARED_MID_NEAR_STEPS = 16
 # closer together than two orders of summing differ, the sum is several of them off
 # and both mids are next to zero. Next to zero: a sum at most this times the rms of
 # its row's gate | up, and both mids at most twice the SwiGLU limit times that. Ten
-# times the largest measured (2026-12-20, as above: of 7,987,200 f32 mids 2,018 not
-# the formula's bits, 1,916 of them with one sum a bf16 value off, the other 102 at
-# such sums, the largest 2.5e-5 of its row's rms).
+# times the largest such sum the same runs measured, as a share of its row's rms.
 SHARED_MID_TINY = 2.5e-4
 
 
