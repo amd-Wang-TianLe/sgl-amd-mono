@@ -1,0 +1,3345 @@
+"""Run the GLM-5.3-Flash gfx942 (MI300X) layer launch on random weights in SGLang's
+layouts under torchrun (TP4): ``torchrun --nproc-per-node 4
+test/kernels/glm53_flash/check_layer_gfx942.py --kind kda --rows 8``. The gfx942 copy
+of ``check_layer.py``: FP8 is FNUZ as SGLang presents it on MI300X (bytes quantized
+against 224, the block scales that go with them), the experts are block FP8 only, and
+the f32 references quantize the experts' activations as the gfx942 launch does, which is
+as SGLang does there (one f32 scale a 128-value block, its largest magnitude times
+f32(1 / 240); the mid rounded to bf16 first).
+
+Kinds: ``ffn`` (the MoE alone), ``kda``, ``dense`` (KDA and the dense FP8 MLP),
+``embed`` (the dense layer 0 from the step's tokens) and ``head`` (the tail). gfx942
+has no sparse-attention launch (SGLang's own layer runs those layers), so the kind
+``dsa`` and its checks are not here.
+Every rank must finish with no error word set and the same output (the TP sums run in
+rank order); the compiled launch must fit a resident workgroup (LDS, registers, no
+stack). ``--writes``: the launch changes exactly its valid rows' state;
+``--compare-shuffled``: a dense launch on AITER-shuffled FP8 weights equals the
+row-major one bitwise; ``--check-routing``: the top-8 equals SGLang's on keys that
+tie in bf16; ``--check-dense``: the dense MLP's output
+against an f32 MLP on the launch's own FFN input; ``--check-embed``: the launch from
+the tokens equals the dense launch on the gathered embedding rows, and writes the
+spec's step tables (with ``--verify`` L: both in their verify form); ``--check-head``: the tail's logits against a torch tail and an
+f32 tail; ``--replays N``: a graph of ``--layers`` launches replays the eager step
+bitwise; ``--verify L`` (``kda``): an MTP verify launch of L rows a request
+equals its tokens' L decode launches bitwise; ``--check-state-bf16``: a launch on a
+bf16 recurrent state equals the f32 launch on the same values; ``--check-moe``
+(``ffn``): the MoE's output against an f32 MoE on the launch's own FFN input, slots
+and route weights; ``--check-act`` (``ffn``): the FP8 bytes and block scales the launch
+makes of its FFN input rows and of its mids against AITER's ``per_1x128`` quantizer on
+the same rows, byte for byte, and the shared expert's FP8 mid against the one a
+server's own two kernels make of the same FP8 input rows. ``--act-gain G``
+(``--check-act``, ``--check-moe``): FFN input rows G times a norm's, so that at 4 the
+experts' gate and up sums pass the SwiGLU limit and the clamp is in what is compared.
+
+gfx942 adds: ``--check-twice``: the same inputs and state twice give the same bytes
+(outputs and writes; with ``--verify`` a verify launch); ``--check-rows``: a row's
+(with ``--verify`` a request's rows') outputs and writes do not change when the other
+rows of the step change or the rows are permuted; ``--check-widths A,B``: a
+request's rows come out the same bytes at two widths (every sum of a row has one
+order, whatever the width); ``--check-entry``: a launch given ``x = 0, post = 1,
+comb = I`` takes the streams it is handed (the entry after a layer that ran outside
+the launches); ``--check-saturated``: gate pre-activations past the overflow of the
+f32 exp give SGLang's values (a KDA decay of 1: the state kept bit for bit; a post
+of 0; ``ffn``: the shared expert's mid a zero, as a server's kernels make it), not
+a NaN; ``--digest FILE``: records the digests of a
+launch's outputs and writes on fixed inputs, or compares them with the recorded ones
+(what a later version that keeps the arithmetic must reproduce).
+
+``--ep``: the MoE under expert parallel, as SGLang holds it on MI300X at ``--ep-size``
+= ``--tp-size``: a rank has its ``288 / tp`` whole routed experts (global ids
+``rank * 288 / tp ..``, intermediate width 2048) and its TP slice of the shared expert
+(width ``2048 / tp``). Every check above that runs a MoE launch takes it. With it
+``--check-moe`` also steers the routing (a router built for the launch's own FFN
+input): rows whose 8 experts are all one rank's (every other rank then has none of
+that row), rows spread over the ranks, the first and last expert of every rank, two
+rows on the same experts; run in one process (one card) it stands in for each of
+``--ranks`` ranks in turn (``check_moe_one_card``), and the other checks of the MoE
+alone (``--kind ffn``) run as ``--as-rank`` of them. ``--ep-local``: the expert-parallel MoE stages on experts
+sliced by TP (every slot on this rank), against the same reference as the TP-sliced
+launch.
+
+``--expert-major``: the MoE launches of the run take the expert-major stages
+(``FlashBuild.grouped``: an expert's weights read once for every row that picks it)
+instead of the row-major ones; every check above then runs on them, and ``--digest``
+compares with the digests recorded from the row-major launch; ``--route NAME`` runs
+``--check-rows`` or ``--check-widths`` on rows steered to share experts. ``--check-major``
+(``ffn``, or ``kda`` with or without ``--verify``): the row-major and the expert-major
+launch on the same weights, inputs, state and routing, over routings steered to share
+experts between rows in every way (``major_route_plans``): the outputs, the state
+writes and every (row, slot)'s mid and quantized mid are the same bytes; ``--time N``
+adds a diagnostic of each launch's time on each routing (N graph replays)."""
+
+import argparse
+import gc
+import os
+import sys
+import time
+
+import torch
+import torch.distributed as dist
+
+from sgl_amd_mono.glm53_flash.gfx942.config import (
+    ACT_BLOCK,
+    ACT_FLOOR,
+    ACT_MAX,
+    DENSE_INTER,
+    FP8_MAX,
+    GLOBAL_INTER,
+    HC_MULT,
+    HIDDEN,
+    N_EXPERTS,
+    VOCAB,
+)
+
+# FP8 on gfx942 is FNUZ: SGLang loads the checkpoint's E4M3 bytes as this dtype and
+# doubles the block scales; a tensor quantized against FP8_MAX (224) with its own
+# scale holds the same bytes
+FP8 = torch.float8_e4m3fnuz
+N_MIX = HC_MULT * (2 + HC_MULT)
+# ``--ep``: a rank holds 288 / tp whole routed experts and its slice of the shared one;
+# ``--ep-local``: the expert-parallel stages on experts sliced by TP (all of them local)
+EP = False
+EP_LOCAL = False
+# ``--expert-major``: the MoE launches take the expert-major stages
+MAJOR = False
+# one process on one card under ``--ep`` (WORLD_SIZE 1): the rank it stands in for
+# (``--as-rank``) of how many (``--ranks``): that rank's experts and shared slice,
+# the launch's ``rank`` argument, the kernel's single-rank form (no peers)
+STAND_IN = None
+# ``--act-gain``: the MoE's FFN norm weight times this, so the FFN input rows are that
+# much larger than a norm's. At 1 an expert's gate and up sums on the random weights
+# stay inside the SwiGLU limit (a standard deviation of about 1.3 against 10); at 4
+# some 2% of the gates and 5% of the ups are past it, and a check sees the clamp.
+ACT_GAIN = 1.0
+# what the FP8-input reference (``_mid_ref``) clamped since it was last zeroed: gates past
+# the SwiGLU limit, ups past it either way, values of each
+_CLAMPED = [0, 0, 0]
+
+
+def stand_in(rank: int, tp: int) -> tuple:
+    """(rank, ranks) whose experts a MoE launch of this process holds."""
+    return STAND_IN if EP and tp == 1 and STAND_IN else (rank, tp)
+
+
+def moe_key(tp: int, rows: int) -> dict:
+    """The ``FlashBuild`` fields that say how a MoE launch of ``rows`` rows holds its
+    experts: expert parallel (``--ep``: whole experts a rank; ``--ep-local``: the
+    same stages on experts sliced by TP, every slot on the rank), row-major at every
+    width or, with ``--expert-major``, expert-major. gfx942 has no other MoE stages."""
+    if EP:
+        n = stand_in(0, tp)[1]
+        return dict(
+            inter=GLOBAL_INTER,
+            experts=N_EXPERTS // n,
+            shared_inter=GLOBAL_INTER // n,
+            grouped=MAJOR,
+        )
+    if EP_LOCAL:
+        return dict(inter=GLOBAL_INTER // tp, experts=N_EXPERTS, grouped=MAJOR)
+    raise SystemExit(
+        "gfx942 builds the MoE under expert parallel only: add --ep (or --ep-local)"
+    )
+
+
+def _gen(seed: int, device) -> torch.Generator:
+    return torch.Generator(device=device).manual_seed(seed)
+
+
+def _fp8_experts(g, E: int, rank: int, tp: int, device):
+    """Random block-FP8 experts as this rank's shard in SGLang's post-load AITER
+    layout (fp8.py ``Fp8MoEMethod``): w13 [E, 2 inter, HIDDEN] (its gate rows, then
+    its up rows) and w2 [E, HIDDEN, inter], (16, 16)-shuffled, with f32 128 x 128
+    block scales; each expert quantized from a bf16-like N(0, 0.02^2) matrix."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    full, inter = GLOBAL_INTER, GLOBAL_INTER // tp
+    lo, hi = rank * inter, (rank + 1) * inter
+    b0, b1 = lo // 128, hi // 128
+    w13 = torch.empty(E, 2 * inter, HIDDEN, dtype=FP8, device=device)
+    s13 = torch.empty(E, 2 * inter // 128, HIDDEN // 128, device=device)
+    w2 = torch.empty(E, HIDDEN, inter, dtype=FP8, device=device)
+    s2 = torch.empty(E, HIDDEN // 128, inter // 128, device=device)
+    fb = full // 128
+    for e in range(E):
+        q, s = _fp8_block(
+            torch.randn(2 * full, HIDDEN, generator=g, device=device) * 0.02
+        )
+        w13[e] = torch.cat([q[lo:hi], q[full + lo : full + hi]])
+        s13[e] = torch.cat([s[b0:b1], s[fb + b0 : fb + b1]])
+        q, s = _fp8_block(torch.randn(HIDDEN, full, generator=g, device=device) * 0.02)
+        w2[e], s2[e] = q[:, lo:hi], s[:, b0:b1]
+    return shuffle_weight(w13, (16, 16)), s13, shuffle_weight(w2, (16, 16)), s2
+
+
+def _fp8_expert(seed: int, device):
+    """One whole random block-FP8 expert, row-major: gate | up [2 x 2048, HIDDEN] and
+    down [HIDDEN, 2048] quantized from bf16-like N(0, 0.02^2) matrices, each with its
+    f32 128 x 128 block scales. Drawn from its own seed: any rank can rebuild it."""
+    g = _gen(seed, device)
+    full = GLOBAL_INTER
+    ug = _fp8_block(torch.randn(2 * full, HIDDEN, generator=g, device=device) * 0.02)
+    dn = _fp8_block(torch.randn(HIDDEN, full, generator=g, device=device) * 0.02)
+    return ug, dn
+
+
+def _fp8_experts_ep(rank: int, tp: int, device):
+    """This rank's experts under expert parallel in SGLang's post-load AITER layout
+    (fp8.py ``Fp8MoEMethod`` at ep_size == tp_size): its ``E = 288 / tp`` whole routed
+    experts, global ids ``rank * E ..``: w13 [E, 2 x 2048, HIDDEN] (gate rows, then up
+    rows) and w2 [E, HIDDEN, 2048], (16, 16)-shuffled, with f32 128 x 128 block scales
+    [E, 32, 32] and [E, 32, 16]; and its TP slice of the shared expert (never fused on
+    MI300X): gate | up [2 x 2048 / tp, HIDDEN] and down [HIDDEN, 2048 / tp], shuffled
+    as SGLang shuffles a block-FP8 linear there, scales [2 x 16 / tp, 32] and
+    [32, 16 / tp]. Returns (routed w_ug, s_ug, w_dn, s_dn), (shared the same four)."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    E, full = N_EXPERTS // tp, GLOBAL_INTER
+    w13 = torch.empty(E, 2 * full, HIDDEN, dtype=FP8, device=device)
+    s13 = torch.empty(E, 2 * full // 128, HIDDEN // 128, device=device)
+    w2 = torch.empty(E, HIDDEN, full, dtype=FP8, device=device)
+    s2 = torch.empty(E, HIDDEN // 128, full // 128, device=device)
+    for i in range(E):
+        (w13[i], s13[i]), (w2[i], s2[i]) = _fp8_expert(1000 + rank * E + i, device)
+    routed = (shuffle_weight(w13, (16, 16)), s13, shuffle_weight(w2, (16, 16)), s2)
+    inter = full // tp
+    lo, hi = rank * inter, (rank + 1) * inter
+    b0, b1, fb = lo // 128, hi // 128, full // 128
+    (q, s), (qd, sd) = _fp8_expert(999, device)
+    shared = (
+        shuffle_weight(torch.cat([q[lo:hi], q[full + lo : full + hi]]), (16, 16)),
+        torch.cat([s[b0:b1], s[fb + b0 : fb + b1]]).contiguous(),
+        shuffle_weight(qd[:, lo:hi].contiguous(), (16, 16)),
+        sd[:, b0:b1].contiguous(),
+    )
+    return routed, shared
+
+
+def ffn_weights(rank: int, tp: int, device, fp8: bool = True):
+    """One MoE layer's random weights (every rank builds the same) as this rank's
+    shard in SGLang's post-load layout: block FP8 (the only experts gfx942 serves).
+    Experts sliced by TP: the shared expert is slot 288 of the routed tensors. With
+    ``--ep``: the rank's whole routed experts and its slice of the shared one, apart."""
+    assert fp8, "gfx942 reads block-FP8 experts only"
+    g = _gen(0, device)
+    if EP:
+        r, n = stand_in(rank, tp)
+        routed, shared = _fp8_experts_ep(r, n, device)
+        first = r * (N_EXPERTS // n)
+        return _ffn(g, device, routed, fp8=True, shared=shared, first_expert=first)
+    experts = _fp8_experts(g, N_EXPERTS + 1, rank, tp, device)
+    return _ffn(g, device, experts, fp8=True)
+
+
+def _ffn(g, device, experts, fp8: bool = False, shared=None, first_expert=None):
+    """``FlashFfnWeights`` on the routed experts ``experts`` (w_ug, s_ug, w_dn,
+    s_dn) and a random router and FFN mHC; the shared expert is ``shared`` (its four
+    tensors) or slot 288 of the routed ones. ``first_expert`` (expert parallel): the
+    global id of the rank's first expert, which the host's weights carry with the
+    experts' shape for its op to check against the build key."""
+    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashFfnWeights
+
+    w_ug, s_ug, w_dn, s_dn = experts
+    if shared is None:
+        shared = (w_ug[N_EXPERTS], s_ug[N_EXPERTS], w_dn[N_EXPERTS], s_dn[N_EXPERTS])
+    held = {}
+    if first_expert is not None and "first_expert" in FlashFfnWeights.__struct_fields__:
+        held = dict(
+            experts=w_ug.shape[0],
+            first_expert=first_expert,
+            inter=w_dn.shape[2],
+            shared_inter=shared[2].shape[1],
+        )
+    w_r = (torch.randn(N_EXPERTS, HIDDEN, generator=g, device=device) * 0.02).bfloat16()
+    bias = (torch.rand(N_EXPERTS, generator=g, device=device) - 0.5) * 0.2
+    return FlashFfnWeights(
+        w_r=pack_bf16(w_r),
+        bias=bias,
+        w_ug=w_ug,
+        s_ug=s_ug,
+        w_dn=w_dn,
+        s_dn=s_dn,
+        w_sh_ug=shared[0],
+        s_sh_ug=shared[1],
+        w_sh_dn=shared[2],
+        s_sh_dn=shared[3],
+        **held,
+        hc_fn=torch.randn(N_MIX, HC_MULT * HIDDEN, generator=g, device=device) * 0.01,
+        hc_scale=torch.rand(3, generator=g, device=device) + 0.5,
+        hc_base=torch.randn(N_MIX, generator=g, device=device) * 0.1,
+        g_norm=(
+            ACT_GAIN * (1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device))
+        ).bfloat16(),
+        fp8=fp8,
+    )
+
+
+def kda_weights(rank: int, tp: int, device):
+    """One KDA layer's random attention weights (every rank builds the same) as this
+    rank's shard in SGLang's post-load layout."""
+    from sgl_amd_mono.glm53_flash.gfx942.config import (
+        KDA_DIM,
+        KDA_HEADS,
+        KDA_PROJ,
+    )
+    from sgl_amd_mono.glm53_flash.gfx942.runner import (
+        FlashKdaWeights,
+    )
+
+    g = _gen(1, device)
+    D, PF, HF = KDA_DIM, KDA_PROJ, KDA_HEADS
+    P, H = PF // tp, HF // tp
+
+    def rnd(*shape, scale=1.0):
+        return torch.randn(*shape, generator=g, device=device) * scale
+
+    def sh(t, n):
+        return t[rank * n : (rank + 1) * n]
+
+    wq, wk, wv = (rnd(PF, HIDDEN, scale=HIDDEN**-0.5) for _ in range(3))
+    wb = rnd(HF, HIDDEN, scale=HIDDEN**-0.5)
+    wfa, wga = (rnd(D, HIDDEN, scale=HIDDEN**-0.5) for _ in range(2))
+    w_fb, w_gb = (rnd(PF, D, scale=D**-0.5).bfloat16() for _ in range(2))
+    w_o = rnd(HIDDEN, PF, scale=PF**-0.5).bfloat16()
+    conv = rnd(3, PF, 4, scale=0.5)
+    a_log = torch.log(torch.rand(HF, generator=g, device=device) * 8 + 1)
+    return FlashKdaWeights(
+        hc_fn=rnd(N_MIX, HC_MULT * HIDDEN, scale=0.01),
+        hc_scale=torch.rand(3, generator=g, device=device) + 0.5,
+        hc_base=rnd(N_MIX, scale=0.1),
+        g_norm=(1 + 0.1 * rnd(HIDDEN)).bfloat16(),
+        w_in=torch.cat(
+            [sh(wq, P), sh(wk, P), sh(wv, P), sh(wb, H), wfa, wga]
+        ).bfloat16(),
+        w_fb=sh(w_fb, P).contiguous(),
+        w_gb=sh(w_gb, P).contiguous(),
+        conv_w=torch.cat([sh(conv[i], P) for i in range(3)]).contiguous(),
+        a_log=sh(a_log, H).contiguous(),
+        dt_bias=sh(rnd(PF, scale=0.5), P).contiguous(),
+        w_on=(1 + 0.1 * rnd(D)).float(),
+        w_o=w_o[:, rank * P : (rank + 1) * P].contiguous(),
+    )
+
+
+def kda_state(rows: int, tp: int, device):
+    """SGLang's KDA state pool: bf16 conv [slots, 3, 3P], f32 recurrent
+    [slots, H, 128, 128]; slot 0 is the padding slot."""
+    from sgl_amd_mono.glm53_flash.gfx942.config import (
+        KDA_DIM,
+        KDA_HEADS,
+        KDA_PROJ,
+    )
+    from sgl_amd_mono.glm53_flash.gfx942.runner import (
+        FlashKdaState,
+    )
+
+    g = _gen(3, device)
+    P, H, slots = KDA_PROJ // tp, KDA_HEADS // tp, rows + 2
+    conv = torch.randn(slots, 3, 3 * P, generator=g, device=device).bfloat16()
+    rec = torch.randn(slots, H, KDA_DIM, KDA_DIM, generator=g, device=device) * 0.05
+    idx = torch.arange(1, rows + 1, dtype=torch.int32, device=device)
+    return FlashKdaState(conv_state=conv, rec_state=rec), idx
+
+
+def _fp8_block(w):
+    """FP8 (FNUZ) with f32 128 x 128 block scales, as SGLang holds a block-FP8
+    weight on gfx942: (q, scales)."""
+    R, K = w.shape
+    wb = w.float().view(R // 128, 128, K // 128, 128)
+    s = wb.abs().amax((1, 3)) / FP8_MAX + 1e-12
+    q = (wb / s[:, None, :, None]).clamp(-FP8_MAX, FP8_MAX).to(FP8)
+    return q.view(R, K), s.contiguous()
+
+
+def layer_inputs(rows: int, device, seed: int = 7):
+    """The previous layer's (x, residual, post, comb), its FFN post owed."""
+    g = _gen(seed, device)
+    x = torch.randn(rows, HIDDEN, generator=g, device=device).bfloat16()
+    res = torch.randn(rows, HC_MULT, HIDDEN, generator=g, device=device).bfloat16()
+    post = torch.rand(rows, HC_MULT, 1, generator=g, device=device) * 2
+    comb = torch.softmax(
+        torch.randn(rows, HC_MULT, HC_MULT, generator=g, device=device), -1
+    )
+    return x, res, post, comb
+
+
+def dense_weights(rank: int, tp: int, device, shuffled: bool = False):
+    """One dense layer's random FFN weights (every rank builds the same) as this
+    rank's shard: gate | up and down FP8 with 128 x 128 block scales, row-major or in
+    AITER's (16, 16) layout."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashDenseWeights
+
+    g = _gen(4, device)
+    I = DENSE_INTER // tp
+    lo, hi = rank * I, (rank + 1) * I
+
+    def rnd(*shape, scale=1.0):
+        return torch.randn(*shape, generator=g, device=device) * scale
+
+    gate, gs = _fp8_block(rnd(DENSE_INTER, HIDDEN, scale=HIDDEN**-0.5))
+    up, us = _fp8_block(rnd(DENSE_INTER, HIDDEN, scale=HIDDEN**-0.5))
+    down, ds = _fp8_block(rnd(HIDDEN, DENSE_INTER, scale=DENSE_INTER**-0.5))
+    w_ug = torch.cat([gate[lo:hi], up[lo:hi]]).contiguous()
+    s_ug = torch.cat(
+        [gs[lo // 128 : hi // 128], us[lo // 128 : hi // 128]]
+    ).contiguous()
+    w_dn = down[:, lo:hi].contiguous()
+    s_dn = ds[:, lo // 128 : hi // 128].contiguous()
+    if shuffled:
+        w_ug, w_dn = shuffle_weight(w_ug, (16, 16)), shuffle_weight(w_dn, (16, 16))
+    return FlashDenseWeights(
+        w_ug=w_ug,
+        s_ug=s_ug,
+        w_dn=w_dn,
+        s_dn=s_dn,
+        hc_fn=rnd(N_MIX, HC_MULT * HIDDEN, scale=0.01),
+        hc_scale=torch.rand(3, generator=g, device=device) + 0.5,
+        hc_base=rnd(N_MIX, scale=0.1),
+        g_norm=(1 + 0.1 * rnd(HIDDEN)).bfloat16(),
+        shuffled=shuffled,
+    )
+
+
+# vocabulary rows a rank holds in the test's embedding (the launch takes any count)
+EMBED_ROWS = 1024
+
+
+def embedding(rank: int, tp: int, device):
+    """A random vocab-parallel embedding of ``EMBED_ROWS`` rows a rank: this rank's
+    shard, and the whole table."""
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashEmbedding
+
+    g = _gen(6, device)
+    table = torch.randn(tp * EMBED_ROWS, HIDDEN, generator=g, device=device).bfloat16()
+    lo = rank * EMBED_ROWS
+    shard = table[lo : lo + EMBED_ROWS].contiguous()
+    return FlashEmbedding(weight=shard, start=lo, end=lo + EMBED_ROWS), table
+
+
+def step_inputs(n: int, width: int, tp: int, device) -> dict:
+    """A step of ``n`` rows (int64, as SGLang's decode buffers hold them): tokens of
+    every rank's shard, positions, MLA slots (row 1 SGLang's padding slot 0) and
+    request rows; the KDA slot and row tables to write, of the width."""
+    from sgl_amd_mono.glm53_flash.gfx942.layout import ROW_WORDS
+
+    g = _gen(8, device)
+    ids = torch.randint(0, tp * EMBED_ROWS, (n,), generator=g, device=device)
+    pos = torch.randint(0, 4000, (n,), generator=g, device=device)
+    loc = torch.randint(256, 1 << 20, (n,), generator=g, device=device)
+    if n > 1:
+        loc[1] = 0
+    rpi = torch.randint(1, 60, (n,), generator=g, device=device)
+    return {
+        "ids": ids,
+        "positions": pos,
+        "out_cache_loc": loc,
+        "req_pool_indices": rpi,
+        "slots": torch.full((width,), 77, dtype=torch.int32, device=device),
+        "rows": torch.full((width, ROW_WORDS), 77, dtype=torch.int32, device=device),
+    }
+
+
+def spec_tables(step: dict, slots: torch.Tensor, width: int):
+    """The KDA slot and row tables as the spec's own (torch) tables hold them."""
+    from sgl_amd_mono.glm53_flash.gfx942.config import KPOOL
+    from sgl_amd_mono.glm53_flash.gfx942.layout import (
+        ROW_BT,
+        ROW_POOL_SLOT,
+        ROW_POS,
+        ROW_SLOT,
+        ROW_TAIL_SLOT,
+    )
+
+    n = step["ids"].shape[0]
+    kda = torch.zeros(width, dtype=torch.int32, device=slots.device)
+    kda[:n] = slots[:n]
+    rows = step["rows"].clone()
+    rows[:, : ROW_TAIL_SLOT + 1] = -1
+    rows[:, ROW_BT] = 0
+    loc = step["out_cache_loc"]
+    valid = loc != 0
+    none = torch.full_like(loc, -1)
+    rows[:n, ROW_POS] = torch.where(valid, step["positions"], none).int()
+    rows[:n, ROW_SLOT] = torch.where(valid, loc, none).int()
+    rows[:n, ROW_POOL_SLOT] = torch.where(valid, loc // KPOOL, none).int()
+    rows[:n, ROW_TAIL_SLOT] = torch.where(
+        valid, step["req_pool_indices"] * KPOOL, none
+    ).int()
+    rows[:n, ROW_BT] = torch.arange(n, dtype=torch.int32, device=slots.device)
+    return kda, rows
+
+
+def head_weights(rank: int, tp: int, device):
+    """The tail's random final-norm weight and this rank's LM-head rows (every rank
+    builds the same whole head)."""
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashHeadWeights
+
+    g = _gen(9, device)
+    rows = VOCAB // tp
+    w = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=device)
+    for r in range(tp):  # this rank's rows of the same random head, a shard at a time
+        part = (torch.randn(rows, HIDDEN, generator=g, device=device) * 0.02).bfloat16()
+        if r == rank:
+            w.copy_(part)
+    norm = (1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device)).bfloat16()
+    return FlashHeadWeights(g_norm=norm, w_head=w)
+
+
+def compare_shuffled(args, rank, tp, group, device) -> bool:
+    """One dense launch on row-major and on AITER-shuffled FP8 weights: the outputs
+    and every state write must be bitwise equal."""
+    if args.kind != "dense":
+        raise SystemExit("--compare-shuffled takes --kind dense")
+    results = []
+    for shuffled in (False, True):
+        rt, launches, held, ins = build(
+            args, "dense", rank, tp, group, device, shuffled=shuffled
+        )
+        op, kw = launches[0]
+        out = op.launch(*ins, **kw)
+        torch.cuda.synchronize()
+        results.append([t.clone() for t in (*out, *held)])
+        rt.close()
+    same = all(torch.equal(a, b) for a, b in zip(*results))
+    print(f"rank {rank}: dense shuffled == row-major: {same}", flush=True)
+    return same
+
+
+# router weights and biases whose keys tie after bf16 rounding (see tie_router)
+TIE_GROUPS, TIE_MEMBERS = 24, 12
+TIE_DELTA = 2.0**-12
+
+
+def tie_router(ffn, device):
+    """``ffn`` with router weights and biases whose keys tie after bf16 rounding: 24
+    groups of 12 experts at random ids. Group g reads column j_g with weight 1 and has
+    bias b_g (bf16); its odd members add +-TIE_DELTA x column j2_g, and every member's
+    f32 bias is b_g plus less than a quarter bf16 ulp. The logits are exact in f32 (two
+    nonzero products), so the keys tie exactly in bf16 and differ in f32. Returns the
+    weights and the plain router [288, HIDDEN] bf16."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+
+    g = _gen(11, device)
+    assert TIE_GROUPS * TIE_MEMBERS == N_EXPERTS
+    ids = torch.randperm(N_EXPERTS, generator=g, device=device).view(
+        TIE_GROUPS, TIE_MEMBERS
+    )
+    cols = torch.randperm(HIDDEN, generator=g, device=device)[: 2 * TIE_GROUPS]
+    cols = cols.view(2, TIE_GROUPS)
+    b = ((torch.rand(TIE_GROUPS, generator=g, device=device) - 0.5) * 0.4).bfloat16()
+    b = b.float()
+    ulp = torch.exp2(torch.floor(torch.log2(b.abs())) - 7)
+    w = torch.zeros(N_EXPERTS, HIDDEN, device=device)
+    bias = torch.zeros(N_EXPERTS, device=device)
+    for grp in range(TIE_GROUPS):
+        for m in range(TIE_MEMBERS):
+            e = int(ids[grp, m])
+            w[e, cols[0, grp]] = 1.0
+            if m % 2:
+                w[e, cols[1, grp]] = TIE_DELTA if m % 4 == 1 else -TIE_DELTA
+            eps = (torch.rand((), generator=g, device=device) - 0.5) * 0.5 * ulp[grp]
+            bias[e] = b[grp] + eps
+    w = w.bfloat16()
+    return replace(ffn, w_r=pack_bf16(w), bias=bias), w
+
+
+def ffn_input(rt, rows: int) -> torch.Tensor:
+    """The launch's own RMSNorm'd FFN input rows (bf16), from its scratch."""
+    a = rt.scratch[rt.sc["a"] :].view(torch.int32)[: rows * HIDDEN : 2]
+    return a.contiguous().view(torch.bfloat16).view(rows, HIDDEN)
+
+
+def routed(rt, rows: int) -> torch.Tensor:
+    """The launch's 8 routed experts a row, best first (slot 0 is the shared expert)."""
+    from sgl_amd_mono.glm53_flash.gfx942.config import MOE_SLOTS
+
+    sel = rt.scratch[rt.sc["sel"] :].view(torch.int32)[: 2 * rows * MOE_SLOTS : 2]
+    return sel.view(rows, MOE_SLOTS)[:, 1:].clone()
+
+
+def stock_topk(x, w_r, bias) -> torch.Tensor:
+    """SGLang's top-8 for GLM-5.3-Flash with AITER: bf16 logits and bias into AITER's
+    ``biased_grouped_topk`` (one group, renormalized, scale 2.5), best first."""
+    from aiter import biased_grouped_topk
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import ROUTE_SCALE, TOP_K
+
+    logits = (x.float() @ w_r.float().T).bfloat16()
+    weights = torch.empty(x.shape[0], TOP_K, dtype=torch.float32, device=x.device)
+    ids = torch.empty(x.shape[0], TOP_K, dtype=torch.int32, device=x.device)
+    biased_grouped_topk(logits, bias.bfloat16(), weights, ids, 1, 1, True, ROUTE_SCALE)
+    return ids
+
+
+def key_order(x, w_r, bias, rounded: bool, tie: str) -> torch.Tensor:
+    """Top-8 ids of sigmoid(logits) + bias, best first: logits and bias in bf16
+    (``rounded``) or f32; equal keys in AITER's lane order (``tie="aiter"``) or by
+    lower id (``tie="id"``)."""
+    from sgl_amd_mono.glm53_flash.gfx942.config import TOP_K
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import tie_rank
+
+    logits, b = x.float() @ w_r.float().T, bias.float()
+    if rounded:
+        logits, b = logits.bfloat16().float(), b.bfloat16().float()
+    keys = torch.sigmoid(logits) + b
+    ids = torch.arange(N_EXPERTS, device=x.device)
+    if tie == "aiter":
+        rank = torch.tensor([tie_rank(e) for e in range(N_EXPERTS)], device=x.device)
+    else:
+        rank = ids
+    by_rank = torch.argsort(rank)
+    order = torch.argsort(-keys[:, by_rank], dim=-1, stable=True)
+    return by_rank[order][:, :TOP_K].int()
+
+
+def check_routing(args, rank, tp, group, device) -> bool:
+    """FFN launches on router keys that tie in bf16: the launch's top-8 (order
+    included) equals SGLang's (AITER's ``biased_grouped_topk`` on bf16 logits and bias)
+    on the launch's own FFN input, every draw; and the inputs tell that apart from
+    lower-id ties and from f32 keys (negative controls)."""
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
+
+    key = FlashBuild(
+        rows=args.rows,
+        tp=tp,
+        launches_per_step=1,
+        **moe_key(tp, args.rows),
+        expert_fp8=args.fp8_experts,
+        stop=False,
+    )
+    ffn, w_r = tie_router(ffn_weights(rank, tp, device, args.fp8_experts), device)
+    rt = FlashRuntime(key, stand_in(rank, tp)[0], group, device)
+    rt.set_deadline(args.deadline)
+    op = FlashLayerOp(rt, ffn, 0)
+    ok, by_id, by_f32, rows = True, 0, 0, 0
+    for draw in range(3):
+        g = _gen(20 + draw, device)
+        x = torch.randn(args.rows, HIDDEN, generator=g, device=device).bfloat16()
+        _, res, post, comb = layer_inputs(args.rows, device)
+        op.launch(x / tp, res, post, comb)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        a, got = ffn_input(rt, args.rows), routed(rt, args.rows)
+        same = torch.equal(got, stock_topk(a, w_r, ffn.bias))
+        print(
+            f"rank {rank} draw {draw}: top-8 == AITER biased_grouped_topk {same}",
+            flush=True,
+        )
+        ok = ok and same
+        by_id += int((got != key_order(a, w_r, ffn.bias, True, "id")).any(-1).sum())
+        by_f32 += int(
+            (got != key_order(a, w_r, ffn.bias, False, "aiter")).any(-1).sum()
+        )
+        rows += args.rows
+    print(
+        f"rank {rank}: lower-id ties would differ in {by_id}/{rows} rows, f32 keys "
+        f"in {by_f32}/{rows}",
+        flush=True,
+    )
+    rt.close()
+    return ok and by_id > 0 and by_f32 > 0
+
+
+KINDS = ("ffn", "kda", "dense", "embed", "head")
+
+
+def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
+    """A runtime of ``kind`` at ``args.rows`` rows, ``layers`` launches a step: each
+    layer's op and its launch arguments (its own state), the tensors those launches
+    write, and the step's input. An ``embed`` step has ``args.step_rows`` rows
+    (default: the width)."""
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import (
+        FlashHeadOp,
+        FlashLayerOp,
+        FlashRuntime,
+    )
+
+    kda = kind in ("kda", "dense", "embed")
+    dense = kind in ("dense", "embed")
+    moe = not dense and kind != "head"
+    key = FlashBuild(
+        rows=args.rows,
+        tp=tp,
+        launches_per_step=layers,
+        **(moe_key(tp, args.rows) if moe else dict(inter=GLOBAL_INTER // tp)),
+        kda=kda,
+        dense=dense,
+        dense_shuffled=shuffled and dense,
+        tokens=kind == "embed",
+        head=kind == "head",
+        expert_fp8=args.fp8_experts and moe,
+        stop=False,
+    )
+    rt = FlashRuntime(key, stand_in(rank, tp)[0] if moe else rank, group, device)
+    rt.set_deadline(args.deadline)
+    x, res, post, comb = layer_inputs(args.rows, device)
+    if kind == "head":
+        w = head_weights(rank, tp, device)
+        ops = [FlashHeadOp(rt, w, n) for n in range(layers)]
+        return rt, [(op, {}) for op in ops], [], (x, res, post, comb)
+    ffn = dense_weights(rank, tp, device, shuffled) if dense else None
+    ffn = ffn or ffn_weights(rank, tp, device, args.fp8_experts)
+    attn = kda_weights(rank, tp, device) if kda else None
+    emb = embedding(rank, tp, device)[0] if kind == "embed" else None
+    if kind == "ffn":
+        x = x / tp  # the FFN launch takes this rank's unreduced attention share
+    if kind == "embed":
+        x, res = torch.zeros_like(x), torch.zeros_like(res)
+        post, comb = torch.ones_like(post), torch.zeros_like(comb)
+    launches, held = [], []
+    valid = args.rows - args.pad_rows
+    for n in range(layers):
+        op = FlashLayerOp(
+            rt,
+            ffn,
+            n,
+            kda=attn if kda else None,
+            embedding=emb,
+        )
+        kw = {}
+        if kda:
+            state, idx = kda_state(args.rows, tp, device)
+            idx[valid:] = 0  # not positive: a pad row
+            kw = {"state": state, "state_idx": idx}
+            held += [state.conv_state, state.rec_state]
+        if kind == "embed":
+            step = step_inputs(args.step_rows or args.rows, args.rows, tp, device)
+            kw["step"] = step
+            kw["state_idx"] = idx[: step["ids"].shape[0]].clone()
+            held += [step["slots"], step["rows"]]
+        launches.append((op, kw))
+    return rt, launches, held, (x, res, post, comb)
+
+
+def run_step(kind, launches, ins):
+    """One step: the launches in order, each on the previous one's outputs (the FFN
+    and the tail launches each on the step's input)."""
+    h = ins
+    for op, kw in launches:
+        if kind in ("ffn", "head"):
+            h = op.launch(*ins, **kw)
+        else:
+            h = op.launch(*h, **kw)
+    return h if isinstance(h, tuple) else (h,)
+
+
+def check_replays(args, rank, tp, group, device) -> bool:
+    """A step of ``--layers`` launches of one kind on one runtime (each layer its own
+    state, inputs chained), captured in a graph after an eager step: from the
+    same state, each of ``--replays`` replays gives the eager step's outputs and writes
+    bitwise, with no error word set, and every rank the same output. A step of tails
+    runs them back to back (each tail's logits in the other slot of the last)."""
+    from sgl_amd_mono.common import guard
+
+    rt, launches, held, ins = build(
+        args, args.kind, rank, tp, group, device, args.layers
+    )
+    saved = [t.clone() for t in held]
+
+    def restore():
+        for t, v in zip(held, saved):
+            t.copy_(v)
+
+    def step():
+        out = run_step(args.kind, launches, ins)
+        rt.advance_step()
+        return out
+
+    # eager first: the launch loads its code outside the capture
+    want = [t.clone() for t in step()]
+    torch.cuda.synchronize()
+    want_held = [t.clone() for t in held]
+    restore()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = step()
+    ok = True
+    times = []
+    for n in range(args.replays):
+        restore()
+        torch.cuda.synchronize()
+        # the ranks start a replay together (a launch waits on its peers)
+        dist.barrier(group=group)
+        t0 = time.perf_counter()
+        graph.replay()
+        torch.cuda.synchronize()
+        times.append(time.perf_counter() - t0)
+        same = all(torch.equal(a, b) for a, b in zip(got, want)) and all(
+            torch.equal(a, b) for a, b in zip(held, want_held)
+        )
+        if not same:
+            print(f"rank {rank} replay {n}: differs from the eager step", flush=True)
+            ok = False
+            break
+    words = rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+    xs = [None] * tp
+    dist.all_gather_object(xs, got[0].cpu())
+    agree = all(torch.equal(xs[0], t) for t in xs)
+    print(
+        f"rank {rank}: {args.replays} replays of {args.layers} {args.kind} launches "
+        f"equal the eager step {ok}, error words {words}, ranks agree {agree}",
+        flush=True,
+    )
+    # a diagnostic, not a measurement: random weights, the ranks start a replay
+    # within the barrier's skew of each other. A rank's time holds its waits for the
+    # other ranks' partial rows: the step is as long as its slowest rank's work
+    us = sorted(1e6 * t / args.layers for t in times)
+    if us:
+        print(
+            f"rank {rank}: a replay took {us[len(us) // 2]:.0f} us a launch (median "
+            f"of {len(us)}; fastest {us[0]:.0f}, slowest {us[-1]:.0f})",
+            flush=True,
+        )
+    rt.close()
+    return ok and not any(words) and agree
+
+
+def _dequant(w, s, shuffled: bool) -> torch.Tensor:
+    """A block-FP8 weight (row-major or AITER (16, 16)-shuffled) in f32."""
+    n, k = w.shape
+    if shuffled:
+        w = w.view(torch.uint8).reshape(n // 16, k // 32, 2, 16, 16)
+        w = w.permute(0, 3, 1, 2, 4).reshape(n, k).view(FP8)
+    return w.float() * s.repeat_interleave(128, 0).repeat_interleave(128, 1)
+
+
+def _rel(a, b) -> float:
+    a, b = a.float(), b.float()
+    return ((a - b).norm() / b.norm()).item()
+
+
+# The shared expert's FP8 mid against the one SGLang's own two kernels make of the
+# same FP8 input rows (``check_act``): the launch's arithmetic is theirs, and the
+# order of its gate and up sums is not the GEMM's, which moves the bf16 rounding of
+# about one sum in 8,000 and with it a byte in 50,000 or so. The share of bytes that
+# may differ, and the distance between the two mids as their bytes and scales give
+# them: about ten times the largest measured. Measured 2026-12-20 on MI300X (AITER
+# 620fdaac5), 100 to 400 launches a rank at 6 and 12 rows: at most 16 of 307,200
+# bytes (5.2e-5) and rel 2.6e-4, both on a rank where the largest value of a block
+# was one of those sums, so that the block's scale moved (about 13 bytes at once).
+# Hold them on 100 launches or more.
+SHARED_MID_BYTES = 5e-4
+SHARED_MID_REL = 2.5e-3
+# The same comparison before the quantization, on the f32 mids. Two f32 values are a
+# rounding apart when at most this many f32 values lie between them: an arithmetic
+# that is the kernel's but for a rounding (a reciprocal for the division, another
+# exp2) is a few steps off, a gate or up sum one bf16 value off hundreds or more.
+SHARED_MID_NEAR_STEPS = 16
+# A value further apart is the formula's with the gate, the up or both one bf16 value
+# off, or sits where a gate or up sum is next to zero: there the bf16 values lie
+# closer together than two orders of summing differ, the sum is several of them off
+# and both mids are next to zero. Next to zero: a sum at most this times the rms of
+# its row's gate | up, and both mids at most twice the SwiGLU limit times that. Ten
+# times the largest measured (2026-12-20, as above: of 7,987,200 f32 mids 2,018 not
+# the formula's bits, 1,916 of them with one sum a bf16 value off, the other 102 at
+# such sums, the largest 2.5e-5 of its row's rms).
+SHARED_MID_TINY = 2.5e-4
+
+
+# the spec's dense.x_vs_fp32.rel
+DENSE_X_VS_FP32 = 1.2e-2
+
+
+def check_dense(args, rank, tp, group, device) -> bool:
+    """A dense launch's MLP output against an f32 MLP (dequantized weights, the
+    clamped SwiGLU) on the launch's own FFN input, summed over the ranks: within the
+    spec's ``dense.x_vs_fp32.rel``. With one rank's down scales doubled the launch
+    must fail it (negative control)."""
+    import msgspec
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import SWIGLU_LIMIT
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    results = []
+    for control in (False, True):
+        rt, launches, _, ins = build(args, "dense", rank, tp, group, device)
+        op, kw = launches[0]
+        w = op.w
+        if control and rank == 0:
+            op.w = msgspec.structs.replace(w, s_dn=w.s_dn * 2)
+        out = op.launch(*ins, **kw)
+        torch.cuda.synchronize()
+        a = ffn_input(rt, args.rows).float()
+        gate, up = (a @ _dequant(w.w_ug, w.s_ug, w.shuffled).T).chunk(2, -1)
+        mid = torch.nn.functional.silu(gate.clamp(max=SWIGLU_LIMIT))
+        mid = mid * up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
+        x32 = mid @ _dequant(w.w_dn, w.s_dn, w.shuffled).T
+        dist.all_reduce(x32)
+        valid = args.rows - args.pad_rows
+        results.append(_rel(out[0][:valid], x32[:valid]))
+        rt.close()
+    ok = results[0] <= DENSE_X_VS_FP32 < results[1]
+    print(
+        f"rank {rank}: dense x vs f32 MLP rel {results[0]:.3e} (bound "
+        f"{DENSE_X_VS_FP32}); one rank's down scales x2: {results[1]:.3e} (caught "
+        f"{results[1] > DENSE_X_VS_FP32})",
+        flush=True,
+    )
+    return ok
+
+
+def moe_slots(rt, rows: int):
+    """The launch's slots a row: expert ids [rows, 9] (slot 0 the shared expert)
+    and their route weights (f32, 1 for the shared expert)."""
+    from sgl_amd_mono.glm53_flash.gfx942.config import MOE_SLOTS
+
+    def words(name):
+        w = rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * rows * MOE_SLOTS : 2]
+        return w.contiguous().view(rows, MOE_SLOTS)
+
+    return words("sel"), words("prob").view(torch.float32)
+
+
+def _act_fp8(x):
+    """``x`` [..., K] through the launch's FP8 activation quantization, SGLang's on
+    gfx942 (AITER's per_1x128): one f32 scale a 128, the block's largest magnitude (at
+    least ACT_FLOOR) times f32(1 / 240); a value times 1 / scale to the nearest FNUZ
+    value; back in f32."""
+    b = x.float().reshape(*x.shape[:-1], -1, ACT_BLOCK)
+    c = torch.tensor(1.0 / ACT_MAX, dtype=torch.float32, device=x.device)
+    scale = b.abs().amax(-1, keepdim=True).clamp_min(ACT_FLOOR) * c
+    # the block's maximum is within an f32 rounding of ACT_MAX: the cast's range
+    q = (b * (1.0 / scale)).clamp(-ACT_MAX, ACT_MAX).to(FP8).float()
+    return (q * scale).reshape(x.shape)
+
+
+def _served_fp8(x):
+    """``x`` [..., K] through the FP8 quantization inside AITER's fused clamp + SiLU +
+    multiply, which makes the shared expert's mid on a server: one f32 scale a 128, the
+    block's largest magnitude (at least ACT_FLOOR) over 240; back in f32."""
+    b = x.float().reshape(*x.shape[:-1], -1, ACT_BLOCK)
+    # a tensor divisor: by a Python scalar torch multiplies by its reciprocal on a card,
+    # which is per_1x128's scale and not this kernel's
+    top = torch.tensor(ACT_MAX, dtype=torch.float32, device=x.device)
+    scale = b.abs().amax(-1, keepdim=True).clamp_min(ACT_FLOOR) / top
+    q = (b * (1.0 / scale)).clamp(-ACT_MAX, ACT_MAX).to(FP8).float()
+    return (q * scale).reshape(x.shape)
+
+
+def _mid_ref(a, w_ug, s_ug, quant: bool, served: bool = False):
+    """An expert's mid in f32 on rows ``a``: the clamped SwiGLU of gate | up (its
+    (16, 16)-shuffled block-FP8 tensor); with ``quant`` on the FP8-quantized input and
+    rounded to bf16, as the launch publishes a routed slot's. ``served``: as a
+    server's two kernels make the shared expert's, and the launch with them
+    (``check_act``): gate | up rounded to bf16, as its GEMM writes them, and the
+    product left in f32."""
+    from sgl_amd_mono.glm53_flash.gfx942.config import SWIGLU_LIMIT
+
+    x = _act_fp8(a) if quant else a
+    gu = x @ _dequant(w_ug, s_ug, True).T
+    if served:
+        gu = gu.bfloat16().float()
+    gate, up = gu.chunk(2, -1)
+    if quant:
+        _CLAMPED[0] += int((gate > SWIGLU_LIMIT).sum())
+        _CLAMPED[1] += int((up.abs() > SWIGLU_LIMIT).sum())
+        _CLAMPED[2] += gate.numel()
+    mid = torch.nn.functional.silu(gate.clamp(max=SWIGLU_LIMIT))
+    mid = mid * up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
+    return mid.bfloat16().float() if quant and not served else mid
+
+
+def _mlp_ref(a, w_ug, s_ug, w_dn, s_dn, quant: bool, served: bool = False):
+    """One block-FP8 expert (its gate | up and down tensors as this rank holds them,
+    (16, 16)-shuffled) in f32 on rows ``a``: the clamped SwiGLU of gate | up, then
+    down; with ``quant`` its input and its mid (rounded to bf16 first, as the launch
+    publishes it) through the launch's FP8 quantization. ``served`` (with ``quant``):
+    its mid as a server makes the shared expert's (``_mid_ref``, ``_served_fp8``)."""
+    mid = _mid_ref(a, w_ug, s_ug, quant, served)
+    if served:
+        mid = _served_fp8(mid)
+    elif quant:
+        mid = _act_fp8(mid)
+    return mid @ _dequant(w_dn, s_dn, True).T
+
+
+def _expert_ref(a, w, e: int, quant: bool, served: bool = False):
+    """Slot ``e`` of this rank's routed tensors (experts sliced by TP: the expert's
+    slice, 288 the shared expert's) in f32 on rows ``a`` (``_mlp_ref``)."""
+    return _mlp_ref(a, w.w_ug[e], w.s_ug[e], w.w_dn[e], w.s_dn[e], quant, served)
+
+
+def _moe_ref(
+    a, w, sel, prob, rank: int, tp: int, valid: int, quant: bool, served: bool = True
+):
+    """This rank's part of the f32 MoE on rows ``a`` with the launch's slots ``sel``
+    and route weights ``prob`` (slot 0 the shared expert): experts sliced by TP, every
+    slot's slice; under expert parallel the routed slots whose expert this rank holds
+    (global ids rank * E .., its tensors' index the id less that) and its slice of
+    the shared expert. The ranks' parts add up to the MoE. With ``quant`` the shared
+    expert's mid is a server's (``_mid_ref``), as the launch makes it; ``served``
+    False rounds it to bf16 before its quantization like a routed slot's, the other
+    form a launch could take."""
+    x32 = torch.zeros(a.shape[0], HIDDEN, device=a.device)
+    E = N_EXPERTS // tp
+    for s in range(valid):
+        row = a[s : s + 1]
+        for k in range(sel.shape[1]):
+            e = int(sel[s, k])
+            shared = served and quant and e == N_EXPERTS
+            if not EP:
+                x32[s] += prob[s, k] * _expert_ref(row, w, e, quant, shared)[0]
+            elif e == N_EXPERTS:
+                part = _mlp_ref(
+                    row, w.w_sh_ug, w.s_sh_ug, w.w_sh_dn, w.s_sh_dn, quant, shared
+                )
+                x32[s] += prob[s, k] * part[0]
+            elif e // E == rank:
+                x32[s] += prob[s, k] * _expert_ref(row, w, e - rank * E, quant)[0]
+    return x32
+
+
+def _experts_off_by_one(w):
+    """``w`` with this rank's routed experts one place off (a negative control: a
+    wrong index among a rank's experts). The FP8 tensors roll as bytes."""
+    from msgspec.structs import replace
+
+    def roll(t):
+        if t.dtype == FP8:
+            return t.view(torch.uint8).roll(1, 0).view(FP8)
+        return t.roll(1, 0)
+
+    return replace(
+        w, w_ug=roll(w.w_ug), s_ug=roll(w.s_ug), w_dn=roll(w.w_dn), s_dn=roll(w.s_dn)
+    )
+
+
+def ep_route_plan(rows: int, tp: int) -> torch.Tensor:
+    """The experts ``--ep --check-moe`` steers each row to, [rows, 8] global ids, with
+    E = 288 / tp experts a rank: rows 0 .. tp - 1 take all 8 from one rank each (every
+    other rank has none of that row); the next row 8 / tp from every rank, the ranks
+    alternating; the next none from the first half of the ranks; the next the first
+    and the last expert of every rank; the next row 0's experts again (two rows on
+    the same experts); the rest random experts."""
+    E = N_EXPERTS // tp
+    g = torch.Generator().manual_seed(31)
+    plan = []
+    for s in range(rows):
+        if s < tp:
+            r = (3 * s) % tp if tp % 3 else s
+            ids = [r * E + (7 * j + s) % E for j in range(8)]
+        elif s == tp:
+            ids = [r * E + 2 + j for j in range(8 // tp) for r in range(tp)]
+        elif s == tp + 1:
+            half = list(range(tp // 2, tp))
+            ids = [r * E + E - 2 - j for j in range(8 // len(half)) for r in half]
+        elif s == tp + 2:
+            ids = [r * E + k for r in range(tp) for k in (0, E - 1)]
+            ids = (ids + [E // 2 + j for j in range(8)])[:8]
+        elif s == tp + 3:
+            ids = plan[0][::-1]
+        else:
+            ids = torch.randperm(N_EXPERTS, generator=g)[:8].tolist()
+        assert len(set(ids)) == 8, ids
+        plan.append(ids)
+    return torch.tensor(plan)
+
+
+def steer_router(a: torch.Tensor, plan: torch.Tensor) -> torch.Tensor:
+    """A router [288, HIDDEN] (bf16) whose logits on the FFN input rows ``a`` put
+    row s's ``plan[s]`` experts first (logits 3 down to -0.5, every other expert
+    -12): the least-norm solution of a @ W.T = logits, solved on the CPU in f64 (the
+    same on every rank: the launches' FFN input is)."""
+    a64 = a.double().cpu()
+    y = torch.full((a.shape[0], N_EXPERTS), -12.0, dtype=torch.float64)
+    for s in range(plan.shape[0]):
+        y[s, plan[s]] = torch.linspace(3.0, -0.5, 8, dtype=torch.float64)
+    w = y.T @ torch.linalg.solve(a64 @ a64.T, a64)
+    return w.float().bfloat16().to(a.device)
+
+
+# the MoE output against an f32 MoE that quantizes its FFN input and mid as the
+# launch does, on the launch's FFN input, slots and route weights (``--check-moe``)
+MOE_X_VS_REF = 7.5e-3
+
+
+def check_moe(args, rank, tp, group, device) -> bool:
+    """A block-FP8 MoE launch against an f32 MoE (dequantized weights, the clamped
+    SwiGLU, the input and mid through the launch's FP8 quantization) on the launch's
+    own FFN input, slots and route weights, summed over the ranks: within
+    ``MOE_X_VS_REF``; the reference's shared expert makes its mid as a server's two
+    kernels do (``_mid_ref``), which ``--check-act`` holds the launch to byte by
+    byte. Also printed: the distance to the unquantized f32 MoE, and to the
+    FP8-input MoE whose shared expert's mid is rounded to bf16 before its
+    quantization, with the distance between the two references. With one rank's
+    routed down scales doubled, or the shared expert's up-row scales its gate rows',
+    the launch must fail it (negative controls).
+
+    With ``--ep`` (expert parallel) the launch first runs once for its FFN input,
+    then on a router built for that input (``ep_route_plan``): the routing must be the
+    plan's, every row's output is checked alone as well, and a third control gives
+    one rank its experts one place off (a wrong index among a rank's experts)."""
+    import msgspec
+
+    if EP and tp == 1:
+        return check_moe_one_card(args, rank, tp, group, device)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    valid = args.rows - args.pad_rows
+    results, plain, rows_rel, steered = [], None, [], True
+    served, clamped = (0.0, 0.0), (0, 0, 0)
+    digest = ""
+    controls = (None, "down x2", "shared up scales")
+    if EP:
+        controls += ("experts off by one",)
+    for control in controls:
+        rt, launches, _, ins = build(args, "ffn", rank, tp, group, device)
+        op, kw = launches[0]
+        w = op.w
+        if EP:
+            from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+
+            op.launch(*ins, **kw)
+            rt.advance_step()
+            torch.cuda.synchronize()
+            plan = ep_route_plan(args.rows, tp)
+            router = steer_router(ffn_input(rt, args.rows).float(), plan)
+            w = msgspec.structs.replace(w, w_r=pack_bf16(router))
+            op.w = w
+        if control == "down x2" and rank == 0:
+            op.w = msgspec.structs.replace(w, s_dn=w.s_dn * 2)
+        if control == "shared up scales":
+            s = w.s_sh_ug.clone()
+            half = s.shape[0] // 2
+            s[half:] = s[:half]
+            op.w = msgspec.structs.replace(w, s_sh_ug=s)
+        if control == "experts off by one" and rank == tp - 1:
+            op.w = _experts_off_by_one(w)
+        out = op.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        if any(_error_words(rt)):
+            print(f"rank {rank}: error words {_error_words(rt)}", flush=True)
+            return False
+        a = ffn_input(rt, args.rows).float()
+        sel, prob = moe_slots(rt, args.rows)
+        assert bool((sel[:valid, 0] == N_EXPERTS).all())
+        if EP and control is None:
+            got = sel[:, 1:].sort(-1).values.cpu()
+            steered = torch.equal(got, plan.sort(-1).values.int())
+        refs = []
+        for quant in (True, False) if control is None else (True,):
+            _CLAMPED[:] = [0, 0, 0]
+            x32 = _moe_ref(a, w, sel, prob, rank, tp, valid, quant)
+            if quant and control is None:
+                clamped = tuple(_CLAMPED)
+            dist.all_reduce(x32)
+            refs.append(_rel(out[0][:valid], x32[:valid]))
+            if quant and control is None:
+                rows_rel = [_rel(out[0][s], x32[s]) for s in range(valid)]
+                srv = _moe_ref(a, w, sel, prob, rank, tp, valid, True, served=False)
+                dist.all_reduce(srv)
+                served = (
+                    _rel(out[0][:valid], srv[:valid]),
+                    _rel(srv[:valid], x32[:valid]),
+                )
+        if EP and control is None:
+            digest = f"; digest of x {_digest(out[0])[:16]}"
+        results.append(refs[0])
+        if control is None:
+            plain = refs[1]
+            fits = resident(rt, rank)
+        rt.close()
+    ok = results[0] <= MOE_X_VS_REF < min(results[1:]) and fits
+    ok = ok and max(rows_rel) <= MOE_X_VS_REF and steered
+    text = (
+        f"rank {rank}: MoE x vs the FP8-input f32 MoE rel {results[0]:.3e} (bound "
+        f"{MOE_X_VS_REF}; the worst row {max(rows_rel):.3e}; vs an unquantized f32 "
+        f"MoE {plain:.3e}; vs the FP8-input MoE with the shared expert's mid rounded "
+        f"to bf16 before its quantization {served[0]:.3e}, the two references "
+        f"{served[1]:.3e} "
+        f"apart; this rank's part of the reference clamped {clamped[0]} gates and "
+        f"{clamped[1]} ups of {clamped[2]} at the SwiGLU limit); one rank's down "
+        f"scales x2: {results[1]:.3e}, the shared "
+        f"expert's up rows on its gate rows' scales: {results[2]:.3e}"
+    )
+    if EP:
+        text += (
+            f", one rank's experts off by one: {results[3]:.3e}; routing as steered "
+            f"{steered}, rows {[f'{v:.2e}' for v in rows_rel]}{digest}"
+        )
+    print(f"{text} (caught {min(results[1:]) > MOE_X_VS_REF})", flush=True)
+    return ok
+
+
+def check_act(args, rank, tp, group, device, saturated: bool = False) -> bool:
+    """The MoE launch's FP8 activations against SGLang's own quantizer on the same rows
+    (AITER's ``per_1x128``, what a server runs before each expert GEMM on gfx942).
+    ``--launches`` launches on fresh inputs; after each, the launch's bf16 FFN input
+    rows and the bf16 mids of the slots this rank ran are read back from its scratch,
+    with the FP8 bytes and the f32 block scales the launch made of them, and AITER
+    quantizes the same bf16 rows: every scale must be the same bits and every byte the
+    same byte (input rows; routed experts' mids). Control: AITER on the rows turned by
+    one block gives other scales.
+
+    This rank's slice of the shared expert's mid is not quantized by ``per_1x128`` on
+    a server: AITER's block-scale GEMM writes gate | up in bf16 and AITER's fused
+    clamp + SiLU + multiply quantizes its f32 product a 128, the scale the largest
+    magnitude over 240. The launch makes it the same way, and two things are held:
+
+    - the bytes and scales it made of its own f32 mid are that kernel's rule on the
+      same f32 values (``fused``, in torch), bit for bit;
+    - its bytes against the ones those two kernels make of the launch's FP8 input
+      rows (``served``): the same but for the order of the gate and up sums, which
+      moves a bf16 rounding of a sum now and then. At most ``SHARED_MID_BYTES`` of
+      the bytes may differ and the two mids, as their bytes and scales give them, be
+      ``SHARED_MID_REL`` apart. Also printed: the distance between the shared
+      expert's down outputs of the two, and how many gates and ups were past the
+      SwiGLU limit;
+    - its f32 mid against that kernel's formula (``silu_mul``, in torch) on AITER's
+      own gate | up, value by value: where the bits differ a gate or up sum rounded
+      to another bf16 value. So none of them may be a rounding apart
+      (``SHARED_MID_NEAR_STEPS``), and each must be the formula's value with the
+      gate, the up or both one bf16 value off, or sit where one of the two sums is
+      next to zero and both mids with it (``SHARED_MID_TINY``). The formula is
+      checked first: quantized by ``fused`` it must give that kernel's own scales
+      and bytes.
+
+    ``saturated`` (``--check-saturated`` on an ``ffn`` launch): the same on a shared
+    expert whose first gate block's scales are ``SAT_SHARED`` times theirs, so that
+    about half of those 128 gates of every row are past the overflow of the f32 exp
+    (1 + exp(-gate) is +inf, where SiLU's quotient has an infinite divisor) and the
+    others at the SwiGLU limit. Held as well: every row has such a gate; where the
+    server's gate is below ``SAT_GATE`` the launch's f32 mid is a zero, as that
+    kernel's formula gives it (gate / inf x up); every f32 mid and the launch's
+    output are finite. A quotient that is a NaN for an infinite divisor fails all
+    of it."""
+    import msgspec
+    from aiter import QuantType
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+    from aiter.ops.quant import get_hip_quant
+    from aiter.ops.triton.fusions.fused_clamp_act_mul import fused_clamp_act_mul
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import SWIGLU_LIMIT, TOP_K
+    from sgl_amd_mono.glm53_flash.gfx942.layout import mid_row
+
+    if not EP:
+        raise SystemExit("--check-act takes --kind ffn --ep")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    quant = get_hip_quant(QuantType.per_1x128)
+    rows = args.rows
+    rt, launches, _, _ = build(args, "ffn", rank, tp, group, device)
+    op, kw = launches[0]
+    w = op.w
+    if saturated:
+        # this rank's first gate block: 128 gate rows, every block of columns
+        s_ug = w.s_sh_ug.clone()
+        s_ug[0] *= SAT_SHARED
+        w = op.w = msgspec.structs.replace(w, s_sh_ug=s_ug)
+    w_ug32 = _dequant(w.w_sh_ug, w.s_sh_ug, True)
+    w_dn32 = _dequant(w.w_sh_dn, w.s_sh_dn, True)
+    key = rt.key
+    r_inter, sh_inter = key.inter, key.shared_inter or key.inter
+    mid_cols = mid_row(r_inter, sh_inter)
+    me, _ = stand_in(rank, tp)
+    first = me * key.experts
+
+    def words(name, n):
+        """The first n value words of a mailbox (a pair is value, tag)."""
+        return rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * n : 2].contiguous()
+
+    def stock(x):
+        y, sc = quant(x.contiguous(), quant_dtype=FP8)
+        return y.contiguous().view(torch.uint8).view(x.shape), sc.float().view(
+            x.shape[0], -1
+        )
+
+    names = ("input rows", "routed mids", "shared mids")
+    tot = {
+        n: [0, 0, 0, 0] for n in names
+    }  # blocks, scales that differ, bytes, bytes that differ
+
+    def fused(x):
+        """The quantization of AITER's fused clamp + SiLU + multiply (``_fp8_quant_op``)
+        of f32 values, in torch: the scale a 128 is max(largest magnitude, ACT_FLOOR)
+        / ACT_MAX, a value x (1 / scale) to the nearest FP8 value. The divisor is a
+        tensor: by a Python scalar torch multiplies by the reciprocal on a card."""
+        b = x.contiguous().view(x.shape[0], -1, ACT_BLOCK)
+        top = torch.tensor(ACT_MAX, dtype=torch.float32, device=x.device)
+        sc = b.abs().amax(-1).clamp_min(ACT_FLOOR) / top
+        y = (b * (1.0 / sc)[..., None]).clamp(-ACT_MAX, ACT_MAX).to(FP8)
+        return y.contiguous().view(torch.uint8).view(x.shape), sc
+
+    unit = torch.ones((), dtype=torch.float32, device=device)
+    log2e = torch.tensor(1.44269504089, dtype=torch.float32, device=device)
+
+    def silu_mul(gate, up):
+        """What AITER's fused clamp + SiLU + multiply quantizes, in torch: the f32
+        product of its f32 gate and up (``_silu_exp2``; the gate clamped from above,
+        the up both ways). Every operand is a tensor, as in ``fused``."""
+        up = up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
+        gate = gate.clamp(max=SWIGLU_LIMIT)
+        return gate / (unit + torch.exp2(-(gate * log2e))) * up
+
+    def bf16_off(x, k):
+        """The bf16 values ``k`` (1 or -1) values further from zero than ``x``'s (a
+        zero stays a zero going nearer)."""
+        bits = x.contiguous().view(torch.int16).int() & 0xFFFF
+        mag = ((bits & 0x7FFF) + k).clamp(0, 0x7F7F)
+        bits = (bits & 0x8000) | mag
+        bits = torch.where(bits >= 0x8000, bits - 0x10000, bits)
+        return bits.to(torch.int16).view(torch.bfloat16)
+
+    def compare(name, x, got8, got_s, rule=stock):
+        ref8, ref_s = rule(x)
+        got8, got_s = got8.contiguous(), got_s.contiguous()
+        t = tot[name]
+        t[0] += ref_s.numel()
+        t[1] += int((ref_s.view(torch.int32) != got_s.view(torch.int32)).sum())
+        t[2] += ref8.numel()
+        t[3] += int((ref8 != got8).sum())
+        return ref_s
+
+    # against a server's shared mid: blocks, scales that differ, bytes, bytes that
+    # differ, of them by one FP8 step, gate | up values, of them the f32 GEMM's differ,
+    # bytes 0x80 on either side (no number in FNUZ), the server's gates past the SwiGLU
+    # limit, its ups past it either way
+    srv = [0] * 10
+    # squared norms, each a difference and what it is taken against: the mids, the
+    # shared expert's down outputs, gate | up (AITER's GEMM against an f32 GEMM)
+    sq = [0.0] * 6
+    # the f32 mids against the kernel's formula on AITER's gate | up: values, of them
+    # not the same bits, of those a rounding apart; the formula quantized by ``fused``
+    # against the kernel's own output: scales that differ, bytes that differ; and of
+    # the values further apart, those that are the formula with one of gate and up a
+    # bf16 value off, with both, those where a sum is next to zero, the rest
+    f32 = [0] * 9
+    tiny = [0.0]  # the largest such sum met, over its row's rms
+    # ``saturated``: the server's gates below SAT_GATE, of them the launch's f32 mids
+    # that are not a zero, rows without such a gate, f32 mids that are not finite,
+    # values of the launch's output that are not; then the server's gates from
+    # SAT_GATE up to SAT_BAND, and of them the mids whose bits are not the formula's
+    sat = [0] * 7
+
+    def value(q8, s):
+        """FP8 bytes [rows, n] and their f32 block scales, in f32."""
+        return q8.contiguous().view(FP8).float() * s.repeat_interleave(ACT_BLOCK, 1)
+
+    def place(q8):
+        """A byte's place on the FNUZ scale: its 7 magnitude bits, signed."""
+        b = q8.int()
+        return (b & 0x7F) * (1 - 2 * (b >> 7))
+
+    def served(x8, xs, got8, got_s, got32):
+        """The launch's FP8 mid of its slice of the shared expert against a server's of
+        the same FP8 input rows ``x8`` (scales ``xs``): AITER's block-scale GEMM on the
+        (16, 16)-shuffled gate | up tensor, its bf16 output through AITER's fused clamp
+        + SiLU + multiply, quantized a 128 inside that kernel. The GEMM's scale operand
+        is column-major, as SGLang hands it over. ``got32`` is the launch's f32 mid,
+        against the kernel's formula on the same gate | up."""
+        x8 = x8.contiguous().view(FP8)
+        gu = gemm_a8w8_blockscale_bpreshuffle(
+            x8,
+            w.w_sh_ug.contiguous().view(FP8),
+            xs.t().contiguous().t(),
+            w.s_sh_ug.contiguous(),
+            dtype=torch.bfloat16,
+        )
+        ref8, ref_s = fused_clamp_act_mul(
+            gu.contiguous(),
+            swiglu_limit=SWIGLU_LIMIT,
+            activation="silu",
+            dtype_quant=FP8,
+        )
+        ref8 = ref8.contiguous().view(torch.uint8).view(got8.shape)
+        ref_s = ref_s.float().contiguous().view(got_s.shape)
+        got8, got_s = got8.contiguous(), got_s.contiguous()
+        srv[0] += ref_s.numel()
+        srv[1] += int((ref_s.view(torch.int32) != got_s.view(torch.int32)).sum())
+        srv[2] += ref8.numel()
+        srv[3] += int((ref8 != got8).sum())
+        srv[4] += int(((place(ref8) - place(got8)).abs() == 1).sum())
+        srv[7] += int((ref8 == 0x80).sum()) + int((got8 == 0x80).sum())
+        # the same GEMM in f32 on the dequantized rows: says the call above is the
+        # shared expert's gate | up (a wrong layout is far off, not a rounding apart)
+        gu32 = (value(x8, xs) @ w_ug32.T).bfloat16()
+        gate, up = gu.float().chunk(2, -1)
+        srv[8] += int((gate > SWIGLU_LIMIT).sum())
+        srv[9] += int((up.abs() > SWIGLU_LIMIT).sum())
+        srv[5] += gu.numel()
+        srv[6] += int((gu32.view(torch.int16) != gu.view(torch.int16)).sum())
+        # before the quantization: the formula on this gate | up is the kernel's when
+        # ``fused`` makes the kernel's scales and bytes of it; the launch's f32 mid
+        # against it, in f32 steps (the bits of two values of one sign, subtracted)
+        ref32 = silu_mul(gate, up)
+        if saturated:
+            bits = got32.contiguous().view(torch.int32)
+            over = gate < SAT_GATE
+            band = (gate >= SAT_GATE) & (gate < SAT_BAND)
+            sat[0] += int(over.sum())
+            sat[1] += int((over & ((bits & 0x7FFFFFFF) != 0)).sum())
+            sat[2] += int((over.sum(-1) == 0).sum())
+            sat[3] += int((~torch.isfinite(got32)).sum())
+            sat[5] += int(band.sum())
+            sat[6] += int((band & (bits != ref32.contiguous().view(torch.int32))).sum())
+        m8, m_s = fused(ref32)
+        f32[3] += int((m_s.view(torch.int32) != ref_s.view(torch.int32)).sum())
+        f32[4] += int((m8 != ref8).sum())
+        a = got32.contiguous().view(torch.int32).long()
+        b = ref32.contiguous().view(torch.int32).long()
+        zeros = ((a | b) & 0x7FFFFFFF) == 0
+        steps = (a - b).abs()
+        near = (((a ^ b) >= 0) & (steps <= SHARED_MID_NEAR_STEPS)) | zeros
+        f32[0] += a.numel()
+        f32[1] += int((a != b).sum())
+        f32[2] += int(((a != b) & near).sum())
+        far = (a != b) & ~near
+        if bool(far.any()):
+            # a sum that rounded to the next bf16 value: the launch's mid is then the
+            # formula's with that gate or up (or both) one bf16 value off
+            g16, u16 = gu.chunk(2, -1)
+            one_off = torch.zeros_like(far)
+            both_off = torch.zeros_like(far)
+            got = got32.contiguous().view(torch.int32)
+            for kg in (0, 1, -1):
+                for ku in (0, 1, -1):
+                    if kg == 0 and ku == 0:
+                        continue
+                    g2 = g16 if kg == 0 else bf16_off(g16, kg)
+                    u2 = u16 if ku == 0 else bf16_off(u16, ku)
+                    hit = silu_mul(g2.float(), u2.float()).view(torch.int32) == got
+                    if kg == 0 or ku == 0:
+                        one_off |= hit
+                    else:
+                        both_off |= hit
+            f32[5] += int((far & one_off).sum())
+            f32[6] += int((far & ~one_off & both_off).sum())
+            rest = far & ~one_off & ~both_off
+            if bool(rest.any()):
+                rms = gu.float().square().mean(-1, keepdim=True).sqrt()
+                low = torch.minimum(g16.float().abs(), u16.float().abs()) / rms
+                top = 2 * SWIGLU_LIMIT * SHARED_MID_TINY * rms
+                zero = (low <= SHARED_MID_TINY) & (
+                    torch.maximum(got32.abs(), ref32.abs()) <= top
+                )
+                f32[7] += int((rest & zero).sum())
+                f32[8] += int((rest & ~zero).sum())
+                tiny[0] = max(tiny[0], float(low[rest].max()))
+        mine, theirs = value(got8, got_s), value(ref8, ref_s)
+        pairs = (
+            (mine - theirs, theirs),
+            ((mine - theirs) @ w_dn32.T, theirs @ w_dn32.T),
+            (gu32.float() - gu.float(), gu.float()),
+        )
+        for i, (d, ref) in enumerate(pairs):
+            sq[2 * i] += float(d.double().square().sum())
+            sq[2 * i + 1] += float(ref.double().square().sum())
+
+    control = True
+    for n in range(args.launches):
+        x, res, post, comb = layer_inputs(rows, device, seed=100 + n)
+        out = op.launch((x / tp).contiguous(), res, post, comb, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        if any(_error_words(rt)):
+            print(f"rank {rank} launch {n}: error words {_error_words(rt)}", flush=True)
+            return False
+        if saturated:
+            sat[4] += sum(int((~torch.isfinite(t.float())).sum()) for t in out)
+        a = ffn_input(rt, rows).clone()
+        xq = words("xq", rows * HIDDEN // 4).view(torch.uint8).view(rows, HIDDEN)
+        xqs = words("xqs", rows * HIDDEN // ACT_BLOCK).view(torch.float32)
+        ref_s = compare("input rows", a, xq, xqs.view(rows, -1))
+        if n == 0:
+            turned = stock(a.roll(ACT_BLOCK, 1))[1]
+            control = not torch.equal(turned, ref_s)
+        sel, _ = moe_slots(rt, rows)
+        mid = words("mid", rows * mid_cols // 2).view(torch.bfloat16)
+        mid = mid.view(rows, mid_cols)
+        midq = (
+            words("midq", rows * mid_cols // 4).view(torch.uint8).view(rows, mid_cols)
+        )
+        mids = words("midqs", rows * mid_cols // ACT_BLOCK).view(torch.float32)
+        mids = mids.view(rows, mid_cols // ACT_BLOCK)
+        # the routed slots this rank ran: slot k + 1 of a row holds pick k
+        mine = (sel[:, 1:] >= first) & (sel[:, 1:] < first + key.experts)
+        r, k = mine.nonzero(as_tuple=True)
+        if r.numel():
+            cols = k[:, None] * r_inter + torch.arange(r_inter, device=device)[None]
+            blocks = cols[:, ::ACT_BLOCK] // ACT_BLOCK
+            compare(
+                "routed mids",
+                mid[r[:, None], cols],
+                midq[r[:, None], cols],
+                mids[r[:, None], blocks],
+            )
+        sh = slice(TOP_K * r_inter, TOP_K * r_inter + sh_inter)
+        shb = slice(sh.start // ACT_BLOCK, sh.stop // ACT_BLOCK)
+        mid_sh = words("mid_sh", rows * sh_inter).view(torch.float32)
+        mid_sh = mid_sh.view(rows, sh_inter)
+        compare("shared mids", mid_sh, midq[:, sh], mids[:, shb], fused)
+        served(xq, xqs.view(rows, -1), midq[:, sh], mids[:, shb], mid_sh)
+    fits = resident(rt, rank)
+    rt.close()
+    ok = fits and control
+    for name in names:
+        b, ds, by, dby = tot[name]
+        same = ds == 0 and dby == 0 and b > 0
+        ok = ok and same
+        rule = "fused clamp + SiLU + multiply" if name == "shared mids" else "per_1x128"
+        print(
+            f"rank {rank}: {name} over {args.launches} launches: {b} blocks, the scale "
+            f"differs from AITER's {rule} in {ds}; {by} bytes, {dby} differ: "
+            f"{'the same bytes' if same else 'NOT the same'}",
+            flush=True,
+        )
+    print(
+        f"rank {rank}: AITER on the rows turned by one block gives other scales "
+        f"{control}; the launch's FP8 activations are SGLang's {ok}",
+        flush=True,
+    )
+    rel = [(sq[2 * i] / max(sq[2 * i + 1], 1e-300)) ** 0.5 for i in range(3)]
+    b, ds, by, dby, one, g, dg, nan, gclamp, uclamp = srv
+    # the comparison is sound when AITER's GEMM is the shared expert's gate | up (the
+    # f32 GEMM a bf16 rounding apart) and every byte is a number; the launch's mid is
+    # a server's when no more than the order of the sums separates them
+    sound = b > 0 and nan == 0 and rel[2] <= 1e-2
+    close = sound and dby <= SHARED_MID_BYTES * by and rel[0] <= SHARED_MID_REL
+    print(
+        f"rank {rank}: shared mids against a server's (AITER's block-scale GEMM, then "
+        f"its fused clamp + SiLU + multiply quantizing the f32 product) over "
+        f"{args.launches} launches: {b} blocks, the scale differs in {ds} "
+        f"({ds / max(b, 1):.3%}); {by} bytes, {dby} differ ({dby / max(by, 1):.3%}), "
+        f"{one} of them by one FP8 step, {nan} bytes 0x80; the mid as its bytes and "
+        f"scales give it differs by rel {rel[0]:.3e}, the shared expert's down output "
+        f"of it by rel {rel[1]:.3e}; AITER's gate | up against an f32 GEMM on the same "
+        f"FP8 rows: {dg} of {g} bf16 values differ, rel {rel[2]:.3e}; of them "
+        f"{gclamp} gates and {uclamp} ups are past the SwiGLU limit (clamped); a "
+        f"sound measurement {sound}; a server's but for the order of the sums "
+        f"(at most {SHARED_MID_BYTES:.2%} of the bytes, rel {SHARED_MID_REL}) {close}",
+        flush=True,
+    )
+    n32, d32, near32, ms, m8, one_off, both_off, at_zero, neither = f32
+    formula = b > 0 and ms == 0 and m8 == 0
+    exact = formula and near32 == 0 and neither == 0
+    print(
+        f"rank {rank}: shared mids in f32 against that kernel's formula on AITER's own "
+        f"gate | up over {args.launches} launches: the formula quantized is the "
+        f"kernel's output {formula} ({ms} of {b} scales and {m8} of {by} bytes differ); "
+        f"{n32} f32 mids, {d32} not the same bits ({d32 / max(n32, 1):.3%}), "
+        f"{near32} of them a rounding apart (within {SHARED_MID_NEAR_STEPS} f32 "
+        f"steps); of the others {one_off} are the formula with the gate or the up one "
+        f"bf16 value off, {both_off} with both, {at_zero} sit where a sum is next to "
+        f"zero (the largest {tiny[0]:.1e} of its row's rms, at most "
+        f"{SHARED_MID_TINY}), {neither} are neither; the launch's arithmetic is the "
+        f"kernel's wherever the sums are {exact}",
+        flush=True,
+    )
+    if saturated:
+        over, not_zero, bare, not_finite, out_bad, band, band_off = sat
+        held = over > 0 and not_zero == 0 and bare == 0
+        held = held and not_finite == 0 and out_bad == 0
+        print(
+            f"rank {rank}: the shared expert's first gate block at {SAT_SHARED:g} "
+            f"times its scales over {args.launches} launches: {over} of the server's "
+            f"gates are below {SAT_GATE} (past the overflow of the f32 exp), {bare} "
+            f"rows have none; there the launch's f32 mid is a zero, the formula's "
+            f"value, but for {not_zero}; {not_finite} f32 mids and {out_bad} values "
+            f"of the launch's output are not finite; {band} gates from {SAT_GATE} "
+            f"to {SAT_BAND} (next to the overflow, and where the divisor's "
+            f"reciprocal is below the smallest normal f32), {band_off} mids there "
+            f"not the formula's bits; SGLang's values past the overflow {held}",
+            flush=True,
+        )
+        return ok and close and exact and held
+    return ok and close and exact
+
+
+def check_moe_one_card(args, rank, tp, group, device) -> bool:
+    """``--ep --check-moe`` in ONE process (torchrun with one rank): the
+    expert-parallel MoE on one card. The process runs the launch ``--ranks`` N (4)
+    times as a single rank, standing for rank r = 0 .. N - 1 of N in turn: that
+    rank's whole experts and its slice of the shared one, the launch's ``rank``
+    argument r, no peers (the kernel's single-rank form, a test-only shape: its
+    output is that rank's partial rows, rounded to bf16 as it would push them). On
+    the steered routing of ``--check-moe``:
+
+    - each rank's partial against the reference's part of that rank;
+    - the partials added in rank order as the MoE reduce adds them (f32, then bf16)
+      against the whole reference, within ``MOE_X_VS_REF``, every row alone too: these
+      are the bytes the launch on N ranks gives (its digest is printed, to compare);
+    - the negative controls of ``--check-moe``, each changing one stand-in's weights.
+
+    What it does not run: the ranks' exchange itself (the MoE reduce's pushes and
+    polls), which is the launch on N cards' to show."""
+    import msgspec
+
+    from sgl_amd_mono.glm53_flash.gfx942 import config
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
+
+    assert tp == 1 and EP and 1 in config.TP_SIZES
+    N = args.ranks
+    torch.backends.cuda.matmul.allow_tf32 = False
+    valid = args.rows - args.pad_rows
+    key = FlashBuild(
+        rows=args.rows,
+        tp=1,
+        launches_per_step=1,
+        inter=GLOBAL_INTER,
+        experts=N_EXPERTS // N,
+        shared_inter=GLOBAL_INTER // N,
+        grouped=MAJOR,
+        expert_fp8=True,
+        stop=False,
+    )
+    # one rank's attention share is the whole sum
+    ins = layer_inputs(args.rows, device)
+    plan = ep_route_plan(args.rows, N)
+    router, a0, sel0 = None, None, None
+    parts, refs, plain, changed = [], [], [], {}
+    served = []
+    clamped = [0, 0, 0]
+    ok, fits = True, True
+
+    def run(op, rt):
+        out = op.launch(*ins)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = _error_words(rt)
+        if any(words):
+            print(f"stand-in for rank {rt.rank}: error words {words}", flush=True)
+        return out[0].clone(), not any(words)
+
+    for r in range(N):
+        rt = FlashRuntime(key, r, group, device)
+        rt.set_deadline(args.deadline)
+        w = ffn_weights(r, N, device)
+        op = FlashLayerOp(rt, w, 0)
+        _, good = run(op, rt)
+        ok = ok and good
+        a = ffn_input(rt, args.rows).float()
+        if router is None:
+            router, a0 = steer_router(a, plan), a
+        same_a = torch.equal(a, a0)
+        w = msgspec.structs.replace(w, w_r=pack_bf16(router))
+        op.w = w
+        part, good = run(op, rt)
+        ok = ok and good and same_a
+        sel, prob = moe_slots(rt, args.rows)
+        if sel0 is None:
+            sel0 = sel.clone()
+        same_sel = torch.equal(sel, sel0)
+        ok = ok and same_sel and bool((sel[:valid, 0] == N_EXPERTS).all())
+        _CLAMPED[:] = [0, 0, 0]
+        ref = _moe_ref(a, w, sel, prob, r, N, valid, True)
+        clamped = [c + d for c, d in zip(clamped, _CLAMPED)]
+        parts.append(part)
+        refs.append(ref)
+        plain.append(_moe_ref(a, w, sel, prob, r, N, valid, False))
+        served.append(_moe_ref(a, w, sel, prob, r, N, valid, True, served=False))
+        held = [int((sel[s, 1:] // (N_EXPERTS // N) == r).sum()) for s in range(valid)]
+        print(
+            f"stand-in for rank {r} of {N}: its partial vs the reference's part rel "
+            f"{_rel(part[:valid], ref[:valid]):.3e}; routed slots it holds a row "
+            f"{held}; FFN input and routing as rank 0's {same_a and same_sel}",
+            flush=True,
+        )
+        # the negative controls that change this stand-in's weights
+        controls = {}
+        if r == 0:
+            controls["down x2"] = msgspec.structs.replace(w, s_dn=w.s_dn * 2)
+        scales = w.s_sh_ug.clone()
+        half = scales.shape[0] // 2
+        scales[half:] = scales[:half]
+        controls["shared up scales"] = msgspec.structs.replace(w, s_sh_ug=scales)
+        if r == N - 1:
+            controls["experts off by one"] = _experts_off_by_one(w)
+        for name, wc in controls.items():
+            op.w = wc
+            changed.setdefault(name, {})[r], good = run(op, rt)
+            ok = ok and good
+        if r == 0:
+            fits = resident(rt, r)
+        rt.close()
+        del w, op, controls
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def reduce(ps):
+        """The MoE reduce: the ranks' bf16 partials added in rank order."""
+        total = torch.zeros(args.rows, HIDDEN, device=device)
+        for part in ps:
+            total = total + part.float()
+        return total.bfloat16()
+
+    x, want = reduce(parts), sum(refs)
+    rel = _rel(x[:valid], want[:valid])
+    rows_rel = [_rel(x[s], want[s]) for s in range(valid)]
+    rel_plain = _rel(x[:valid], sum(plain)[:valid])
+    srv = sum(served)
+    rel_srv, apart = _rel(x[:valid], srv[:valid]), _rel(srv[:valid], want[:valid])
+    caught = {
+        name: _rel(reduce([c.get(r, parts[r]) for r in range(N)])[:valid], want[:valid])
+        for name, c in changed.items()
+    }
+    steered = torch.equal(sel0[:, 1:].sort(-1).values.cpu(), plan.sort(-1).values.int())
+    ok = ok and fits and steered and rel <= MOE_X_VS_REF < min(caught.values())
+    ok = ok and max(rows_rel) <= MOE_X_VS_REF
+    print(
+        f"one card as {N} ranks, {args.rows} rows: MoE x (the partials added in rank "
+        f"order) vs the FP8-input f32 MoE rel {rel:.3e} (bound {MOE_X_VS_REF}; the "
+        f"worst row {max(rows_rel):.3e}; vs an unquantized f32 MoE {rel_plain:.3e}; "
+        f"vs the FP8-input MoE with the shared expert's mid rounded to bf16 before "
+        f"its quantization {rel_srv:.3e}, the two references {apart:.3e} apart; the "
+        f"reference clamped {clamped[0]} gates and {clamped[1]} ups of {clamped[2]} "
+        f"at the SwiGLU limit); "
+        f"controls { ({k: f'{v:.3e}' for k, v in caught.items()}) } (caught "
+        f"{min(caught.values()) > MOE_X_VS_REF}); routing as steered {steered}; rows "
+        f"{[f'{v:.2e}' for v in rows_rel]}; digest of x {_digest(x)[:16]}",
+        flush=True,
+    )
+    return ok
+
+
+def check_embed_verify(args, rank, tp, group, device) -> bool:
+    """The launch from the step's tokens in its verify form (``--verify`` L rows a
+    request: what a server runs for layer 0 of an MTP verify step) against the dense
+    verify launch on the gathered embedding rows, on the same weights and state: the
+    outputs and the verify scratch after every row are the same bytes, neither launch
+    touches the committed state, and the step tables the token launch writes equal
+    the spec's. Another token in one row changes the output (negative control)."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
+
+    W, L = args.rows, args.verify
+    U = W // L
+    n = args.step_rows or U * L
+    if n % L or not 0 < n <= U * L:
+        raise SystemExit("--check-embed --verify L takes whole requests of L rows")
+    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    emb, table = embedding(rank, tp, device)
+    step = step_inputs(n, W, tp, device)
+    # a request's committed state slot, for each of its rows
+    idx = torch.arange(1, n // L + 1, dtype=torch.int32, device=device)
+    idx = idx.repeat_interleave(L).contiguous()
+
+    def scratch(state):
+        return replace(
+            state,
+            inter_rec=torch.full(
+                (U + 1, L, H, D, D), float("nan"), dtype=torch.float32, device=device
+            ),
+            inter_conv=torch.zeros(
+                U + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
+            ),
+        )
+
+    def make(tokens):
+        key = FlashBuild(
+            rows=W,
+            tp=tp,
+            launches_per_step=1,
+            inter=GLOBAL_INTER // tp,
+            kda=True,
+            dense=True,
+            tokens=tokens,
+            verify=L,
+            stop=False,
+        )
+        rt = FlashRuntime(key, rank, group, device)
+        rt.set_deadline(args.deadline)
+        op = FlashLayerOp(
+            rt,
+            dense_weights(rank, tp, device),
+            0,
+            kda=kda_weights(rank, tp, device),
+            embedding=emb if tokens else None,
+        )
+        return rt, op
+
+    def run(rt, op, x, **kw):
+        state = scratch(kda_state(U, tp, device)[0])
+        out = op.launch(x, res, post, comb, state=state, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        out = out if isinstance(out, tuple) else (out,)
+        return tuple(t.clone() for t in out), state, _error_words(rt)
+
+    zeros = torch.zeros(W, HIDDEN, dtype=torch.bfloat16, device=device)
+    res = torch.zeros(W, HC_MULT, HIDDEN, dtype=torch.bfloat16, device=device)
+    post = torch.ones(W, HC_MULT, 1, dtype=torch.float32, device=device)
+    comb = torch.zeros(W, HC_MULT, HC_MULT, dtype=torch.float32, device=device)
+    fresh = kda_state(U, tp, device)[0]
+
+    rt_t, op_t = make(True)
+    out_t, st_t, words_t = run(rt_t, op_t, zeros, state_idx=idx, step=step)
+    ok = resident(rt_t, rank)
+    kda, rows = spec_tables(step, idx, W)
+    tables = torch.equal(step["slots"], kda) and torch.equal(step["rows"], rows)
+
+    rt_d, op_d = make(False)
+    x = zeros.clone()
+    x[:n] = table[step["ids"]]
+    out_d, st_d, words_d = run(rt_d, op_d, x, state_idx=kda)
+    other = x.clone()
+    other[0] = table[(step["ids"][0] + 1) % table.shape[0]]
+    out_c, _, words_c = run(rt_d, op_d, other, state_idx=kda)
+
+    same = all(_same_bytes(a, b) for a, b in zip(out_t, out_d))
+    scr = _same_bytes(st_t.inter_rec, st_d.inter_rec) and _same_bytes(
+        st_t.inter_conv, st_d.inter_conv
+    )
+    wrote = bool(torch.isfinite(st_t.inter_rec[: n // L]).all())
+    kept = all(
+        _same_bytes(getattr(st, f), getattr(fresh, f))
+        for st in (st_t, st_d)
+        for f in ("conv_state", "rec_state")
+    )
+    control = not all(_same_bytes(a, b) for a, b in zip(out_t, out_c))
+    words = words_t + words_d + words_c
+    print(
+        f"rank {rank}: verify {L}: {n} of {W} rows from the tokens == the dense verify "
+        f"launch on their rows: outputs {same}, verify scratch {scr} (written "
+        f"{wrote}), committed state untouched {kept}; step tables == the spec's "
+        f"{tables}; another token changes the output {control}; error words {words}",
+        flush=True,
+    )
+    rt_t.close()
+    rt_d.close()
+    return (
+        ok and same and scr and wrote and kept and tables and control and not any(words)
+    )
+
+
+def check_embed(args, rank, tp, group, device) -> bool:
+    """The launch from the step's tokens against the dense launch on the gathered
+    embedding rows (x = the row on every rank; post 1, comb 0, residual 0) on the same
+    weights and state: outputs and state writes bitwise equal, the width's rows past
+    the step's pads; and the step tables it writes equal the spec's torch tables.
+    With ``--verify`` L: the two launches in their verify form
+    (``check_embed_verify``)."""
+    if args.verify > 1:
+        return check_embed_verify(args, rank, tp, group, device)
+
+    def decode_state(s):
+        return (s.conv_state, s.rec_state)
+
+    rt, launches, _, ins = build(args, "embed", rank, tp, group, device)
+    op, kw = launches[0]
+    step = kw["step"]
+    n = step["ids"].shape[0]
+    _, table = embedding(rank, tp, device)
+    state0 = [t.clone() for t in decode_state(kw["state"])]
+    out = [t.clone() for t in op.launch(*ins, **kw)]
+    torch.cuda.synchronize()
+    kda, rows = spec_tables(step, kw["state_idx"], args.rows)
+    tables = torch.equal(step["slots"], kda) and torch.equal(step["rows"], rows)
+    ref_rt, ref_launches, _, _ = build(args, "dense", rank, tp, group, device)
+    ref_op, ref_kw = ref_launches[0]
+    for t, v in zip(decode_state(ref_kw["state"]), state0):
+        t.copy_(v)
+    x = torch.zeros(args.rows, HIDDEN, dtype=torch.bfloat16, device=device)
+    x[:n] = table[step["ids"]]
+    ref = ref_op.launch(x, *ins[1:], state=ref_kw["state"], state_idx=kda)
+    torch.cuda.synchronize()
+    same = all(torch.equal(a, b) for a, b in zip(out, ref))
+    writes = all(
+        torch.equal(a, b)
+        for a, b in zip(decode_state(kw["state"]), decode_state(ref_kw["state"]))
+    )
+    print(
+        f"rank {rank}: {n} of {args.rows} rows from the tokens == the dense launch on "
+        f"their rows: outputs {same}, state writes {writes}; step tables == the "
+        f"spec's {tables}",
+        flush=True,
+    )
+    rt.close()
+    ref_rt.close()
+    return same and writes and tables
+
+
+def check_head(args, rank, tp, group, device) -> bool:
+    """The tail's logits against a torch tail on the same input (the four streams
+    rounded to bf16 as hc_post rounds them, their mean in bf16, the RMSNorm'd rows in
+    bf16, the LM head, bf16 logits) and an f32 tail; ``--launches`` back-to-back tails give the same
+    logits; with the final norm x 1.01 the logits must move well past the launch's
+    own distance (negative control)."""
+    import msgspec
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import EPS
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    rt, launches, _, ins = build(args, "head", rank, tp, group, device)
+    op, _ = launches[0]
+    x, res, post, comb = ins
+    outs = []
+    for _ in range(args.launches):
+        outs.append(op.launch(*ins).clone())
+        rt.advance_step()
+    torch.cuda.synchronize()
+    repeat = all(torch.equal(outs[0], o) for o in outs)
+    S = x.shape[0]
+    streams = post.reshape(S, -1, 1) * x.float()[:, None] + torch.einsum(
+        "sij,sih->sjh", comb, res.float()
+    )
+
+    def tail(h, bf16):
+        n = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + EPS) * op.w.g_norm.float()
+        shard = (n.bfloat16().float() if bf16 else n) @ op.w.w_head.float().T
+        parts = [torch.empty_like(shard) for _ in range(tp)]
+        dist.all_gather(parts, shard.contiguous())
+        out = torch.cat(parts, -1)
+        return out.bfloat16().float() if bf16 else out
+
+    ref = tail(streams.bfloat16().float().mean(1).bfloat16().float(), True)
+    ref32 = tail(streams.mean(1), False)
+    rel, rel32 = _rel(outs[0], ref), _rel(outs[0], ref32)
+    op.w = msgspec.structs.replace(op.w, g_norm=(op.w.g_norm.float() * 1.01).bfloat16())
+    bad = _rel(op.launch(*ins), ref)
+    torch.cuda.synchronize()
+    caught = bad > 4 * rel
+    print(
+        f"rank {rank}: logits vs torch tail rel {rel:.3e}, vs f32 tail {rel32:.3e}; "
+        f"{args.launches} back-to-back tails equal {repeat}; final norm x1.01: rel "
+        f"{bad:.3e} (caught {caught})",
+        flush=True,
+    )
+    rt.close()
+    return rel < 2e-3 and rel32 < 1e-2 and repeat and caught
+
+
+def _max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a.float() - b.float()).abs().max()) if a.numel() else 0.0
+
+
+def check_verify(args, rank, tp, group, device) -> bool:
+    """An MTP verify launch (``--verify`` rows a request, ``--rows`` wide: whole
+    requests, then pad rows) against the requests' draft tokens run one decode
+    launch a token, on the same weights, inputs and state: each row's output equals
+    its token's decode output; the verify scratch after token j equals the state
+    after j + 1 decode launches and the committed state is unchanged."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.common import guard
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
+
+    kind, L, W = args.kind, args.verify, args.rows
+    if kind != "kda":
+        raise SystemExit("--verify alone takes --kind kda")
+    assert 2 <= L <= W
+    R = W // L
+    # the decode launches at the same width (a width's tiles set its sums' order):
+    # the requests' rows, then pads
+    DW = W
+
+    def runtime(rows, verify):
+        key = FlashBuild(
+            rows=rows,
+            tp=tp,
+            launches_per_step=1,
+            **moe_key(tp, rows),
+            kda=True,
+            verify=verify,
+            expert_fp8=args.fp8_experts,
+            stop=False,
+        )
+        rt = FlashRuntime(key, rank, group, device)
+        rt.set_deadline(args.deadline)
+        return rt
+
+    vrt, drt = runtime(W, L), runtime(DW, 1)
+    ffn = ffn_weights(rank, tp, device, args.fp8_experts)
+    attn = kda_weights(rank, tp, device)
+    vop = FlashLayerOp(vrt, ffn, 0, kda=attn)
+    dop = FlashLayerOp(drt, ffn, 0, kda=attn)
+    x, res, post, comb = layer_inputs(W, device)
+    ins = (x, res, post, comb)
+
+    def rows_of(t, j):
+        """Decode step j's input rows: request r's row r * L + j, then pads."""
+        out = torch.zeros((DW,) + tuple(t.shape[1:]), dtype=t.dtype, device=device)
+        out[:R] = t[[r * L + j for r in range(R)]]
+        return out
+
+    def run(op, rt, ins, **kw):
+        out = op.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+        if any(words):
+            print(f"rank {rank}: error words {words}", flush=True)
+            return None
+        return tuple(t.clone() for t in out)
+
+    ok = True
+    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    state, _ = kda_state(R, tp, device)
+    inter_rec = torch.full(
+        (R + 1, L, H, D, D), float("nan"), dtype=torch.float32, device=device
+    )
+    inter_conv = torch.zeros(R + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device)
+    vstate = replace(
+        state,
+        conv_state=state.conv_state.clone(),
+        rec_state=state.rec_state.clone(),
+        inter_rec=inter_rec,
+        inter_conv=inter_conv,
+    )
+    vidx = torch.zeros(W, dtype=torch.int32, device=device)
+    vidx[: R * L] = torch.arange(1, R + 1, device=device).repeat_interleave(L)
+    vout = run(vop, vrt, ins, state=vstate, state_idx=vidx)
+    dstate = replace(
+        state,
+        conv_state=state.conv_state.clone(),
+        rec_state=state.rec_state.clone(),
+    )
+    didx = torch.zeros(DW, dtype=torch.int32, device=device)
+    didx[:R] = torch.arange(1, R + 1, device=device)
+    if vout is None:
+        return False
+    for name in ("conv_state", "rec_state"):
+        same = torch.equal(getattr(vstate, name), getattr(state, name))
+        ok &= same
+        print(f"rank {rank}: verify keeps the committed {name}: {same}")
+    for j in range(L):
+        dins = tuple(rows_of(t, j) for t in ins)
+        dout = run(dop, drt, dins, state=dstate, state_idx=didx)
+        if dout is None:
+            return False
+        for n, (v, d) in enumerate(zip(vout, dout)):
+            diff = _max_diff(v[[r * L + j for r in range(R)]], d[:R])
+            ok &= diff == 0.0
+            if diff:
+                print(f"rank {rank}: token {j} output {n} differs by {diff}")
+        # the request's scratch row is its batch position r (slot r + 1)
+        dr = _max_diff(inter_rec[:R, j], dstate.rec_state[1 : R + 1])
+        dc = _max_diff(inter_conv[:R, j], dstate.conv_state[1 : R + 1])
+        ok &= dr == 0.0 and dc == 0.0
+        print(f"rank {rank}: token {j} scratch state diff {dr}, conv {dc}")
+    print(f"rank {rank}: verify vs {L} decode launches ok {ok}", flush=True)
+    return ok
+
+
+def check_state_bf16(args, rank, tp, group, device) -> bool:
+    """A KDA launch on a bf16 recurrent state (``FlashBuild.state_bf16``) against
+    the f32 launch on the same values (the f32 state rounded to bf16 first), at the
+    same width; ``--kind`` ``kda``, ``dense`` (KDA and the dense MLP) or ``embed``
+    (the dense layer 0 from the step's tokens); a decode launch, or with ``--verify``
+    a verify launch: equal outputs and conv state (with ``--verify`` conv windows),
+    and the bf16 launch's written recurrent state (with ``--verify`` its verify
+    scratch) equal to the f32 launch's rounded to bf16."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.common import guard
+    from sgl_amd_mono.glm53_flash.gfx942.config import (
+        KDA_DIM,
+        KDA_HEADS,
+        KDA_PROJ,
+    )
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
+
+    kind, W, L = args.kind, args.rows, max(args.verify, 1)
+    if kind not in ("kda", "dense", "embed"):
+        raise SystemExit("--check-state-bf16 takes --kind kda, dense or embed")
+    dense = kind != "kda"
+    R = W // L
+    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    ffn = dense_weights(rank, tp, device) if dense else ffn_weights(rank, tp, device)
+    attn = kda_weights(rank, tp, device)
+    emb = embedding(rank, tp, device)[0] if kind == "embed" else None
+    ins = layer_inputs(W, device)
+    if kind == "embed":
+        x, res, post, comb = ins
+        ins = (torch.zeros_like(x), torch.zeros_like(res), torch.ones_like(post))
+        ins += (torch.zeros_like(comb),)
+    base, _ = kda_state(W, tp, device)
+    rec16 = base.rec_state.bfloat16()
+    idx = torch.zeros(W, dtype=torch.int32, device=device)
+    if L > 1:
+        idx[: R * L] = torch.arange(1, R + 1, device=device).repeat_interleave(L)
+    else:
+        idx[:] = torch.arange(1, W + 1, device=device)
+    runs = {}
+    for bf16, rec in ((False, rec16.float()), (True, rec16)):
+        key = FlashBuild(
+            rows=W,
+            tp=tp,
+            launches_per_step=1,
+            **(dict(inter=GLOBAL_INTER // tp) if dense else moe_key(tp, W)),
+            kda=True,
+            state_bf16=bf16,
+            dense=dense,
+            tokens=kind == "embed",
+            verify=L,
+            expert_fp8=not dense,
+            stop=False,
+        )
+        rt = FlashRuntime(key, rank, group, device)
+        rt.set_deadline(args.deadline)
+        state = replace(base, conv_state=base.conv_state.clone(), rec_state=rec.clone())
+        if L > 1:
+            state = replace(
+                state,
+                inter_rec=torch.full(
+                    (R + 1, L, H, D, D), float("nan"), dtype=rec.dtype, device=device
+                ),
+                inter_conv=torch.zeros(
+                    R + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
+                ),
+            )
+        # an embed launch writes the step's tables: each side its own copy
+        step = step_inputs(W, W, tp, device) if kind == "embed" else None
+        out = FlashLayerOp(rt, ffn, 0, kda=attn, embedding=emb).launch(
+            *ins, state=state, state_idx=idx, step=step
+        )
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+        if any(words):
+            print(f"rank {rank}: bf16 {bf16}: error words {words}", flush=True)
+            return False
+        runs[bf16] = (tuple(t.clone() for t in out), state, rt)
+    (f_out, f_st, _), (b_out, b_st, _) = runs[False], runs[True]
+    ok = True
+    for n, (a, b) in enumerate(zip(f_out, b_out)):
+        same = torch.equal(a, b)
+        ok &= same
+        print(f"rank {rank}: output {n} equal {same}")
+    pairs = [("conv_state", f_st.conv_state, b_st.conv_state)]
+    if L > 1:
+        pairs += [
+            ("rec_state (unchanged)", rec16, b_st.rec_state),
+            ("inter_rec", f_st.inter_rec[:R].bfloat16(), b_st.inter_rec[:R]),
+            ("inter_conv", f_st.inter_conv[:R], b_st.inter_conv[:R]),
+        ]
+    else:
+        changed = not torch.equal(b_st.rec_state[1 : W + 1], rec16[1 : W + 1])
+        ok &= changed
+        print(f"rank {rank}: the bf16 launch wrote its rows' state {changed}")
+        pairs.append(("rec_state", f_st.rec_state.bfloat16(), b_st.rec_state))
+    for name, a, b in pairs:
+        same = torch.equal(a, b)
+        ok &= same
+        print(f"rank {rank}: {name} equal {same}")
+    print(
+        f"rank {rank}: bf16 state vs f32 state ({kind}, {W} rows, verify {L}) ok {ok}"
+    )
+    for _, _, rt in runs.values():
+        rt.close()
+    return ok
+
+
+def resident(rt, rank: int) -> bool:
+    """The runtime's compiled launch fits a resident workgroup on gfx942 (64 KB of
+    LDS, 256 vector registers and accumulators, no stack): the builder's own check,
+    on the code this process loaded."""
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import assert_resident
+
+    try:
+        got = assert_resident(rt.launch)
+    except AssertionError as e:
+        print(f"rank {rank}: {e}", flush=True)
+        return False
+    print(f"rank {rank}: resident launch {got}", flush=True)
+    return True
+
+
+def _error_words(rt) -> list:
+    from sgl_amd_mono.common import guard
+
+    return rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+
+
+def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Equal bit for bit (a NaN equals the same NaN)."""
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    return torch.equal(
+        a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+    )
+
+
+def check_twice(args, rank, tp, group, device) -> bool:
+    """A step of ``--layers`` launches of one kind run twice from the same inputs and
+    the same state: the outputs and every state write are the same
+    bytes, with no error word set. With ``--verify`` L (``kda`` or ``dense``): one
+    verify launch of L rows a request, its verify scratch the writes."""
+    if args.verify > 1:
+        kind, W, L = args.kind, args.rows, args.verify
+        if kind not in ("kda", "dense"):
+            raise SystemExit("--check-twice --verify takes --kind kda or dense")
+        rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+        order = list(range(W // L))
+        runs = [_run_units(rt, op, kind, W, L, tp, device, order) for _ in range(2)]
+        (out_a, held_a, words_a), (out_b, held_b, words_b) = runs
+        outs = all(torch.equal(a, b) for a, b in zip(out_a, out_b))
+        # as bytes: the scratch row past the requests keeps its NaN fill
+        writes = all(_same_bytes(a, b) for a, b in zip(held_a, held_b))
+        # the scratch starts as NaN (recurrent) and zeros (conv): a write changes it
+        wrote = bool(torch.isfinite(held_a[0][: W // L]).all()) and bool(
+            (held_a[1][: W // L] != 0).any()
+        )
+        finite = bool(torch.isfinite(out_a[0].float()).all())
+        ok = resident(rt, rank) and not any(words_a) and not any(words_b)
+        print(
+            f"rank {rank}: {kind} at {W} rows (verify {L}) twice: outputs equal "
+            f"{outs}, writes equal {writes} (wrote {wrote}), finite {finite}; error "
+            f"words {words_a} {words_b}",
+            flush=True,
+        )
+        rt.close()
+        return ok and outs and writes and wrote and finite
+    rt, launches, held, ins = build(
+        args, args.kind, rank, tp, group, device, args.layers
+    )
+    saved = [t.clone() for t in held]
+    runs = []
+    for _ in range(2):
+        for t, v in zip(held, saved):
+            t.copy_(v)
+        out = run_step(args.kind, launches, ins)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        if any(_error_words(rt)):
+            print(f"rank {rank}: error words {_error_words(rt)}", flush=True)
+            return False
+        runs.append(([t.clone() for t in out], [t.clone() for t in held]))
+    (out_a, held_a), (out_b, held_b) = runs
+    outs = all(torch.equal(a, b) for a, b in zip(out_a, out_b))
+    writes = all(torch.equal(a, b) for a, b in zip(held_a, held_b))
+    wrote = not held or any(not torch.equal(a, b) for a, b in zip(held_a, saved))
+    finite = bool(torch.isfinite(out_a[0].float()).all())
+    ok = resident(rt, rank)
+    print(
+        f"rank {rank}: {args.kind} at {args.rows} rows twice: outputs equal {outs}, "
+        f"writes equal {writes} (wrote {wrote}), finite {finite}",
+        flush=True,
+    )
+    rt.close()
+    return ok and outs and writes and wrote and finite
+
+
+def _unit_runtime(args, kind, rows, verify, rank, tp, group, device):
+    """A runtime and op of ``kind`` (``ffn``, ``kda``, ``dense`` or ``head``) at
+    ``rows`` rows, ``verify`` rows a request (1: decode)."""
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import (
+        FlashHeadOp,
+        FlashLayerOp,
+        FlashRuntime,
+    )
+
+    kda, dense, head = kind in ("kda", "dense"), kind == "dense", kind == "head"
+    key = FlashBuild(
+        rows=rows,
+        tp=tp,
+        launches_per_step=1,
+        **(dict(inter=GLOBAL_INTER // tp) if dense or head else moe_key(tp, rows)),
+        kda=kda,
+        dense=dense,
+        head=head,
+        verify=verify if kda else 1,
+        expert_fp8=not dense and not head,
+        stop=False,
+    )
+    moe = not dense and not head
+    rt = FlashRuntime(key, stand_in(rank, tp)[0] if moe else rank, group, device)
+    rt.set_deadline(args.deadline)
+    if head:
+        return rt, FlashHeadOp(rt, head_weights(rank, tp, device))
+    ffn = dense_weights(rank, tp, device) if dense else ffn_weights(rank, tp, device)
+    attn = kda_weights(rank, tp, device) if kda else None
+    return rt, FlashLayerOp(rt, ffn, 0, kda=attn)
+
+
+def _run_units(
+    rt, op, kind, rows, L, tp, device, order, others=None, pool=0, shape=None
+):
+    """One launch of ``rows`` rows whose unit (a request's ``L`` rows; a row when L
+    is 1) at position p is unit ``order[p]`` of the reference inputs and KDA state
+    slots; the rows past the whole units are pads. ``others``: a seed that replaces
+    the inputs of every row outside unit 0. ``pool``: the rows the reference inputs
+    and state are drawn for (launches of different widths take theirs from the same
+    draw). ``shape``: maps the drawn (x, residual, post, comb) to the launch's.
+    Returns (outputs, decode state or verify scratch tensors, error words)."""
+    ins, kw, held = _unit_args(kind, rows, L, tp, device, order, others, pool, shape)
+    out = op.launch(*ins, **kw)
+    rt.advance_step()
+    torch.cuda.synchronize()
+    out = out if isinstance(out, tuple) else (out,)
+    return tuple(t.clone() for t in out), held, _error_words(rt)
+
+
+def _unit_args(kind, rows, L, tp, device, order, others=None, pool=0, shape=None):
+    """``_run_units``' launch arguments: (the inputs, the state keywords, the decode
+    state or verify scratch tensors the launch writes)."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+
+    U = len(order)
+    src = [u * L + j for u in order for j in range(L)]
+    drawn = max(rows, U * L, pool)
+    ref = layer_inputs(drawn, device)
+    if shape is not None:
+        ref = shape(*ref)
+    alt = layer_inputs(drawn, device, seed=others or 0)
+    keep = [p * L + j for p, u in enumerate(order) if u == 0 for j in range(L)]
+    ins = []
+    for n, (t, a) in enumerate(zip(ref, alt)):
+        t = t / tp if kind == "ffn" and n == 0 else t
+        v = t[:rows].clone()
+        v[: U * L] = t[src]
+        if others is not None:
+            a = a / tp if kind == "ffn" and n == 0 else a
+            w = a[:rows].clone().to(v.dtype)
+            w[keep] = v[keep]
+            v = w
+        ins.append(v.contiguous())
+    kw, held = {}, []
+    if kind in ("kda", "dense"):
+        P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+        state, _ = kda_state(max(U, pool // L), tp, device)
+        idx = torch.zeros(rows, dtype=torch.int32, device=device)
+        idx[: U * L] = torch.tensor(
+            [u + 1 for u in order], device=device
+        ).repeat_interleave(L)
+        if L > 1:
+            state = replace(
+                state,
+                inter_rec=torch.full(
+                    (U + 1, L, H, D, D),
+                    float("nan"),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                inter_conv=torch.zeros(
+                    U + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
+                ),
+            )
+            held = [state.inter_rec, state.inter_conv]
+        else:
+            held = [state.conv_state, state.rec_state]
+        kw = {"state": state, "state_idx": idx}
+    return ins, kw, held
+
+
+def _steer(rt, op, kind, rows, L, tp, device, order, name, pool=0):
+    """Give ``op`` a router that routes the launch's own rows (``_run_units``' draw,
+    run once as drawn for its FFN input) as ``major_route_plans``' routing ``name``
+    (``--route``): rows that share experts as the plan says. The routing follows a
+    row's FFN input, so a row keeps its experts at another place in the step.
+    Returns the router ([288, HIDDEN] bf16), for a launch of another width."""
+    import msgspec
+
+    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+
+    _, _, words = _run_units(rt, op, kind, rows, L, tp, device, order, pool=pool)
+    assert not any(words), words
+    ranks = stand_in(rt.rank, tp)[1] if EP else 4
+    plan = major_route_plans(rows, ranks)[name]
+    router = steer_router(ffn_input(rt, rows).float(), plan)
+    op.w = msgspec.structs.replace(op.w, w_r=pack_bf16(router))
+    return router
+
+
+def check_rows(args, rank, tp, group, device) -> bool:
+    """A row's result depends only on its own inputs and state: a launch of ``ffn``,
+    ``kda``, ``dense`` or ``head`` at ``--rows`` (with ``--verify`` L: units of L rows
+    a request, then pad rows) is run on its units in order, then with every row
+    outside unit 0 (the pad rows included) replaced, then with the units in reverse
+    order. Unit 0's outputs and state writes are the same bytes whatever the other
+    rows hold, and every unit's are the same bytes at its other position; the
+    replaced rows' outputs do change (the replacement took effect)."""
+    kind, W, L = args.kind, args.rows, max(args.verify, 1)
+    if kind not in ("ffn", "kda", "dense", "head"):
+        raise SystemExit("--check-rows takes --kind ffn, kda, dense or head")
+    if kind in ("ffn", "head"):
+        L = 1
+    U = W // L - (args.pad_rows + L - 1) // L
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    order = list(range(U))
+    if args.route:
+        _steer(rt, op, kind, W, L, tp, device, order, args.route)
+    base, held0, words = _run_units(rt, op, kind, W, L, tp, device, order)
+    ok = resident(rt, rank) and not any(words)
+    rows0 = list(range(L))
+    # every other row replaced
+    got, held, words = _run_units(rt, op, kind, W, L, tp, device, order, others=41)
+    same = all(torch.equal(a[rows0], b[rows0]) for a, b in zip(base, got))
+    moved = W == L or not torch.equal(base[0][L:], got[0][L:])
+    if L > 1:  # the verify scratch row of unit 0 (its batch position)
+        writes = all(torch.equal(a[0], b[0]) for a, b in zip(held0, held))
+    else:  # unit 0's state slot
+        writes = all(torch.equal(a[1], b[1]) for a, b in zip(held0, held))
+    ok = ok and same and writes and moved and not any(words)
+    print(
+        f"rank {rank}: {kind} at {W} rows (units of {L}, {U} whole): unit 0 with the "
+        f"other rows replaced: outputs equal {same}, writes equal {writes}; the "
+        f"replaced rows changed {moved}; error words {words}",
+        flush=True,
+    )
+    if U > 1:
+        rev = order[::-1]
+        got, held, words = _run_units(rt, op, kind, W, L, tp, device, rev)
+        same, writes = True, True
+        for p, u in enumerate(rev):
+            a_rows = [u * L + j for j in range(L)]
+            b_rows = [p * L + j for j in range(L)]
+            same &= all(torch.equal(a[a_rows], b[b_rows]) for a, b in zip(base, got))
+            if L > 1:
+                writes &= all(torch.equal(a[u], b[p]) for a, b in zip(held0, held))
+        if L == 1:
+            writes = all(torch.equal(a, b) for a, b in zip(held0, held))
+        ok = ok and same and writes and not any(words)
+        print(
+            f"rank {rank}: {kind} at {W} rows: units in reverse order: each unit's "
+            f"outputs equal {same}, writes equal {writes}; error words {words}",
+            flush=True,
+        )
+    rt.close()
+    return ok
+
+
+def check_widths(args, rank, tp, group, device) -> bool:
+    """The units (a request's rows; a row) the two widths of ``--check-widths A,B``
+    share come out the same bytes at both, on the same inputs and state (drawn once,
+    for the larger width): a row's result does not depend on how many rows share the
+    step. The launch's four outputs are reported apart (x, residual, post, comb)."""
+    kind, L = args.kind, max(args.verify, 1)
+    if kind in ("ffn", "head"):
+        L = 1
+    widths = [int(v) for v in args.check_widths.split(",")]
+    n = min(widths) // L * L
+    outs, ok = [], True
+    router = None
+    if args.route:
+        # the widest launch first: the router is built for its rows
+        widths = sorted(widths, reverse=True)
+    for W in widths:
+        rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+        order = list(range(W // L))
+        if args.route and router is None:
+            router = _steer(rt, op, kind, W, L, tp, device, order, args.route)
+        elif args.route:
+            import msgspec
+
+            from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+
+            op.w = msgspec.structs.replace(op.w, w_r=pack_bf16(router))
+        out, _, words = _run_units(
+            rt, op, kind, W, L, tp, device, order, pool=max(widths)
+        )
+        ok = ok and not any(words)
+        outs.append([t[:n] for t in out])
+        rt.close()
+    same = [torch.equal(a, b) for a, b in zip(*outs)]
+    diff = [_max_diff(a, b) for a, b in zip(*outs)]
+    rows = [sum(int(torch.equal(a[r], b[r])) for r in range(n)) for a, b in zip(*outs)]
+    print(
+        f"rank {rank}: {kind} rows 0 .. {n - 1} at widths {args.check_widths}: outputs "
+        f"the same bytes {same} (rows equal {rows} of {n}; largest difference {diff})",
+        flush=True,
+    )
+    return ok and all(same)
+
+
+# ``--check-saturated``: where ``saturated_weights`` puts the decay gate
+# pre-activation exp(A_log) x dt_bias of a head's still channels (in turn): past the
+# overflow of the f32 exp (1 + exp(88.73) is +inf) in the heads 0 modulo 4, short of it
+# in the heads 2 modulo 4; and the stream and the bias of the saturated FFN mHC post
+SAT_OVER = (-89.0, -100.0, -300.0, -3000.0)
+SAT_EDGE = (-88.0, -80.0, -60.0, -40.0)
+SAT_POST = (1, -300.0)
+# every SAT_STEP-th channel of a head is a still one
+SAT_STEP = 4
+# the shared expert's leg (``check_act``): its first gate block's scales times
+# SAT_SHARED; a gate below SAT_GATE is past the overflow whatever bf16 value next to
+# it a sum rounds to (the overflow is at -88.72, bf16 values there lie 0.5 apart).
+# From SAT_GATE up to SAT_BAND the gates are counted apart: next to the overflow,
+# and above it (to -87.34) where 1 + exp(-gate) is finite and its reciprocal is
+# below the smallest normal f32; ``check_act``'s own comparisons hold them
+SAT_SHARED = 1000.0
+SAT_GATE = -100.0
+SAT_BAND = -87.0
+
+
+def saturated_weights(ffn, attn, tp: int):
+    """The weights of ``--check-saturated``, from a layer's random ones.
+    Attention: in the heads 0, 1 and 2 modulo 4 every fourth channel is held still,
+    its k conv weights and its f_b row 0: its key is 0, so its column of the
+    recurrent state is the committed column times the channel's decay a step, and
+    its decay gate pre-activation is exp(A_log) x dt_bias. ``dt_bias`` puts that at
+    ``SAT_OVER`` (the head's still channels in turn) in the heads 0 modulo 4 and at
+    ``SAT_EDGE`` in the heads 2 modulo 4; the heads 1 modulo 4 keep theirs.
+    FFN: the mHC post bias of stream ``SAT_POST[0]`` is ``SAT_POST[1]``.
+    Returns (FFN weights, attention weights, decay): SGLang's decay of every channel
+    whose f_b output is 0, exp(lower_bound x sigmoid(exp(A_log) x dt_bias)), in f32 on
+    the CPU, [H, 128]."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import (
+        KDA_DIM,
+        KDA_LOWER_BOUND,
+        KDA_PROJ,
+    )
+
+    P, KD = KDA_PROJ // tp, KDA_DIM
+    c = torch.arange(P)
+    h, k = c // KD, c % KD
+    still = (h % 4 != 3) & (k % SAT_STEP == 0)
+    amp = torch.exp(attn.a_log.cpu())[h]
+    dt = attn.dt_bias.cpu().clone()
+    for head, zs in ((0, SAT_OVER), (2, SAT_EDGE)):
+        z = torch.tensor(zs)[(k // SAT_STEP) % len(zs)]
+        at = still & (h % 4 == head)
+        dt[at] = (z / amp)[at]
+    decay = torch.exp(KDA_LOWER_BOUND * torch.sigmoid(amp * dt)).view(-1, KD)
+    dev = attn.dt_bias.device
+    w_fb, conv_w = attn.w_fb.clone(), attn.conv_w.clone()
+    w_fb[still.to(dev)] = 0
+    conv_w[P : 2 * P][still.to(dev)] = 0  # q | k | v, [3P, taps]
+    base = ffn.hc_base.clone()
+    base[HC_MULT + SAT_POST[0]] = SAT_POST[1]
+    return (
+        replace(ffn, hc_base=base),
+        replace(attn, w_fb=w_fb, conv_w=conv_w, dt_bias=dt.to(dev)),
+        decay,
+    )
+
+
+def still_columns(got, init, decay, what: str) -> bool:
+    """``--check-saturated``'s comparison of the recurrent state a launch wrote,
+    ``got`` [units, H, 128 (v), 128 (k)] (a verify launch: [units, steps, H, 128,
+    128], the state after each step), with the committed state ``init`` [units, H,
+    128, 128] and SGLang's decays ``decay`` [H, 128] (``saturated_weights``): a still
+    channel's column is the committed column times the decay a step. Bit for bit in
+    the heads 0 and 2 modulo 4, where the decay must be 1; within 1e-4 in the heads
+    1 modulo 4, whose columns must have changed."""
+    H, KD = decay.shape
+    dk = decay.to(got.device).view(1, H, 1, KD)
+    if got.dim() == 5:
+        steps = torch.arange(1, got.shape[1] + 1, device=got.device)
+        init = init[:, None].expand_as(got)
+        want = init * dk[:, None] ** steps.view(1, -1, 1, 1, 1)
+    else:
+        want = init * dk
+    heads = torch.arange(H, device=got.device)
+    col = torch.arange(0, KD, SAT_STEP, device=got.device)
+
+    def sel(t, hs, cs):
+        return t[..., hs, :, :][..., cs]
+
+    ok = True
+    for name, head, zs in (
+        ("past the overflow", 0, SAT_OVER),
+        ("short of the overflow", 2, SAT_EDGE),
+    ):
+        hs = heads[heads % 4 == head]
+        one, kept, nans = [], [], 0
+        for i in range(len(zs)):
+            cs = col[(col // SAT_STEP) % len(zs) == i]
+            one.append(bool((sel(dk, hs, cs) == 1).all()))
+            kept.append(torch.equal(sel(got, hs, cs), sel(init, hs, cs)))
+            nans += int(torch.isnan(sel(got, hs, cs)).sum())
+        ok = ok and all(one) and all(kept)
+        print(
+            f"{what}: still channels {name} {zs}: SGLang's decay is 1 {one}, the "
+            f"state is kept {kept} ({nans} NaN)",
+            flush=True,
+        )
+    hs = heads[heads % 4 == 1]
+    a, b, c = sel(got, hs, col), sel(want, hs, col), sel(init, hs, col)
+    close = bool(torch.isclose(a, b, rtol=1e-4, atol=0.0).all())
+    moved = not torch.equal(a, c)
+    worst = float(((a - b).abs() / b.abs().clamp_min(1e-30)).max())
+    print(
+        f"{what}: still channels that decay: the state is the committed one times "
+        f"SGLang's decay a step within 1e-4 {close} (largest relative difference "
+        f"{worst:.2e}), changed {moved}",
+        flush=True,
+    )
+    return ok and close and moved
+
+
+def check_saturated(args, rank, tp, group, device) -> bool:
+    """Gate pre-activations past the overflow of the f32 exp, where the kernel's
+    division has an infinite divisor (1 + exp(-x) is +inf for x < -88.72): SGLang's
+    sigmoid there is 0 and its KDA decay exp(lower_bound x 0) is 1. A ``kda`` or
+    ``dense`` launch (with ``--verify`` L a verify launch) on the weights of
+    ``saturated_weights``, the attention's and the FFN's each in a launch of its own:
+    - attention: the recurrent state the launch writes (a decode launch: the state;
+      a verify launch: every step of the verify scratch) holds in a still channel's
+      column the committed column times SGLang's decay a step (``still_columns``):
+      kept bit for bit past the overflow as short of it;
+    - FFN: the post of the stream whose bias is -300 is 0, the other streams' are not;
+    - every output and write of both launches is finite, with no error word set.
+    A division that gives a NaN for an infinite divisor fails the heads past the
+    overflow and the post, and passes the heads short of it.
+
+    An ``ffn`` launch (``--ep``): the shared expert's gates past the overflow, where
+    its SiLU's quotient has an infinite divisor, against a server's own two kernels
+    (``check_act`` with ``saturated``)."""
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp
+
+    kind, W, L = args.kind, args.rows, max(args.verify, 1)
+    if kind == "ffn":
+        return check_act(args, rank, tp, group, device, saturated=True)
+    if kind not in ("kda", "dense"):
+        raise SystemExit("--check-saturated takes --kind kda, dense or ffn")
+    U = W // L
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    ffn, attn, decay = saturated_weights(op.w, op.kda, tp)
+    what = f"rank {rank}: {kind} at {W} rows (verify {L})"
+
+    def launch(w, kda):
+        out, held, words = _run_units(
+            rt, FlashLayerOp(rt, w, 0, kda=kda), kind, W, L, tp, device, list(range(U))
+        )
+        # the units' writes: a verify launch's scratch (recurrent, conv), a decode
+        # launch's state (conv, recurrent; slot 0 is the padding slot)
+        rec = held[0][:U] if L > 1 else held[1][1 : U + 1]
+        conv = held[1][:U] if L > 1 else held[0][1 : U + 1]
+        finite = all(bool(torch.isfinite(t.float()).all()) for t in (*out, rec, conv))
+        return out, rec, finite, words
+
+    _, rec, finite_a, words_a = launch(op.w, attn)
+    init = kda_state(U, tp, device)[0].rec_state[1 : U + 1]
+    still = still_columns(rec, init, decay, what)
+    out, _, finite_f, words_f = launch(ffn, op.kda)
+    post = out[2][:, :, 0]
+    zero = bool((post[:, SAT_POST[0]] == 0).all())
+    live = bool((post[:, [i for i in range(HC_MULT) if i != SAT_POST[0]]] > 0).all())
+    print(
+        f"{what}: the post of the stream with the bias {SAT_POST[1]} is 0 {zero}, the "
+        f"other streams' are not {live}; finite: the attention's launch {finite_a}, "
+        f"the FFN's {finite_f}; error words {words_a} {words_f}",
+        flush=True,
+    )
+    # (the launch is compiled by its first call: its code is looked at after that)
+    fits = resident(rt, rank)
+    rt.close()
+    ok = fits and still and zero and live and finite_a and finite_f
+    return ok and not any(words_a) and not any(words_f)
+
+
+def major_route_plans(rows: int, tp: int) -> dict:
+    """The routings ``--check-major`` steers a launch to: name -> [rows, 8] global
+    expert ids, a row's best first (its slot order), with E = 288 / tp experts a rank.
+
+    - ``steered``: ``ep_route_plan`` (rows whose 8 experts are all one rank's, rows
+      spread over the ranks, every rank's first and last expert, two rows on the same
+      experts in opposite slot orders, random rows);
+    - ``same``: every row the same 8 experts, spread over the ranks, each row in
+      another slot order: one read of an expert serves every row, and a row's slot
+      order is not its experts' order;
+    - ``one_rank``: every row the same 8 experts of the last rank: that rank runs every
+      (row, slot) on 8 experts, every other rank none;
+    - ``pairs``: rows 2 i and 2 i + 1 on the same 8 experts in opposite slot orders,
+      each pair on its own experts;
+    - ``pool``: every row 8 of the same 12 experts (spread over the ranks) in a random
+      order: experts most rows pick, in every slot;
+    - ``disjoint``: no expert in two rows; row 0's all of rank 0, row 1's all of the
+      last rank, the other rows' spread over the ranks;
+    - ``random``: 8 random experts a row (few experts in two rows)."""
+    E = N_EXPERTS // tp
+    step = -(-8 // tp)
+    g = torch.Generator().manual_seed(47)
+
+    def turned(ids, s):
+        """``ids`` in row s's slot order: rotated by s, every other row reversed (no
+        two of 16 rows in the same order)."""
+        k = s % len(ids)
+        out = ids[k:] + ids[:k]
+        return out[::-1] if (s + s // len(ids)) % 2 else out
+
+    same = [(j % tp) * E + 5 + 9 * (j // tp) for j in range(8)]
+    one = [(tp - 1) * E + 3 + 4 * j for j in range(8)]
+    pool = [(j % tp) * E + 1 + 2 * (j // tp) for j in range(12)]
+
+    def pair(i):
+        return [(j % tp) * E + 18 + step * i + j // tp for j in range(8)]
+
+    def apart(s):
+        if s == 0:
+            return list(range(8))
+        if s == 1:
+            return [(tp - 1) * E + 8 + j for j in range(8)]
+        return [(j % tp) * E + 16 + (s - 2) * step + j // tp for j in range(8)]
+
+    plans = {
+        "steered": ep_route_plan(rows, tp).tolist(),
+        "same": [turned(same, s) for s in range(rows)],
+        "one_rank": [turned(one, s) for s in range(rows)],
+        "pairs": [pair(s // 2)[:: -1 if s % 2 else 1] for s in range(rows)],
+        "pool": [
+            [pool[i] for i in torch.randperm(12, generator=g)[:8].tolist()]
+            for _ in range(rows)
+        ],
+        "disjoint": [apart(s) for s in range(rows)],
+        "random": [
+            torch.randperm(N_EXPERTS, generator=g)[:8].tolist() for _ in range(rows)
+        ],
+    }
+    for name, plan in plans.items():
+        for ids in plan:
+            assert len(set(ids)) == 8 and 0 <= min(ids) and max(ids) < N_EXPERTS, (
+                name,
+                ids,
+            )
+    return {name: torch.tensor(plan) for name, plan in plans.items()}
+
+
+def _moe_scratch(rt, rows: int) -> dict:
+    """What a MoE launch left in its scratch, as a check compares it: the routing
+    (``sel``: slot 0 the shared expert, then the 8 picks; ``prob``: their route
+    weights' bits), each row's slots on this rank (``local``), and of every
+    (row, slot) this rank ran (its routed slots, and the shared expert's slice of
+    every row) the mid (bf16 pairs; the shared expert's f32 words, ``mid_sh``), the
+    quantized mid (FP8 words) and its block scales' bits (``slots``)."""
+    from sgl_amd_mono.glm53_flash.gfx942.config import MOE_SLOTS, TOP_K
+
+    R = rt.key.inter
+    SH = rt.key.shared_inter or R
+    E = rt.key.experts
+    row = TOP_K * R + SH
+    first = rt.rank * E % N_EXPERTS
+
+    def words(name, per_row):
+        w = rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * rows * per_row : 2]
+        return w.contiguous().cpu().view(rows, per_row)
+
+    sel, prob = words("sel", MOE_SLOTS), words("prob", MOE_SLOTS)
+    local = words("local", MOE_SLOTS)
+    mid, midq = words("mid", row // 2), words("midq", row // 4)
+    midqs = words("midqs", row // ACT_BLOCK)
+    mid_sh = words("mid_sh", SH)
+    slots = {}
+    for s in range(rows):
+        for k in range(MOE_SLOTS):
+            e = int(sel[s, k])
+            if k == 0:
+                lo, n = TOP_K * R, SH
+            elif first <= e < first + E:
+                lo, n = (k - 1) * R, R
+            else:
+                continue
+            slots[(s, k)] = (
+                (mid_sh[s] if k == 0 else mid[s, lo // 2 : (lo + n) // 2]).clone(),
+                midq[s, lo // 4 : (lo + n) // 4].clone(),
+                midqs[s, lo // ACT_BLOCK : (lo + n) // ACT_BLOCK].clone(),
+            )
+    held = [local[s, 1 : 1 + int(local[s, 0])].tolist() for s in range(rows)]
+    return dict(sel=sel, prob=prob, local=held, slots=slots)
+
+
+def _time_units(rt, op, kind, rows, L, tp, device, order, group, n: int) -> float:
+    """A diagnostic, not a measurement: the median time (us) of ``n`` graph replays
+    of one launch on ``_run_units``' arguments (random weights; the ranks start a
+    replay within the barrier's skew of each other)."""
+    ins, kw, _ = _unit_args(kind, rows, L, tp, device, order)
+
+    def step():
+        out = op.launch(*ins, **kw)
+        rt.advance_step()
+        return out
+
+    step()  # eager first: the launch loads its code outside the capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    times = []
+    for _ in range(n):
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        t0 = time.perf_counter()
+        graph.replay()
+        torch.cuda.synchronize()
+        times.append(time.perf_counter() - t0)
+    return sorted(1e6 * t for t in times)[len(times) // 2]
+
+
+def check_major(args, rank, tp, group, device) -> bool:
+    """The expert-major MoE stages against the row-major ones: a launch of ``ffn`` or
+    ``kda`` (with ``--verify`` L: a verify launch) at ``--rows`` is built both ways
+    and run on the same weights, inputs and state, first as drawn (for the launch's
+    FFN input), then on a router built for that input for each routing of
+    ``major_route_plans``. On every routing: the routing is the plan's; the outputs
+    (x, residual, post, comb) and the state the launch wrote are the same bytes; and
+    so are, of every (row, slot) the rank ran, the mid its up/gate tasks published,
+    its quantized mid and block scales, and the routing words. An expert's weights
+    read once for all of its rows give each row what its own read gave it.
+
+    One process on one card (``--ep`` under torchrun with one rank) stands in for
+    each of ``--ranks`` ranks in turn (the MoE alone: its output is the rank's
+    partial rows). ``--time N``: also the time of each launch on each routing."""
+    global MAJOR, STAND_IN
+    import msgspec
+
+    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+
+    kind, W, L = args.kind, args.rows, max(args.verify, 1)
+    if kind not in ("ffn", "kda"):
+        raise SystemExit("--check-major takes --kind ffn or kda")
+    if kind == "ffn":
+        L = 1
+    order = list(range(W // L))
+    one_card = EP and tp == 1
+    stand_ins = [(r, args.ranks) for r in range(args.ranks)] if one_card else [None]
+    saved = (MAJOR, STAND_IN)
+    ok = True
+    for who in stand_ins:
+        STAND_IN = who
+        me, ranks = stand_in(rank, tp)
+        tag = f"rank {rank}" + (f" as rank {me} of {ranks}" if one_card else "")
+        plans = major_route_plans(W, ranks if EP else 4)
+        runs = []
+        for major in (False, True):
+            MAJOR = major
+            rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+            w0 = op.w
+            # as drawn first: the launch's FFN input, which the routers are built for
+            _, _, words = _run_units(rt, op, kind, W, L, tp, device, order)
+            a = ffn_input(rt, W).float()
+            got = {"a": a.cpu(), "fits": resident(rt, rank), "words": words}
+            for name, plan in plans.items():
+                router = steer_router(a, plan)
+                op.w = msgspec.structs.replace(w0, w_r=pack_bf16(router))
+                out, held, words = _run_units(rt, op, kind, W, L, tp, device, order)
+                got[name] = dict(
+                    out=[t.cpu() for t in out],
+                    held=[t.clone().cpu() for t in held],
+                    words=words,
+                    **_moe_scratch(rt, W),
+                )
+                if args.time:
+                    got[name]["us"] = _time_units(
+                        rt, op, kind, W, L, tp, device, order, group, args.time
+                    )
+                    got[name]["words"] = [
+                        a_ | b_ for a_, b_ in zip(words, _error_words(rt))
+                    ]
+            runs.append(got)
+            rt.close()
+            del rt, op, w0
+            gc.collect()
+            torch.cuda.empty_cache()
+        rows_run, major_run = runs
+        good = rows_run["fits"] and major_run["fits"]
+        good = good and torch.equal(rows_run["a"], major_run["a"])
+        good = good and not any(rows_run["words"]) and not any(major_run["words"])
+        E = N_EXPERTS // ranks if EP else N_EXPERTS
+        first = me * E % N_EXPERTS
+        for name, plan in plans.items():
+            a_, b_ = rows_run[name], major_run[name]
+            sel = a_["sel"][:, 1:]
+            steered = torch.equal(sel.sort(-1).values, plan.sort(-1).values.int())
+            in_order = torch.equal(sel, plan.int())
+            mine = (sel >= first) & (sel < first + E)
+            picked = sel[mine].tolist()
+            units = len(set(picked))
+            most = max((picked.count(e) for e in set(picked)), default=0)
+            outs = [_same_bytes(x, y) for x, y in zip(a_["out"], b_["out"])]
+            writes = [_same_bytes(x, y) for x, y in zip(a_["held"], b_["held"])]
+            routing = (
+                torch.equal(a_["sel"], b_["sel"])
+                and torch.equal(a_["prob"], b_["prob"])
+                and a_["local"] == b_["local"]
+            )
+            same_slots = set(a_["slots"]) == set(b_["slots"])
+            differ = [
+                key
+                for key in sorted(set(a_["slots"]) & set(b_["slots"]))
+                if not all(
+                    torch.equal(x, y)
+                    for x, y in zip(a_["slots"][key], b_["slots"][key])
+                )
+            ]
+            finite = bool(torch.isfinite(a_["out"][0].float()).all())
+            clean = not any(a_["words"]) and not any(b_["words"])
+            this = (
+                steered
+                and all(outs)
+                and all(writes)
+                and routing
+                and same_slots
+                and not differ
+                and finite
+                and clean
+                and len(a_["slots"]) == len(picked) + W
+            )
+            good = good and this
+            took = ""
+            if args.time:
+                took = (
+                    f"; a launch took {a_['us']:.0f} us row-major, {b_['us']:.0f} us "
+                    f"expert-major (medians of {args.time} replays, a diagnostic)"
+                )
+            print(
+                f"{tag}: {kind} at {W} rows, routing '{name}': as planned {steered} "
+                f"(slot order too {in_order}); the rank holds {len(picked)} "
+                f"(row, slot)s on {units} experts, the most rows on one {most}; "
+                f"row-major vs expert-major: outputs the same bytes {outs}, writes "
+                f"{writes}, routing words {routing}, the mid, quantized mid and "
+                f"scales of {len(a_['slots'])} (row, slot)s differ in "
+                f"{len(differ)}{' ' + str(differ[:6]) if differ else ''}; finite "
+                f"{finite}; error words {a_['words']} {b_['words']}{took} "
+                f"-> {'ok' if this else 'FAILED'}",
+                flush=True,
+            )
+        print(
+            f"{tag}: expert-major equals row-major on every routing {good}", flush=True
+        )
+        ok = ok and good
+    MAJOR, STAND_IN = saved
+    return ok
+
+
+def check_entry(args, rank, tp, group, device) -> bool:
+    """The entry a step uses after a layer that ran outside the launches (SGLang's own
+    sparse-attention layer in the mixed step): a launch given ``x = 0, post = 1,
+    comb = I`` takes the streams it is handed as its seam's streams, bit for bit.
+
+    The streams are finite bf16 values of both signs over a wide exponent range, with
+    +0.0 planted in every stream of every row; row 0 spans the whole range and holds
+    the largest finite bf16 and the smallest normal in every stream (what follows the
+    seam overflows on such a row, so the other rows keep to exponents whose squares
+    sum, and must come out finite: the comparison is then not one of NaN with NaN).
+    The entry is run against launches whose seam yields the same streams from other
+    inputs, by sums that are exact whatever their order: ``post = 0`` and a
+    permutation matrix as comb (stream j = R[p(j)], which also fixes that comb[i][j]
+    weighs input stream i into stream j), and ``post = 1, comb = 0`` (every stream =
+    x). The outputs are the same bytes; the transposed permutation's are not. A -0.0
+    handed in gives the bytes +0.0 gives (the seam's sum starts from +0.0). The MoE
+    launch alone (``ffn``) returns its seam's streams as its ``residual`` output:
+    there the streams handed in come back bit for bit, a -0.0 as +0.0."""
+    kind, W = args.kind, args.rows
+    if kind not in ("ffn", "kda", "dense"):
+        raise SystemExit("--check-entry takes --kind ffn, kda or dense")
+    rt, op = _unit_runtime(args, kind, W, 1, rank, tp, group, device)
+    order = list(range(W))
+    p = [1, 2, 3, 0]
+    assert HC_MULT == len(p)
+    eye = torch.eye(HC_MULT, device=device)
+    big = torch.finfo(torch.bfloat16).max
+    tiny = torch.finfo(torch.bfloat16).tiny
+
+    def planted(res, zero=0.0):
+        """``res`` with every value's exponent redrawn (row 0: over the whole range;
+        the other rows: +-40), no subnormal; row 0's streams start with the edge
+        values; every stream holds +0.0 in column 4 and ``zero`` in column 5."""
+        g = _gen(23, device)
+        e = torch.randint(-40, 41, res.shape, generator=g, device=device)
+        e[0] = torch.randint(-100, 101, res.shape[1:], generator=g, device=device)
+        r = (res.float() * torch.exp2(e.float())).clamp(-big, big)
+        low = (r != 0) & (r.abs() < tiny)
+        r = torch.where(low, torch.copysign(torch.full_like(r, tiny), r), r)
+        for c, v in enumerate((big, -big, tiny, -tiny)):
+            r[0, :, c] = v
+        r[:, :, 4] = 0.0
+        r[:, :, 5] = zero
+        return r.bfloat16()
+
+    handed = {}
+
+    def entry(name, streams):
+        def f(x, res, post, comb):
+            handed[name] = streams(x, res).contiguous()
+            return (
+                torch.zeros_like(x),
+                handed[name],
+                torch.ones_like(post),
+                eye.expand_as(comb).contiguous(),
+            )
+
+        return f
+
+    def permuting(transposed):
+        def f(x, res, post, comb):
+            c = torch.zeros_like(comb)
+            for j in range(HC_MULT):
+                if transposed:
+                    c[:, j, p[j]] = 1.0
+                else:
+                    c[:, p[j], j] = 1.0
+            return x, planted(res), torch.zeros_like(post), c
+
+        return f
+
+    def post_only(x, res, post, comb):
+        return x, res, torch.ones_like(post), torch.zeros_like(comb)
+
+    runs, ok = {}, True
+    for name, shape in (
+        ("entry", entry("entry", lambda x, res: planted(res)[:, p])),
+        ("permuting", permuting(False)),
+        ("transposed", permuting(True)),
+        ("entry -0", entry("entry -0", lambda x, res: planted(res, -0.0)[:, p])),
+        ("post only", post_only),
+        (
+            "entry x",
+            entry("entry x", lambda x, res: x[:, None, :].expand(-1, HC_MULT, -1)),
+        ),
+    ):
+        out, _, words = _run_units(rt, op, kind, W, 1, tp, device, order, shape=shape)
+        ok = ok and not any(words)
+        runs[name] = out
+    ok = ok and resident(rt, rank)
+
+    def same(a, b):
+        return all(_same_bytes(u, v) for u, v in zip(runs[a], runs[b]))
+
+    as_perm = same("entry", "permuting")
+    # the rows past row 0 tell the two permutations apart, on finite outputs
+    control = not all(
+        _same_bytes(u[1:], v[1:]) for u, v in zip(runs["entry"], runs["transposed"])
+    )
+    neg_zero = same("entry", "entry -0")
+    as_post = same("entry x", "post only")
+    finite = all(
+        bool(torch.isfinite(t.float()).all())
+        for name in ("entry x", "post only")
+        for t in runs[name]
+    ) and all(bool(torch.isfinite(t[1:].float()).all()) for t in runs["entry"])
+    print(
+        f"rank {rank}: {kind} at {W} rows: the entry (x 0, post 1, comb I) on streams "
+        f"R[p(j)] over the exponent range (row 0: the largest, the smallest normal; "
+        f"+0.0 in every stream) equals the launch of post 0 and a permuting comb "
+        f"{as_perm} (the transposed permutation differs {control}); a -0.0 handed in "
+        f"gives the bytes of +0.0 {neg_zero}; on streams x equals the launch of post "
+        f"1 and comb 0 {as_post}; the rows past row 0 finite {finite}",
+        flush=True,
+    )
+    ok = ok and as_perm and control and neg_zero and as_post and finite
+    if kind == "ffn":
+        # this launch's residual output is its seam's streams
+        back = runs["entry"][1].reshape(W, HC_MULT, -1)
+        direct = _same_bytes(back, handed["entry"][:W].reshape(W, HC_MULT, -1))
+        zero = runs["entry -0"][1].reshape(W, HC_MULT, -1)[:, :, 5]
+        was_neg = bool((handed["entry -0"][:W, :, 5].view(torch.int16) == -32768).all())
+        plus = was_neg and bool((zero.contiguous().view(torch.int16) == 0).all())
+        print(
+            f"rank {rank}: the launch's residual output is the streams handed in, bit "
+            f"for bit {direct}; where -0.0 was handed in it holds +0.0 {plus}",
+            flush=True,
+        )
+        ok = ok and direct and plus
+    rt.close()
+    return ok
+
+
+def _digest(t: torch.Tensor) -> str:
+    import hashlib
+
+    raw = t.detach().contiguous().cpu().reshape(-1).view(torch.uint8)
+    return hashlib.sha256(raw.numpy().tobytes()).hexdigest()
+
+
+def check_digest(args, rank, tp, group, device) -> bool:
+    """Recorded outputs: the SHA-256 of a launch's outputs and of the state it wrote,
+    on the fixed inputs and weights of ``--check-rows`` (``ffn``, ``kda``, ``dense`` or
+    ``head`` at ``--rows``; with ``--verify`` L a verify launch). ``--digest FILE``
+    keeps one table, ``FILE.json``: a launch's outputs (the same on every rank) and
+    each rank's writes (a rank holds its own heads' state). A launch not in it is
+    recorded, one in it must give the same digests. A later version of the launch
+    that keeps the arithmetic reproduces every digest; a change of any sum's order
+    or rounding does not."""
+    import json
+
+    kind, W, L = args.kind, args.rows, max(args.verify, 1)
+    if kind not in ("ffn", "kda", "dense", "head"):
+        raise SystemExit("--digest takes --kind ffn, kda, dense or head")
+    if kind in ("ffn", "head"):
+        L = 1
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    out, held, words = _run_units(rt, op, kind, W, L, tp, device, list(range(W // L)))
+    ok = resident(rt, rank) and not any(words)
+    rt.close()
+    how = "expert parallel" if EP else "expert-parallel stages" if EP_LOCAL else "tp"
+    if stand_in(rank, tp) != (rank, tp):
+        how += " as rank %d of %d" % stand_in(rank, tp)
+    name = f"{kind}, {W} rows, verify {L}, tp {tp}, experts {how}"
+    got = {"outputs": [_digest(t) for t in out], "writes": [_digest(t) for t in held]}
+    path = f"{args.digest}.json"
+    table = json.load(open(path)) if os.path.exists(path) else {}
+    if name in table:
+        want = table[name]
+        same = (
+            want["outputs"] == got["outputs"] and want["writes"][rank] == got["writes"]
+        )
+        print(
+            f"rank {rank}: {name}: digests equal the recorded ones {same}", flush=True
+        )
+        if not same:
+            print(
+                f"rank {rank}: recorded {want['outputs']} {want['writes'][rank]}, "
+                f"got {got}",
+                flush=True,
+            )
+        return ok and same
+    # not in the table: every rank's digests go to rank 0, which records them
+    every = [None] * tp
+    dist.all_gather_object(every, got, group=group)
+    agree = all(g["outputs"] == every[0]["outputs"] for g in every)
+    if rank == 0 and agree:
+        table[name] = {
+            "outputs": every[0]["outputs"],
+            "writes": [g["writes"] for g in every],
+        }
+        with open(path, "w") as f:
+            json.dump(table, f, indent=1, sort_keys=True)
+            f.write("\n")
+    print(
+        f"rank {rank}: {name}: recorded {got['outputs'][0][:16]}.. (the ranks' "
+        f"outputs agree {agree})",
+        flush=True,
+    )
+    return ok and agree
+
+
+def _changed_rows(before: torch.Tensor, after: torch.Tensor) -> set:
+    d = (before != after).reshape(before.shape[0], -1).any(1)
+    return set(d.nonzero().flatten().tolist())
+
+
+def writes_only_its_rows(extra: dict, before: dict) -> bool:
+    """After one launch: the state rows that changed are exactly the valid rows' (pad
+    rows write nothing)."""
+    from msgspec.structs import asdict
+
+    idx = extra["state_idx"].tolist()
+    want = {
+        "conv_state": {i for i in idx if i > 0},
+        "rec_state": {i for i in idx if i > 0},
+    }
+    now = asdict(extra["state"])
+    ok = True
+    for name, rows_want in want.items():
+        got = _changed_rows(before[name], now[name])
+        if got != rows_want:
+            print(
+                f"{name}: changed rows {sorted(got)}, the valid rows' {sorted(rows_want)}"
+            )
+            ok = False
+    return ok
+
+
+def main() -> int:
+    """One check, or several in one process: their argument lists separated by
+    ``--next`` run one after the other on the same ranks (each prints its verdict;
+    the exit code is 0 when all passed)."""
+    runs, cur = [], []
+    for a in sys.argv[1:]:
+        if a == "--next":
+            runs.append(cur)
+            cur = []
+        else:
+            cur.append(a)
+    runs.append(cur)
+    rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    if tp == 1:
+        # one process on one card: the kernel's single-rank form, a test-only shape
+        # the config refuses (the expert-parallel MoE alone runs in it: --ep)
+        from sgl_amd_mono.glm53_flash.gfx942 import config
+
+        if 1 not in config.TP_SIZES:
+            config.TP_SIZES = (1,) + tuple(config.TP_SIZES)
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    device = torch.device("cuda", torch.cuda.current_device())
+    dist.init_process_group("gloo")
+    group = dist.new_group(backend="gloo")
+    failed = 0
+    for argv in runs:
+        rc = run_check(argv, rank, tp, group, device)
+        failed += rc != 0
+        if len(runs) > 1:
+            verdict = "ok" if rc == 0 else "FAILED"
+            print(f"rank {rank}: [{' '.join(argv)}] {verdict}", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+    return 1 if failed else 0
+
+
+def run_check(argv, rank, tp, group, device) -> int:
+    global EP, EP_LOCAL, MAJOR, STAND_IN, ACT_GAIN
+    from sgl_amd_mono.common import guard
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--kind", choices=KINDS, default="ffn")
+    ap.add_argument("--rows", type=int, default=4)
+    ap.add_argument("--deadline", type=float, default=10.0)
+    ap.add_argument("--launches", type=int, default=3)
+    ap.add_argument("--compare-shuffled", action="store_true")
+    ap.add_argument("--check-routing", action="store_true")
+    ap.add_argument("--check-dense", action="store_true")
+    ap.add_argument(
+        "--fp8-experts",
+        action="store_true",
+        help="accepted for the gfx950 harness's command lines: always on here",
+    )
+    ap.add_argument("--check-moe", action="store_true")
+    ap.add_argument(
+        "--check-act",
+        action="store_true",
+        help="the MoE launch's FP8 activations against AITER's per_1x128 on its own rows",
+    )
+    ap.add_argument("--check-embed", action="store_true")
+    ap.add_argument("--check-head", action="store_true")
+    ap.add_argument("--replays", type=int, default=0, help="graph replays of a step")
+    ap.add_argument("--layers", type=int, default=1, help="launches a step (--replays)")
+    ap.add_argument("--pad-rows", type=int, default=0, help="trailing pad rows")
+    ap.add_argument("--step-rows", type=int, default=0, help="an embed step's rows")
+    ap.add_argument(
+        "--verify", type=int, default=0, help="an MTP verify launch's rows a request"
+    )
+    ap.add_argument(
+        "--writes", action="store_true", help="check the rows a launch writes"
+    )
+    ap.add_argument(
+        "--check-state-bf16",
+        action="store_true",
+        help="a kda, dense or embed launch on a bf16 state vs on f32 (with --verify: "
+        "a verify launch)",
+    )
+    ap.add_argument("--check-twice", action="store_true")
+    ap.add_argument("--check-rows", action="store_true")
+    ap.add_argument("--check-widths", type=str, default="", help="two widths, A,B")
+    ap.add_argument("--check-entry", action="store_true")
+    ap.add_argument(
+        "--check-saturated",
+        action="store_true",
+        help="a kda or dense launch (with --verify: a verify launch), or an ffn "
+        "launch's shared expert, on gate pre-activations past the overflow of the "
+        "f32 exp",
+    )
+    ap.add_argument(
+        "--digest",
+        type=str,
+        default="",
+        help="record the launch's output digests in FILE.json, or compare with the "
+        "ones recorded there",
+    )
+    ap.add_argument(
+        "--ep",
+        action="store_true",
+        help="expert parallel: 288 / tp whole routed experts a rank and its slice of "
+        "the shared expert (SGLang at --ep-size = --tp-size)",
+    )
+    ap.add_argument(
+        "--ranks",
+        type=int,
+        default=4,
+        help="with --ep in one process: the ranks it stands in for (--check-moe: "
+        "each in turn; the other checks: --as-rank of them)",
+    )
+    ap.add_argument(
+        "--as-rank",
+        type=int,
+        default=0,
+        help="with --ep in one process: the rank whose experts the launch holds",
+    )
+    ap.add_argument(
+        "--act-gain",
+        type=float,
+        default=1.0,
+        help="the MoE's FFN norm weight times this: at 4 the experts' gate and up "
+        "sums pass the SwiGLU limit (--check-act, --check-moe)",
+    )
+    ap.add_argument(
+        "--ep-local",
+        action="store_true",
+        help="the expert-parallel MoE stages on experts sliced by TP",
+    )
+    ap.add_argument(
+        "--expert-major",
+        action="store_true",
+        help="the MoE launches take the expert-major stages (an expert's weights "
+        "read once for every row that picks it)",
+    )
+    ap.add_argument(
+        "--check-major",
+        action="store_true",
+        help="the expert-major launch against the row-major one on steered routings",
+    )
+    ap.add_argument(
+        "--time",
+        type=int,
+        default=0,
+        help="with --check-major: graph replays that time each launch (a diagnostic)",
+    )
+    ap.add_argument(
+        "--route",
+        type=str,
+        default="",
+        help="with --check-rows or --check-widths on a MoE launch: steer the rows to "
+        "this routing of --check-major (same, one_rank, pairs, pool, disjoint, ..)",
+    )
+    args = ap.parse_args(argv)
+    args.fp8_experts = True  # the only experts gfx942 serves
+    EP, EP_LOCAL, MAJOR = args.ep, args.ep_local, args.expert_major
+    assert not (EP and EP_LOCAL)
+    assert not MAJOR or EP or EP_LOCAL, "--expert-major takes --ep (or --ep-local)"
+    STAND_IN = (args.as_rank, args.ranks) if EP and tp == 1 else None
+    ACT_GAIN = args.act_gain
+    if tp == 1 and not (EP and args.kind == "ffn"):
+        raise SystemExit(
+            "one process runs the expert-parallel MoE alone: --kind ffn --ep"
+        )
+    for flag, check in (
+        (args.check_major, check_major),
+        (args.digest, check_digest),
+        (args.check_twice, check_twice),
+        (args.check_rows, check_rows),
+        (args.check_widths, check_widths),
+        (args.check_entry, check_entry),
+        (args.check_saturated, check_saturated),
+        (args.compare_shuffled, compare_shuffled),
+        (args.check_routing, check_routing),
+        (args.check_dense, check_dense),
+        (args.check_act, check_act),
+        (args.check_moe, check_moe),
+        (args.check_embed, check_embed),
+        (args.check_head, check_head),
+        (args.check_state_bf16, check_state_bf16),
+        (args.replays, check_replays),
+        (args.verify, check_verify),
+    ):
+        if flag:
+            return 0 if check(args, rank, tp, group, device) else 1
+    rt, launches, _, ins = build(args, args.kind, rank, tp, group, device)
+    op, extra = launches[0]
+    outs, written = [], True
+    for n in range(args.launches):
+        if args.writes and n == 0 and args.kind in ("kda", "dense"):
+            from msgspec.structs import asdict
+
+            held = asdict(extra["state"])
+            before = {k: t.clone() for k, t in held.items() if t is not None}
+        out = run_step(args.kind, launches, ins)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+        outs.append(tuple(t.clone() for t in out))
+        print(f"rank {rank} launch {n}: error words {words}", flush=True)
+        if any(words):
+            return 1
+        if args.writes and n == 0 and args.kind in ("kda", "dense"):
+            written = writes_only_its_rows(extra, before)
+            print(f"rank {rank}: writes only its rows {written}", flush=True)
+    xs = [torch.zeros_like(outs[-1][0]) for _ in range(tp)]
+    dist.all_gather_object(xs, outs[-1][0].cpu())
+    same = all(torch.equal(xs[0], t) for t in xs)
+    finite = bool(torch.isfinite(outs[-1][0].float()).all())
+    fits = resident(rt, rank)
+    print(f"rank {rank}: ranks agree {same}, finite {finite}", flush=True)
+    rt.close()
+    return 0 if same and finite and written and fits else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

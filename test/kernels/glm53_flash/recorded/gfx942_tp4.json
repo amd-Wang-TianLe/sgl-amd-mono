@@ -1,0 +1,24 @@
+{
+ "head, 12 rows, verify 1, tp 4, experts tp": {
+  "outputs": [
+   "8efa837c5bad6c830ce697bf0fecf59e6c6d21ffc74b5312b575d439df6f2bbc"
+  ],
+  "writes": [
+   [],
+   [],
+   [],
+   []
+  ]
+ },
+ "head, 6 rows, verify 1, tp 4, experts tp": {
+  "outputs": [
+   "df03dd8f5570b5ea7a367fcd96c9fc4b8c62b2a6c75e66fcf2d9177b074cfe1a"
+  ],
+  "writes": [
+   [],
+   [],
+   [],
+   []
+  ]
+ }
+}

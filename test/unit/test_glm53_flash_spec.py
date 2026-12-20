@@ -38,6 +38,12 @@ FLASH = SimpleNamespace(
     quantization_config={"quant_method": "quark"},
 )
 
+# the gfx950 spec's tests: a process that builds for gfx942 (on MI300X, or with
+# SGLANG_AMD_MONO_ARCH=gfx942) holds that ISA's spec
+pytestmark = pytest.mark.skipif(
+    flash.ISA != "gfx950", reason="the gfx950 spec; this process builds for gfx942"
+)
+
 
 def test_the_forward_covers_every_layer():
     # layers 0 to 2 are dense (KDA and the dense MLP), the rest MoE layers
@@ -53,10 +59,54 @@ def test_the_plugin_registers_the_spec():
         backend=sgl_amd_mono.BACKEND, architectures=arch, isa="gfx950"
     )
     assert found is flash.SPEC, why
+    # its one device is the ISA this process's launches are built for: a process on
+    # MI300X holds the gfx942 spec instead (test_glm53_flash_gfx942_spec.py), and
+    # this one has none for it
+    assert set(flash.SPEC.devices) == {flash.ISA}
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=arch, isa="gfx942"
     )
     assert found is None and "gfx942" in why
+
+
+def test_on_gfx950_the_spec_reads_gfx950_s_own_modules():
+    # The spec and its check reach their ISA's modules through ``isa_module``, where
+    # they named gfx950's in their imports before. On gfx950 each is that very
+    # module, so every name read through it is the object it was: the spec builds
+    # and binds what it did
+    import importlib
+
+    from sgl_amd_mono.glm53_flash import ISA, isa_module
+
+    assert ISA == flash.ISA == "gfx950" and not flash.GFX942
+    read = {
+        "config": ("HC_MULT", "HIDDEN", "GLOBAL_INTER", "KPOOL"),
+        "layout": ("ROW_BT", "ROW_WORDS", "POOLS_PER_TASK"),
+        "kernel": ("FlashBuild",),
+        "runner": ("FlashKdaState", "FlashHeadOp", "FlashLayerOp", "FlashRuntime"),
+        "weights": (
+            "dense_weights",
+            "dsa_weights",
+            "embed_weights",
+            "experts_reason",
+            "head_weights",
+            "kda_weights",
+            "layer_weights",
+        ),
+    }
+    for module, names in read.items():
+        own = importlib.import_module(f"sgl_amd_mono.glm53_flash.gfx950.{module}")
+        assert isa_module(module) is own
+        for name in names:
+            assert getattr(isa_module(module), name) is getattr(own, name)
+    # and what gfx942 serves instead is not this process's: every layer kind is a
+    # launch, without expert parallel, the narrow launches for a bf16 or FP8 MLA
+    # cache, and the wide launch's widths next to theirs
+    assert flash.LAUNCHED == ("dense", "kda", "dsa")
+    assert flash.FEATURES == {registry.Feature.SPECULATIVE_DECODING}
+    assert flash._NARROW_ARGS["kv_cache_dtype"] == ("auto", "bfloat16", "fp8_e4m3")
+    widths = flash.SPEC.devices["gfx950"].widths
+    assert widths == flash.ROWS + flash.wide.widths(flash.wide.SUPPORTED_L[0])
 
 
 class _Logits:
@@ -921,6 +971,20 @@ def _build_keys(monkeypatch, temporal, widths=(2, 4, 8), fp8=False, kv_fp8=False
     ctx = SimpleNamespace(widths=widths, copies={}, deadline_s=10.0)
     flash._build(lm, FLASH, ctx)
     return keys
+
+
+def test_on_gfx950_the_build_makes_the_spec_s_own_forward(monkeypatch):
+    # (gfx942's build makes its own subclass, gfx942/forward.py)
+    made = []
+
+    class Recorded(flash._Built):
+        def __init__(self, *args, **kwargs):
+            made.append(type(self))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(flash, "_Built", Recorded)
+    _build_keys(monkeypatch, torch.float32)
+    assert made == [Recorded]
 
 
 def test_a_bf16_state_pool_builds_every_kda_launch_for_a_bf16_state(monkeypatch):

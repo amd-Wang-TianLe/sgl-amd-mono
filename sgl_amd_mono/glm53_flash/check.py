@@ -15,6 +15,8 @@ import logging
 import torch
 import torch.nn.functional as F
 
+from sgl_amd_mono.glm53_flash import isa_module
+
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -161,9 +163,7 @@ def contract(streams: torch.Tensor) -> torch.Tensor:
     """The mean of the four streams, as the last layer's FFN exit hands it on."""
     from sglang.kernels.ops.layernorm.mhc import hc_contract
 
-    from sgl_amd_mono.glm53_flash.gfx950.config import HC_MULT
-
-    return hc_contract(streams, HC_MULT)
+    return hc_contract(streams, isa_module("config").HC_MULT)
 
 
 def _all_reduce(t: torch.Tensor) -> torch.Tensor:
