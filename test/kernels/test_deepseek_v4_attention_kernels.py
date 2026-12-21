@@ -7,7 +7,13 @@ sum): the launches whose bodies the span launches run. Each launch's outputs wit
 ``deepseek_v4/attn_ref.py``, the rows it stores and nothing else changed in the pools (the
 block tails byte for byte SGLang's), then a graph replay on other steps, bit for bit against
 eager. The layers and steps are made by the checks (random tensors in SGLang's loaded
-layouts, plans in SGLang's formats): no served model is needed."""
+layouts, plans in SGLang's formats): no served model is needed.
+
+With them, on one GPU as well, the in-graph attention metadata of a verify step and of
+a draft step in one launch (``deepseek_v4/check_verify_meta.py``): every tensor bit for
+bit SGLang's own build and a plain-torch build of the same layout, then both models'
+steps routed as on a server -- the first-call agreement, a graph that has to capture
+the launch, and its replay on other steps against SGLang's eager build."""
 
 import subprocess
 import sys
@@ -50,6 +56,11 @@ class TestMonoDeepseekV4AttentionKernels(CustomTestCase):
 
     def test_attn_back(self):
         self._check("check_attn_back", "--widths", "7")
+
+    def test_verify_metadata(self):
+        # the verify and the draft steps' metadata launch; --quick: four contexts a
+        # flavor (a few tokens, the 128 and the 4 boundaries, a long one)
+        self._check("check_verify_meta", "--quick")
 
 
 if __name__ == "__main__":

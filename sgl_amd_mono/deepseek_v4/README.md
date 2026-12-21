@@ -465,9 +465,8 @@ Tests:
   eager and in a graph replay. With `deepseek_v4/check_draft_ffn.py` (8 GPUs under torchrun; `--dry`: no GPU, the route
   check alone, on routes it must pass and must fail): the draft's FFN launches at 6 rows, built and called as the
   draft's stages do -- the route against SGLang's rule, the output against `aiter.fused_moe` on that route summed over
-  the ranks, the same bytes on every rank -- eager and in a graph replay. `check_verify_meta.py`: the metadata launch
-  against a plain-torch build of the same layout (`verify_meta_ref.py`). `test/kernels/test_deepseek_v4_compile.py`
-  covers the one-launch layer.
+  the ranks, the same bytes on every rank -- eager and in a graph replay. `test/kernels/test_deepseek_v4_compile.py` covers the
+  one-launch layer.
 - `test/kernels/test_deepseek_v4_draft_kernels.py` with `deepseek_v4/check_draft_chain.py` and
   `deepseek_v4/check_draft_markov.py` (8 GPUs under torchrun; `--dry`: no GPU): the draft's launches at the width its
   spec declares (a block of 6 rows, TP8) on a made-up, non-zero draft. The chain of a draft step, built and called as
@@ -490,7 +489,11 @@ Tests:
   `check_attn_back.py` (one GPU, no served model: random tensors in SGLang's loaded layouts): the attention stages'
   launches, whose bodies the span launches run, each against a plain-torch reference within the bounds of
   `deepseek_v4/attn_ref.py`, the rows it stores and nothing else changed in the pools (the block tails byte for byte
-  SGLang's own compress), then a graph replay, bit for bit against eager.
+  SGLang's own compress), then a graph replay, bit for bit against eager. With `deepseek_v4/check_verify_meta.py`
+  (one GPU): the verify and the draft steps' metadata launch, every tensor bit for bit SGLang's own build and a
+  plain-torch build of the same layout (`verify_meta_ref.py`); then both models' steps routed as on a server: the
+  first-call agreement, a graph that has to capture the launch, and its replay on other steps against SGLang's eager
+  build.
 - `test/kernels/test_deepseek_v4_span_kernels.py` with `deepseek_v4/check_span.py` (one GPU; `--dry`: no GPU, the span
   built, prepared and bound on CPU): the `pre` span -- boundary A against SGLang's fused boundary within the bounds of
   `attn_ref.py`, the rest against the attention stages' launches of the same segments byte for byte, outputs and pools,
