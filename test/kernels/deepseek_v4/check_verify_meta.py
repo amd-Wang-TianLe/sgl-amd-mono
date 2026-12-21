@@ -7,9 +7,11 @@ SGLang's ``DeepseekV4HipRadixBackend.init_forward_metadata_in_graph`` runs on a 
 1. bitwise: every tensor of the fused build equals SGLang's wherever SGLang writes (target and draft flavors,
    batch 1-4, contexts from 1 token to the row width, across the 4 / 128 / 256 boundaries, req_to_token garbage
    past each allocation, negative full_to_swa entries) -- and the torch reference (``verify_meta_ref.py``) likewise;
-2. serving life: ``install()``, a warmup eager call (the first-call agreement), capture into a CUDA graph on
-   static raw buffers, then new steps copied into those buffers and replayed, each compared with SGLang's
-   eager build on the same inputs;
+2. serving life: ``install()`` and ``install(draft=True)`` (the target's steps and the draft's routed, as on a
+   server), a warmup eager call (the first-call agreement), capture into a CUDA graph on static raw buffers, then
+   new steps copied into those buffers and replayed, each compared with SGLang's eager build on the same inputs.
+   Each flavor's capture must take the fused build -- a graph that captured SGLang's build would be compared with
+   SGLang's build -- and a replay makes no routed call;
 3. time: both builds captured alone and replayed (median us), with their kernel counts.
 
     python3 test/kernels/deepseek_v4/check_verify_meta.py [--quick]
@@ -300,8 +302,10 @@ def main():
                             f"FAIL {flavor} B={B} {name} seed={seed}: ref {bad_r[:2]} fused {bad_f[:2]}"
                         )
     print(f"bitwise: {'OK' if not fails else f'{fails} FAIL'}")
-    # 2. serving life
+    # 2. serving life: both models' steps routed (the target's alone would leave the draft flavor on SGLang's
+    # build, at the warmup and in the graph)
     glue.install()
+    glue.install(draft=True)
     routed = hip.DeepseekV4HipRadixBackend.init_forward_metadata_in_graph
     try:
         for flavor in ("target", "draft"):
@@ -326,12 +330,21 @@ def main():
                 side = torch.cuda.Stream()
                 side.wait_stream(torch.cuda.current_stream())
                 g = torch.cuda.CUDAGraph()
+                before = glue.STATS["fused"]
                 with torch.cuda.stream(side):
                     be.forward_metadata = raw_of(st)
                     with torch.cuda.graph(g, stream=side):
                         routed(be, fb)
                     captured = be.forward_metadata
                 torch.cuda.current_stream().wait_stream(side)
+                # the graph holds the fused build: the capture's one routed call took it
+                took = glue.STATS["fused"] - before
+                if took != 1:
+                    fails += 1
+                    print(
+                        f"FAIL capture {flavor} B={B}: the routed call took the fused build {took} times in the "
+                        f"capture (1: the graph would hold SGLang's build; routed calls {glue.STATS})"
+                    )
                 for si, (name, prefix) in enumerate(
                     scenarios(B, D, CFG["row_width"], a.quick)
                 ):
@@ -346,6 +359,13 @@ def main():
                     if bad:
                         fails += 1
                         print(f"FAIL replay {flavor} B={B} {name}: {bad[:2]}")
+                # a replay runs what the graph holds: no routed call after the capture
+                later = glue.STATS["fused"] - before - took
+                if later:
+                    fails += 1
+                    print(
+                        f"FAIL replay {flavor} B={B}: {later} routed calls took the fused build after the capture"
+                    )
         print(
             f"serving life: {'OK' if not fails else f'{fails} FAIL'} (routed calls {glue.STATS})"
         )
