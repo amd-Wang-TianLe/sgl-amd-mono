@@ -17,6 +17,11 @@ bitwise the same step logits, the noise counter advanced once.
 The factory's checks are collective: every rank runs the same launches (a check never stops early on
 one rank: the launch's cross-rank hand-offs would wait for a rank that left), then the ranks agree,
 a template at a time.
+
+What a rank can refuse or fail at by itself -- the head, the shards, the weights' layout (``why_not``),
+then everything the launches read of the model and the templates' modules (``_Sampler``) -- is voted
+before a runner is made: a runner's peer set-up is an exchange with the other ranks, and a rank that
+fails inside one cannot be voted on (``peer_setup.py``): that failure is raised and the server stops.
 """
 
 import functools
@@ -25,6 +30,7 @@ import logging
 import torch
 
 from sgl_amd_mono.deepseek_v4 import compiled
+from sgl_amd_mono.deepseek_v4.peer_setup import ExchangeFailed, exchanging
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -157,6 +163,9 @@ def why_not(model, step_logits, gamma: int):
         return f"markov weights {w1.dtype} / {w2.dtype}, not bf16"
     if w1.shape[1] != DIM or w2.shape[1] != DIM:
         return f"markov rank {w1.shape[1]}, the launch's is {DIM}"
+    if not w1.is_contiguous() or not w2.is_contiguous():
+        # the launch reads the two tables by their rows (w2: the rows of this rank's shard)
+        return "markov weights not contiguous"
     if head.step_logits_dtype(torch.bfloat16) != torch.float32:
         return "step logits not fp32"
     lm = model.lm_head
@@ -197,43 +206,45 @@ def _compiled(runner):
 
 
 class _Sampler:
-    """The launches of ``templates``, a runner each, built in template order on every rank (the runners'
-    constructors are collective)."""
+    """The launches of ``templates``, a runner each.
+
+    Made in two steps, as the draft's other launches that sum over the ranks (``peer_setup.py``): ``__init__``
+    reads what the launches take of the model and imports the templates' modules -- a rank's own work, which
+    the factory votes on --, and ``exchange`` makes the runners, whose constructors are peer set-ups, in
+    template order on every rank."""
 
     def __init__(
-        self,
-        model,
-        deadline_s,
-        gamma,
-        noise,
-        draft_tokens,
-        step_logits,
-        temps,
-        templates,
+        self, model, gamma, noise, draft_tokens, step_logits, temps, templates
     ):
         head = model.markov_head
-        shard, group = head._tp_shard, head._shard_group
+        shard, self.group = head._tp_shard, head._shard_group
         self.model, self.head, self.gamma, self.noise = model, head, gamma, noise
         self.out, self.step_logits, self.temps = draft_tokens, step_logits, temps
         self.vstart = int(shard.org_vocab_start)
         self.width = int(model.lm_head.num_embeddings_per_partition)
+        # contiguous, both: ``why_not`` holds it
         self.w1 = head.markov_w1.weight
         self.w2 = head.markov_w2.weight[shard.org_vocab_start : shard.org_vocab_end]
-        assert self.w1.is_contiguous() and self.w2.is_contiguous()
         self.key = int(noise.key)
-        device = self.w2.device
+        self.device = self.w2.device
+        self.made = {t: _markov(t).MarkovRunner for t in sorted(templates)}
         self.runners = {}
-        for t in sorted(templates):
-            self.runners[t] = _compiled(
-                _markov(t).MarkovRunner(
-                    device,
-                    group.rank_in_group,
-                    group.world_size,
-                    group.cpu_group,
-                    self.width,
-                    deadline_s,
+
+    def exchange(self, deadline_s) -> None:
+        """The runners, a peer set-up each: no vote can be taken inside one."""
+        group = self.group
+        for t, runner in self.made.items():
+            with exchanging(f"the sampled Markov block's peer set-up ({t})"):
+                self.runners[t] = _compiled(
+                    runner(
+                        self.device,
+                        group.rank_in_group,
+                        group.world_size,
+                        group.cpu_group,
+                        self.width,
+                        deadline_s,
+                    )
                 )
-            )
 
     def batches(self, t: str, top: int) -> list:
         return [b for b in range(1, top + 1) if TEMPLATE_OF[b] == t]
@@ -369,27 +380,41 @@ def _factory(
     group = getattr(model.markov_head, "_shard_group", None)
     if group is None:
         return keep("markov_w2 not TP-sharded")
-    why = why_not(model, step_logits, gamma)
+    # What a rank does by itself, all of it, before the first vote: the head's conditions, the served batch
+    # sizes' templates and their modules, what the launches read of the model. A read that raises is the
+    # rank's vote against, like a reason
+    sampler, top, templates = None, 0, []
+    try:
+        why = why_not(model, step_logits, gamma)
+        if why is None:
+            top = min(int(max_bs), BMAX)
+            templates = sorted({TEMPLATE_OF[b] for b in range(1, top + 1)})
+            if templates:
+                sampler = _Sampler(
+                    model,
+                    gamma,
+                    noise,
+                    draft_tokens,
+                    step_logits,
+                    step_temperatures,
+                    templates,
+                )
+    except Exception as e:  # noqa: BLE001 (every rank must still reach the agreement)
+        why = f"the launch cannot be prepared: {type(e).__name__}: {e}"
     if not _agree(group, why is None):
         return keep(why or "another rank's Markov head")
-    top = min(int(max_bs), BMAX)
-    templates = sorted({TEMPLATE_OF[b] for b in range(1, top + 1)})
-    if not templates:
+    if sampler is None:
         return keep("no batch size to serve")
-    sampler = None
+    # ... then the runners' peer set-ups, and after the last of them the launches' compile, which the next
+    # vote follows on every rank
     try:
-        sampler = _Sampler(
-            model,
-            deadline_s,
-            gamma,
-            noise,
-            draft_tokens,
-            step_logits,
-            step_temperatures,
-            templates,
-        )
+        sampler.exchange(deadline_s)
         for t in templates:
             sampler.precompile(t, top)
+    except ExchangeFailed:
+        # a rank that failed inside a runner's peer set-up: the other ranks are in that exchange, not at
+        # the agreement below. The server stops
+        raise
     except Exception as e:  # noqa: BLE001 (every rank must still reach the agreement)
         why = f"the launch does not build: {type(e).__name__}: {e}"
         sampler = None

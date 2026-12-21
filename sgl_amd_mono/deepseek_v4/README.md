@@ -168,7 +168,11 @@ What is fail-stop, and not survived:
 - at start-up, a rank that fails inside a collective that makes the launches' shared state, which every rank makes in
   one order: a span family's at its first launch's `attach` (the epoch's seed, the exchange of the ranks' peer
   buffers), the three of the draft's stages (the embedding's, the tail's and the FFN's peer buffers) and the Markov
-  runner's. It ends the server's start;
+  runner's. It ends the server's start: inside such a set-up the other ranks are in its next collective, so the rank
+  takes no vote there -- it would be another collective than theirs -- and its failure is raised as it is
+  (`peer_setup.py`, `ExchangeFailed`). What a rank does by itself for those launches comes before the set-ups and is
+  voted there: the embedding's and the tail's launch built and compiled, the other launches' compile, the buffers and
+  weight copies, the Markov weights' layout. A handshake the peer buffer itself refuses is every rank's refusal;
 - at start-up, an exception inside the sampler's check of its launch against SGLang's block: the check's launches
   exchange between the ranks, so a rank cannot leave it for the others to agree on;
 - at start-up, the two reads the decision makes unguarded: the server's step (`verify_tokens`, read as `spec.py`
@@ -380,6 +384,7 @@ configuration, four of SGLang's switches among it, read through SGLang's `envs`:
 | `layer_state.py` | a decoder layer as the launches read it: SGLang's tensors in place by their names, and what of a layer keeps it on SGLang's forward |
 | `span_host.py` | a span's launch behind the host protocol `layer_launch.py` drives: the template's assembler, the family runtime, the groups' binders |
 | `compiled.py` | a launch a host calls by itself at a step, compiled once (AITER's `_run_compiled`) |
+| `peer_setup.py` | a set-up that exchanges with the other ranks: what a rank does by itself comes before it and is voted; a rank's failure inside it is raised and stops the server |
 | `gfx950/entry.py` | the template of a step batch (`t1`: one request) |
 | `gfx950/t1/layer_host.py`, `assembler.py`, `span_plan.py`, `span_runtime.py` | the span hosts of one request a step and the layer assembler: the segment table, the groups placed on the resident grid, the family runtime |
 | `gfx950/t1/pre_boundary.py`, `pre_front.py`, `pre_compressor.py`, `pre_binders.py`, `post_attention.py`, `post_ffn.py`, `post_groups.py`, `post_binders.py`, `boundary_stages.py`, `experts_early_exit.py` | the groups of the `pre` and `post` spans and their binders |
@@ -457,7 +462,9 @@ Tests:
   spans the tree assembles, built, prepared and bound with the launch replaced by a recorder, and the tensors their
   `prepare` uses against the guard's table (they need FlyDSL and AITER to import, nothing is compiled).
   `test_deepseek_v4_check_collectives.py`: two ranks in lock step -- the first-step check's CPU collectives in one order
-  on both whatever one rank's launch does, the draft stages' build agreed before an exchange.
+  on both whatever one rank's launch does; the draft stages' and the draft host's build, where what one rank fails at
+  by itself (a check, a launch's compile, a weight copy) is every rank's refusal before a peer set-up and a failure
+  inside a set-up is raised without a vote; the Markov block's factory likewise.
   `test_deepseek_v4_draft_host.py`: which steps the draft's launches take -- a graph capture's and its warm-up's,
   never an eager step of real tokens --, the check at the warm-up, SGLang's batch left unwritten, a draft runner on
   another attention backend. `test_deepseek_v4_spec.py`,

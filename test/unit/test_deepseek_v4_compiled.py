@@ -205,20 +205,30 @@ def test_the_drafts_tail_launch_is_compiled_once(monkeypatch, dispatched):
         stamps=ints(),
         xrow=ints(),
     )
-    asked = []
+    asked, exchanged = [], []
 
     def build_wob_mhc(rows, tp, half, opts):
         asked.append((rows, tp, half, opts))
         return launcher
 
+    def peers(*args, **kwargs):
+        exchanged.append((args, kwargs))
+        return state
+
     ds = _draft_stage(
         monkeypatch,
         attn_back_mhc=dict(build_wob_mhc=build_wob_mhc),
-        mhc_boundary_ar=dict(MhcArB=lambda *a, **kw: state),
+        mhc_boundary_ar=dict(MhcArB=peers, ar_half_bytes=lambda rows, tp: 3),
     )
-    tail = ds.DraftTail("cpu", 5, 8, "the group", 6, 1.0)
-    assert asked == [(6, 8, 3, None)]
+    # the launch is a rank's own work: built for the peer half its rows and TP fix,
+    # before anything is exchanged
+    tail = ds.DraftTail(6, 8)
+    assert asked == [(6, 8, 3, None)] and not exchanged and tail.mb is None
     assert isinstance(tail.k, compiled.Launch) and tail.k.launch is launcher
+    # ... its peer buffer and epoch are the exchange, a step of its own
+    tail.exchange("cpu", 5, 8, "the group", 1.0)
+    assert exchanged == [(("cpu", 5, 8, "the group", 6), {"deadline_s": 1.0})]
+    assert tail.mb is state
 
     t = [torch.zeros(4) for _ in range(15)]
     o, wob, wob_s, residual, post, comb = t[:6]
@@ -233,6 +243,21 @@ def test_the_drafts_tail_launch_is_compiled_once(monkeypatch, dispatched):
         *_pointers(state.mbox, state.epoch, state.stamps, state.xrow),
     )
     assert dispatched == [(launcher, (*want, STREAM), False)]
+
+
+def test_the_drafts_tail_refuses_a_peer_buffer_of_another_half(monkeypatch):
+    """The launch is built before its peer buffer exists, for the half that buffer
+    will have: a buffer of another half is refused, not written past."""
+    ds = _draft_stage(
+        monkeypatch,
+        attn_back_mhc=dict(build_wob_mhc=lambda *a: Launcher("the tail launch")),
+        mhc_boundary_ar=dict(
+            MhcArB=lambda *a, **kw: NS(half=4), ar_half_bytes=lambda rows, tp: 3
+        ),
+    )
+    tail = ds.DraftTail(6, 8)
+    with pytest.raises(RuntimeError, match="a peer half of 3 B.*has 4 B"):
+        tail.exchange("cpu", 5, 8, "the group", 1.0)
 
 
 def test_a_draft_stages_ffn_handle_carries_compiled_launches(monkeypatch, dispatched):
@@ -353,7 +378,9 @@ def test_the_markov_block_launch_is_compiled_once_a_batch(monkeypatch, dispatche
         markov_w2=NS(weight=torch.zeros(4, 2)),
     )
     model = NS(markov_head=head, lm_head=NS(num_embeddings_per_partition=4))
-    s = sampler._Sampler(model, 1.0, 6, NS(key=9), None, None, None, ["t1"])
+    s = sampler._Sampler(model, 6, NS(key=9), None, None, None, ["t1"])
+    assert s.runners == {}  # (a rank's own reads: no runner before the exchange)
+    s.exchange(1.0)
     runner = s.runners["t1"]
     assert runner.args == (torch.device("cpu"), 3, 8, "the CPU group", 4, 1.0)
 

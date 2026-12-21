@@ -154,29 +154,40 @@ def shard_of(emb):
 
 class EmbedLaunch:
     """One rank's embedding launch: input_ids [S] int64 -> x4 [S, 4, 7168] bf16 (a buffer it owns).
-    Built collectively (the family's peer buffer is an IPC exchange over ``group``).
+
+    Made in two steps, so that a rank that fails by itself has exchanged nothing (``deepseek_v4/peer_setup.py``):
+    ``__init__`` is the rank's own work -- the launch built and compiled, its output allocated -- and ``exchange``
+    the family's peer buffer, an IPC exchange over the ranks' group that every rank makes in the same order.
 
     The embedding itself is the target's, attached to the draft after the monokernel build
     (``DSparkWorkerV2`` calls ``attach_shared_modules`` once the draft's model runner exists:
     ``dspark_worker_v2.py:379``; the build runs inside that runner's ``load_model``,
     ``model_runner.py:1595``): it is resolved at the first call, the graph runner's warmup step."""
 
-    def __init__(self, model, device, rank, tp, group_, rows, deadline_s):
+    def __init__(self, model, device, rows):
         import torch
 
-        from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
-
-        self.model = model
+        self.model, self.device, self.rows = model, device, rows
         self.b = build_embed(EmbedCfg(rows=rows))
-        self.fs = LR.FamilyState(
-            device, [self.b.plan], rank=rank, tp=tp, group=group_, deadline_s=deadline_s
-        )
         self.b.compile_only()  # every rank compiled before any rank's first launch waits on its peers
         self.x4 = torch.zeros(rows, HC, H, dtype=torch.bfloat16, device=device)
-        self.rows = rows
+        self.fs = None  # the family's state with its peer buffer: ``exchange``
         self.w = None
         self.resolved = False
         self.why = ""
+
+    def exchange(self, rank, tp, group_, deadline_s):
+        """The family's device state with its peer buffer: collective over ``group_``, every rank in one order."""
+        from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
+
+        self.fs = LR.FamilyState(
+            self.device,
+            [self.b.plan],
+            rank=rank,
+            tp=tp,
+            group=group_,
+            deadline_s=deadline_s,
+        )
 
     def resolve(self):
         """The shard this launch reads, from the embedding attached by now; on a layout it does not read, SGLang's

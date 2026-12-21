@@ -310,7 +310,9 @@ def build(model, hf_config, ctx, batch: int) -> DraftHost:
         raise NotImplementedError(
             f"context-parallel attention (attn_cp_size {p.attn_cp_size}): built for TP8's 16 heads a rank"
         )
-    stages, why = None, ""
+    from sgl_amd_mono.deepseek_v4.peer_setup import ExchangeFailed
+
+    stages, why, copies = None, "", {}
     try:
         from sgl_amd_mono.deepseek_v4.gfx950.t1.draft_stage import DraftStages
 
@@ -318,15 +320,22 @@ def build(model, hf_config, ctx, batch: int) -> DraftHost:
             model,
             hf_config,
             ctx.deadline_s,
-            ctx.copies,
+            copies,
             p.tp_rank,
             p.tp_size,
             p.tp_group.cpu_group,
         )
+    except ExchangeFailed:
+        # a rank that failed inside a peer set-up: the other ranks are in that set-up's exchange, not at
+        # the agreement below, which would be another collective than theirs. The server stops
+        raise
     except Exception as e:  # noqa: BLE001 (every rank must still reach the agreement)
         why = f"{type(e).__name__}: {e}"
     if not _agree(stages is not None):
         raise NotImplementedError(
             f"the draft stages did not build on this or another rank ({why or 'another rank'})"
         )
+    # the build is told of the stages' weight copies once every rank has built them: stages that this
+    # or another rank refused keep none
+    ctx.copies.update(copies)
     return DraftHost(model, stages)
