@@ -517,9 +517,14 @@ Tests:
   one more deadline.
 - `test/e2e/test_deepseek_v4_server.py` on the recipe `test/e2e/deepseek_v4_server.py` (8 GPUs and the checkpoint
   `DEEPSEEK_V4_PRO_MODEL_PATH` names; in the CI, the `server-tests` of a run dispatched with `models=deepseek_v4`,
-  which `test/unit/test_deepseek_v4_ci.py` holds to the file's three classes): the startup log, decode against prefill at one request a step, at two (past the
-  routed width) and on long prompts, a passkey, GSM8K (`TestMonokernelVerify`; `DEEPSEEK_V4_PRO_SERVER_URL` and
-  `DEEPSEEK_V4_PRO_SERVER_LOG` run it against a server that is already up). `TestMonokernelCheck` starts the recipe's
+  which `test/unit/test_deepseek_v4_ci.py` holds to the file's three classes): the startup log
+  (`test/e2e/deepseek_v4_startup_log.py`: on every rank the lines that say the span launches of every layer, the
+  draft's kernels, the metadata launch in the target's and the draft's captured graph and the sampled Markov block's
+  launch took the steps of one request, and none of a fallback's lines; `test/unit/test_deepseek_v4_startup_log.py`
+  tries it on a server's own startup lines, whole and with each of those lines taken out), decode against prefill at
+  one request a step, at two (past the routed width) and on long prompts, a passkey, GSM8K (`TestMonokernelVerify`;
+  `DEEPSEEK_V4_PRO_SERVER_URL` and `DEEPSEEK_V4_PRO_SERVER_LOG` run it against a server that is already up).
+  `TestMonokernelCheck` starts the recipe's
   server with `SGLANG_AMD_MONO_CHECK=1` and `--disable-decode-cuda-graph` and holds what its log says
   (`test/e2e/deepseek_v4_check_log.py`; `test/unit/test_deepseek_v4_check_log.py` tries that judgement on a check
   server's own lines), in three tiers. Hard, with no number to tune: every layer checked on every rank at every step,

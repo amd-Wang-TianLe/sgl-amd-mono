@@ -4,9 +4,11 @@ Verify steps of one request (7 rows) run SGLang's forward with each decoder laye
 switched to two span launches (``sgl_amd_mono/deepseek_v4/layer_launch.py``), a
 layer's second launch running the next layer's first half as well; a step of two or
 more requests is not routed and runs the normal path. The startup log is checked
-first: every layer is on its launches on every rank, the first eager and the first
-captured step made all of them, nothing fell back and no step of another batch was
-routed, because without that every other test could pass on the normal path alone.
+first (``deepseek_v4_startup_log.py``): every layer is on its launches on every rank,
+the first eager and the first captured step made all of them, the draft's kernels,
+the verify metadata's launch in both captured graphs and the sampled Markov block's
+launch took the steps of one request, nothing fell back and no step of another batch
+was routed, because without that every other test could pass on the normal path alone.
 Then the tokens of covered steps are scored again by the normal prefill path (KL),
 at one request a step, at two (past the covered width) and on long prompts; a
 passkey planted in a long prompt is found; and GSM8K steps past the covered width
@@ -57,6 +59,8 @@ from deepseek_v4_server import ARGS, ENV, MODEL, draft_checkpoint_problem
 from deepseek_v4_stagger import checked_alone
 from deepseek_v4_stagger import facts as stagger_facts
 from deepseek_v4_stagger import shape, staggered
+from deepseek_v4_startup_log import BATCHES, LAYERS, RUNS, SERVED, TOKENS
+from deepseek_v4_startup_log import failures as startup_failures
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.kl_test_utils import compare_kl_divergence, get_input_ids
 from sglang.test.test_utils import (
@@ -69,9 +73,6 @@ from sglang.test.test_utils import (
 LAUNCH_TIMEOUT = 3600
 URL = os.environ.get("DEEPSEEK_V4_PRO_SERVER_URL") or DEFAULT_URL_FOR_TEST
 LOG = os.environ.get("DEEPSEEK_V4_PRO_SERVER_LOG")
-TOKENS = 7  # a verify step's rows a request (a DSpark block of 6 and the anchor)
-BATCHES = (1,)  # the requests a covered verify step holds
-LAYERS = 61
 # decode against prefill: the calls made at each step batch (4 prompts each). Two
 # requests a step are past the covered width: SGLang's own path, on the cache rows
 # covered steps wrote before
@@ -113,38 +114,6 @@ PASSKEY = "4861372950"
 # its first request ended, in six runs -- five at this length, one of the two prompts
 # whole at 4,500 tokens --, which leaves it 177 or more.)
 STAGGER, STAGGER_ALONE = (48, 200), (16, 135)
-# every rank's startup lines: SGLang's on the routed steps, then the build's
-# (layer_launch.served_line) and each batch's first eager and first captured step
-RUNS = "monokernel deepseek_v4_hip on gfx950 runs target_verify steps of batch size "
-SERVED = re.compile(
-    r"monokernel deepseek_v4_hip: verify steps of (\d+) x 7 rows: pre and post launches "
-    r"in layers (\S+) \((\d+) of (\d+)\), the post launch with the next layer's pre in "
-    r"layers (\S+) \((\d+)\); check: (\w+); hooks set: (.*); rank \d+"
-)
-SPAN = re.compile(
-    r"monokernel deepseek_v4_hip: the first (eager|captured in a graph) step of "
-    r"(\d+) x 7 rows made span launches (.*)"
-)
-KIND = re.compile(r"(\w+) (\d+) of (\d+)")
-# what a server that fell back says: right answers, on SGLang's own layers
-FELL_BACK = (
-    "layers on SGLang's own forward",
-    "post launches without the next layer's pre",
-    "first-step check DISAGREES",
-    "next-pre check DIFFERS",
-    "next-pre check: the post launch did not run",
-    "the ranks differ on whether the post launch runs",
-    "the ranks did not make the same span launches",
-    "the post launch with the next layer's pre is refused",
-    "the verify steps run the one-launch layer",
-    "the draft's own forward",
-    # a call the launches are built for and did not take, said at a rank's first one
-    "the launches did not take a call",
-    "a post launch ran without the next layer's pre",
-    # a step the metadata launch is made for and did not take (one it is not made
-    # for -- another batch size, an eager step -- "is SGLang's build by design")
-    "keeps SGLang's build (",
-)
 
 
 def _token_routed_layers() -> range:
@@ -301,73 +270,13 @@ class TestMonokernelVerify(CustomTestCase):
         return Path(LOG).read_text(errors="replace")
 
     def test_the_covered_batches_run_the_launches(self):
-        # routing is fixed at startup; without this the other tests could pass on the normal path
-        log = self._log()
-        self.assertIn(f"{RUNS}{list(BATCHES)} x {TOKENS} tokens", log)
-        for said in FELL_BACK:
-            self.assertNotIn(said, log)
-        # what each rank serves: every layer in its two launches, each layer's second
-        # launch but the last one's with the next layer's first half; this recipe sets
-        # none of the repository's hooks (the line lists those three alone: a
-        # harness's own variables of the package, its kernel cache's directory, are
-        # not said)
-        served = SERVED.findall(log)
-        ranks = len(served)
-        self.assertGreaterEqual(ranks, 8, "the ranks' lines of what they serve")
-        whole = f"0-{LAYERS - 1}"
-        want = (
-            "1",
-            whole,
-            str(LAYERS),
-            str(LAYERS),
-            f"0-{LAYERS - 2}",
-            str(LAYERS - 1),
-        )
-        for line in served:
-            self.assertEqual(line[:6], want)
-            self.assertEqual(line[6:], ("first", "none"))
-        # the step's in-graph attention metadata in one launch, and the draft's kernels
-        self.assertIn("DSV4 verify metadata: routing", log)
-        self.assertEqual(
-            log.count(
-                "monokernel deepseek_v4_dspark_draft_hip: draft kernels at batches [1]"
-            ),
-            ranks,
-        )
-        # they run in the captured graphs (a draft step of one request that the
-        # kernels' entry declined would say "the draft's own forward": FELL_BACK)
-        self.assertEqual(
-            log.count(
-                "monokernel deepseek_v4_dspark_draft_hip on gfx950: draft steps of "
-                "batch size 1 x 6 tokens in a captured graph run the draft kernels"
-            ),
-            ranks,
-        )
-        # each rank's first eager and first captured step of one request: every launch
-        # of the step, none handed back to SGLang's own layer, no pair left out. A
-        # captured step holds exactly its launches; the eager first step is the
-        # first-step check, which also makes the two launches each paired launch
-        # stands in for
-        steps = {}
-        for how, batch, rest in SPAN.findall(log):
-            # a step of two or more requests is not routed: it never reports launches
-            self.assertIn(int(batch), BATCHES, f"{how} step of {batch} requests")
-            self.assertNotIn("own forward ran", rest, f"{how} step")
-            self.assertNotIn("without the next layer's pre", rest, f"{how} step")
-            kinds = {kind: (int(did), int(of)) for kind, did, of in KIND.findall(rest)}
-            self.assertEqual(
-                {kind: of for kind, (_, of) in kinds.items()},
-                {"nextPre": LAYERS - 1, "post": LAYERS, "pre": 1},
-                f"{how} step",
-            )
-            for kind, (did, of) in kinds.items():
-                if how == "captured in a graph":
-                    self.assertEqual(did, of, f"{kind} launches, {how} step")
-                else:
-                    self.assertGreaterEqual(did, of, f"{kind} launches, {how} step")
-            steps.setdefault(how, []).append(kinds)
-        for how in ("eager", "captured in a graph"):
-            self.assertEqual(len(steps.get(how, ())), ranks, how)
+        # routing is fixed at startup; without this the other tests could pass on the
+        # normal path. What the log has to say on every rank, and what it must not
+        # say, is deepseek_v4_startup_log.py's: the span launches of every layer, the
+        # draft's kernels, the verify metadata's launch in the target's and the
+        # draft's captured graph, the sampled Markov block's launch, and none of a
+        # fallback's lines
+        self.assertEqual(startup_failures(self._log(), BATCHES, LAYERS), [])
 
     def test_covered_steps_match_prefill(self):
         # b prompts of one call decode in steps of b requests: the covered width,
