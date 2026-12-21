@@ -1843,6 +1843,9 @@ def test_where_every_call_is_checked_the_moes_output_is_held_row_by_row():
     nan = ref.clone()
     nan[5, 7] = float("nan")
     assert "not finite" in ll.compare(tup(nan), tup(ref), routed=("ffn_out",))[0]
+    # in SGLang's output too: the row's cosine is NaN there, below no bound
+    said = ll.compare(tup(ref), tup(nan), routed=("ffn_out",))
+    assert said == ["ffn_out: SGLang's values are not finite"]
     # the residual is not routed: held as a whole tensor still
     assert ll.compare(
         (None, flipped, None, None), (None, ref, None, None), routed=("ffn_out",)
@@ -1850,6 +1853,41 @@ def test_where_every_call_is_checked_the_moes_output_is_held_row_by_row():
     # two all-zero tensors (a graph capture's warmup rows) are equal
     zero = torch.zeros(ROWS, 64)
     assert ll.compare(tup(zero), tup(zero.clone())) == []
+
+
+NAMES = ("ffn_out", "residual", "post", "comb")
+
+
+def _four(seed=5):
+    """A layer's four outputs, as the check compares them."""
+    g = torch.Generator().manual_seed(seed)
+    return (
+        torch.randn(ROWS, 64, generator=g),
+        torch.randn(ROWS, 4, 64, generator=g),
+        torch.randn(ROWS, 4, generator=g),
+        torch.randn(ROWS, 4, 4, generator=g),
+    )
+
+
+@pytest.mark.parametrize("at", range(4), ids=NAMES)
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("side", ["the launches'", "SGLang's", "both"])
+def test_a_value_that_is_not_finite_on_either_side_fails_the_check(at, value, side):
+    """No comparison with a NaN is true: a NaN in SGLang's output would pass every
+    bound, and an infinite one makes the cosine and the relative error NaN. Either
+    side's is refused before any measure, in each of the four outputs, by name."""
+    ref = _four()
+    assert ll.compare(tuple(t.clone() for t in ref), ref) == []
+    mine, theirs = [t.clone() for t in ref], [t.clone() for t in ref]
+    for out in (
+        (mine, theirs) if side == "both" else (mine if "launches" in side else theirs,)
+    ):
+        out[at].view(-1)[3] = value
+    who = "the launches' and SGLang's" if side == "both" else side
+    want = [f"{NAMES[at]}: {who} values are not finite"]
+    assert ll.compare(tuple(mine), tuple(theirs)) == want
+    # row by row too (the MoE's output where every call is checked)
+    assert ll.compare(tuple(mine), tuple(theirs), routed=("ffn_out",)) == want
 
 
 def test_the_checks_bounds_are_the_specs():

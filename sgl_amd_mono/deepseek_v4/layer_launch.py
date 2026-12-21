@@ -810,7 +810,9 @@ def compare(
 ) -> list[str]:
     """The first-step check of a 4-tuple: [] where every tensor is within bounds
     (``post`` / ``comb`` by the largest difference, the rest by cosine and relative
-    error; a name in ``routed`` row by row: ``ROUTED_ROW_COS``, ``ROUTED_ROWS_STRICT``)."""
+    error; a name in ``routed`` row by row: ``ROUTED_ROW_COS``, ``ROUTED_ROWS_STRICT``).
+    A tensor with a value that is not finite, the launches' (``mine``) or SGLang's
+    (``ref``), is out of bounds, and the line names the side."""
     bad = []
     for name, a, b in zip(names, mine, ref):
         if a is None or b is None:
@@ -821,8 +823,16 @@ def compare(
             bad.append(f"{name}: shape {tuple(a.shape)} against {tuple(b.shape)}")
             continue
         x, y = a.detach().double().flatten(), b.detach().double().flatten()
-        if not torch.isfinite(x).all():
-            bad.append(f"{name}: not finite")
+        # before any measure: no comparison with a NaN is true, so a NaN on either side
+        # would pass every bound below, and an infinite reference makes the cosine and
+        # the relative error NaN
+        sides = [
+            side
+            for side, t in (("the launches'", x), ("SGLang's", y))
+            if not torch.isfinite(t).all()
+        ]
+        if sides:
+            bad.append(f"{name}: {' and '.join(sides)} values are not finite")
             continue
         if name.endswith(("post", "comb")):
             err = (x - y).abs().max().item() if x.numel() else 0.0
