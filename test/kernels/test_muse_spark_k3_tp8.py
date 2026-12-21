@@ -3,8 +3,10 @@ for the peer buffer): every rank's stream and next attention input against the
 one-rank reference over the whole expert table, for the EP build (each rank its
 contiguous experts, ``local_start = E_RANK rank``) and the TP-experts build (each rank
 its slices of every expert, as ``weights.tp_expert_copies`` lays them out).
-``python test/kernels/test_muse_spark_k3_tp8.py [rows] [tpx|ep]`` (also collected by
-pytest when eight GPUs are present)."""
+``python test/kernels/test_muse_spark_k3_tp8.py [rows] [tpx|ep] [--dump DIR]`` (also
+collected by pytest when eight GPUs are present). ``--dump DIR``: every rank's stream
+and next attention input as SHA-256 digests, in test_muse_spark_layer_bytes.py's dump
+format for its ``--compare``."""
 
 import os
 import sys
@@ -19,7 +21,7 @@ E_RANK = 32  # experts a rank (EP): the whole 256
 LAYER = 9
 
 
-def _worker(rank, rows, tpx, port, q, bf16_exp=False):
+def _worker(rank, rows, tpx, port, q, bf16_exp=False, dump=""):
     import torch.distributed as dist
     from test_muse_spark_k3 import _epoch, _fp4_weight
 
@@ -204,6 +206,21 @@ def _worker(rank, rows, tpx, port, q, bf16_exp=False):
         ga, ra = attn_out[:rows].float(), attn_ref.float()
         cos_a = torch.nn.functional.cosine_similarity(ga, ra, dim=-1)
         bad = ((g - r).abs() > r.abs() / 32 + 2e-2).float().mean().item()
+        if dump:
+            from test_muse_spark_layer_bytes import digest, fingerprint, write_dump
+
+            name = f"k3/w{rows}/{'bf16' if bf16_exp else 'tpx' if tpx else 'ep'}"
+            ins = {"xin": xin, "ids": ids, "scores": scores, "stream": stream, "w13": kw13, "w2": kw2, "w_unpool": w["w_unpool"]}  # fmt: skip
+            outs = {"res": digest(got), "attn_in": digest(attn_out[:rows])}
+            write_dump(
+                dump,
+                name.replace("/", "_"),
+                rank,
+                {
+                    f"{name}/in": {k: fingerprint(v) for k, v in ins.items()},
+                    f"{name}/s1": outs,
+                },
+            )
         q.put((rank, errs, cos.min().item(), cos_a.min().item(), bad))
         peers.close()
     finally:
@@ -238,14 +255,14 @@ def _reference_bf16_all(xin, ids, scores, w13, w2, w, stream):
         config.LOCAL_EXPERTS = keep
 
 
-def run(rows, tpx, bf16_exp=False):
+def run(rows, tpx, bf16_exp=False, dump=""):
     import torch.multiprocessing as mp
 
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     port = 29500 + (os.getpid() % 2000)
     procs = [
-        ctx.Process(target=_worker, args=(r, rows, tpx, port, q, bf16_exp))
+        ctx.Process(target=_worker, args=(r, rows, tpx, port, q, bf16_exp, dump))
         for r in range(NP)
     ]
     for p in procs:
@@ -314,9 +331,14 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "report":
         report(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 8)
         sys.exit(0)
-    rows = int(sys.argv[1]) if len(sys.argv) > 1 else 8
-    tpx = (sys.argv[2] if len(sys.argv) > 2 else "tpx") == "tpx"
-    for rank, errs, cos, cos_a, bad in run(rows, tpx):
+    argv, dump = sys.argv[1:], ""
+    if "--dump" in argv:
+        at = argv.index("--dump")
+        dump = argv[at + 1]
+        del argv[at : at + 2]
+    rows = int(argv[0]) if argv else 8
+    tpx = (argv[1] if len(argv) > 1 else "tpx") == "tpx"
+    for rank, errs, cos, cos_a, bad in run(rows, tpx, dump=dump):
         print(
             f"rank {rank}: errors {errs} stream cosine min {cos:.6f} attn_input cosine min {cos_a:.6f} off {bad:.4%}"
         )

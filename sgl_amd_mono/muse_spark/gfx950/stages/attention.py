@@ -198,6 +198,9 @@ def run_kattn(c, o_flag=None, og=None):
     # any-layer build on a layer of that kind.
     SL = c.get("KIND", "") == "sliding" and QL * GQA == 64 and S // QL <= 7
     FL = c.get("KIND", "") == "full" and QL * GQA == 64
+    # a full layer's four-tile task stores Q behind its first chunk's K pages, ahead of
+    # the rest of the ring (``q_in``)
+    Q_EARLY = FL and NT >= 4
     KV_ROWS = c.get(
         "kv_rows", 0
     )  # a head-major full pool's rows (``kv_rows``), else NHD
@@ -376,7 +379,8 @@ def run_kattn(c, o_flag=None, og=None):
         # loaded at a block's start and stored to LDS after its first chunks' K / V
         # loads are issued (Q lands beside them instead of in front of the page ids;
         # loaded inside the block loop: a load before a loop that uses it makes the
-        # compiler wait for it at the loop's preheader)
+        # compiler wait for it at the loop's preheader). ``Q_EARLY``: the task's first
+        # block stores it between its first chunk's K and V pages (``q_in``)
         q_thr = tid < NT * 16 * HEAD_DIM // 8
         i_t = udiv(tid, 16 * HEAD_DIM // 8)
         q_row = udiv(umod(tid, 16 * HEAD_DIM // 8), HEAD_DIM // 8)
@@ -497,12 +501,15 @@ def run_kattn(c, o_flag=None, og=None):
         def kv_voff(pg):
             return pg * kv_stride + kv_base
 
-        def dma_chunk(slot, pgs):
+        def dma_chunk(slot, pgs, between=None):
             """Pages ``pgs``: issue all K DMAs (2) before all V DMAs (2) so QK^T can
-            wait only on K while V lands under QK^T + softmax."""
+            wait only on K while V lands under QK^T + softmax. ``between``: run
+            between the two (``q_in``)."""
             voffs = [kv_voff(pgs[kt]) for kt in range(KEY_TILES)]
             for kt in range_constexpr(KEY_TILES):
                 lds_dma_16_s(rs_k, slot + kt * PAGE_WORDS, voffs[kt])
+            if const_expr(between is not None):
+                between()
             for kt in range_constexpr(KEY_TILES):
                 lds_dma_16_s(
                     rs_v,
@@ -510,7 +517,7 @@ def run_kattn(c, o_flag=None, og=None):
                     voffs[kt],
                 )
 
-        def issue(cc, sl, b_lo):
+        def issue(cc, sl, b_lo, between=None):
             """Chunk cc's four pages -> ring slot sl (2 K DMAs then 2 V DMAs)."""
             slot = wring + sl * SLOT_WORDS
             pgs = [fx.Int32(0), fx.Int32(0)]
@@ -523,7 +530,7 @@ def run_kattn(c, o_flag=None, og=None):
                     fx.ptr_load(ids + ((cc - b_lo) * 16 + 2 * ks + kt))
                     for kt in range(KEY_TILES)
                 ]
-            dma_chunk(slot, pgs)
+            dma_chunk(slot, pgs, between)
 
         def quad_max(v):
             """The max over the four lanes sharing a row (l16, l16 + 16, + 32, + 48)."""
@@ -556,12 +563,39 @@ def run_kattn(c, o_flag=None, og=None):
                 fx.ptr_store(pg, ids + idx)
             lds_barrier()
 
-        def issue_head(b_lo, b_last):
+        def issue_head(b_lo, b_last, between=None):
             # only real chunks are loaded (no repeated tail loads to wait for)
-            issue(b_lo, 0, b_lo)
+            issue(b_lo, 0, b_lo, between)
             for k in range_constexpr(1, RING_DEPTH):
                 if b_lo + k <= b_last:
                     issue(b_lo + k, k, b_lo)
+
+        def q_load():
+            return fx.Vector(
+                bo.buffer_load(
+                    r_q, q_off, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                )
+            )
+
+        def q_store(qv):
+            if q_thr:
+                fx.ptr_store(
+                    qv.bitcast(fx.BFloat16), qs + ((i_t * 16 + q_row) * Q_PITCH + q_d0)
+                )
+
+        def q_in():
+            """(``Q_EARLY``) Q -> LDS behind the first chunk's K pages. The compiler's
+            wait for Q's load waits for every DMA in flight (it does not count them):
+            here those are the first chunk's two K pages, which the chunk waits for
+            anyway; its V pages and the ring's other chunks go out behind the store
+            and land under the chunk's QK^T, not ahead of it."""
+            q_store(q_load())
+
+        def next_block(b_lo, b_last):
+            qv = q_load()
+            stage_block(b_lo)
+            issue_head(b_lo, b_last)
+            q_store(qv)
 
         # the first block's ids and first chunks before the block loop: the
         # loop's set-up (its accumulators' zeros, ...) follows the DMAs instead of
@@ -570,25 +604,27 @@ def run_kattn(c, o_flag=None, og=None):
             if stage_ids:
                 stage_block(c_lo)
             stamp(c, 3)  # a task's chunk loop begins (the last task's stamps survive)
-            issue_head(c_lo, fx.min(c_lo + IDS_CHUNKS, c_hi) - 1)
+            issue_head(
+                c_lo,
+                fx.min(c_lo + IDS_CHUNKS, c_hi) - 1,
+                q_in if Q_EARLY else None,
+            )
         for b in range(0, n_blk):
             b_lo = c_lo + b * IDS_CHUNKS
             b_hi = fx.min(b_lo + IDS_CHUNKS, c_hi)
             b_last = b_hi - 1
-            qv = fx.Vector(
-                bo.buffer_load(
-                    r_q, q_off, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
-                )
-            )
-            if b > 0:
-                stage_block(b_lo)
-                issue_head(b_lo, b_last)
-            # Q -> LDS (the compiler's wait for its load also covers the K / V DMAs
-            # just issued, which the first chunk waits for anyway)
-            if q_thr:
-                fx.ptr_store(
-                    qv.bitcast(fx.BFloat16), qs + ((i_t * 16 + q_row) * Q_PITCH + q_d0)
-                )
+            if const_expr(Q_EARLY):
+                # (the first block's Q is in LDS: ``q_in``)
+                if b > 0:
+                    next_block(b_lo, b_last)
+            else:
+                qv = q_load()
+                if b > 0:
+                    stage_block(b_lo)
+                    issue_head(b_lo, b_last)
+                # Q -> LDS (the compiler's wait for its load also covers the K / V DMAs
+                # just issued, which the first chunk waits for anyway)
+                q_store(qv)
             lds_barrier()
             # each tile's A operands of this lane: row l16, dims 8 g4 + 32 step
             qa_keep = min(max(ATTN_QA_KEEP, 1), NT) if NT >= 4 else NT

@@ -174,9 +174,10 @@ class Layer:
 
 
 class Buffers:
-    """A path's step buffers (the runner's), fresh for each path."""
+    """A path's step buffers (the runner's), fresh for each path; a rank's of a group
+    of ``npes`` (``group``: the ranks' gloo group)."""
 
-    def __init__(self, S, ql, dev):
+    def __init__(self, S, ql, dev, npes=1, group=None, rank=0):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
         from sgl_amd_mono.muse_spark.gfx950.config import (
@@ -225,10 +226,12 @@ class Buffers:
         self.scratch_k3 = torch.zeros(
             scratch_bytes(k3_scratch_layout()), dtype=torch.uint8, device=dev
         )
-        assert scratch_bytes(k3_sym_layout(1)) <= sym_bytes(1), (
+        assert scratch_bytes(k3_sym_layout(npes)) <= sym_bytes(npes), (
             "K3's symmetric region overlaps the flags"
         )
-        self.peers = PeerBuffer(sym_bytes(1) + guard.FLAG_BYTES, None, 0, 1, dev)
+        self.peers = PeerBuffer(
+            sym_bytes(npes) + guard.FLAG_BYTES, group, rank, npes, dev
+        )
         self.peers.bytes.zero_()
 
     def close(self):

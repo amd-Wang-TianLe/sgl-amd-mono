@@ -1442,6 +1442,26 @@ def ug_count(c, n_tiles):
     return (lambda k: q0 + k), ((bid + 1) * TU) // BLOCKS - q0
 
 
+# The dn shares' arithmetic (``dn_caps``, ``dn_share_place``, ``dn_place``) runs on
+# traced Int32 in the kernel and on plain Python ints on the host (the unit test walks
+# every plan size): one expression for both. The three helpers' traced branches are
+# the only lines of it the unit test cannot reach. A slip in one changes the ISA of
+# every balanced build, which no test compares; the kernel tests show it only when
+# the shares it yields leave an item out (another complete hand-out passes them).
+def _sel(p, x, y):
+    return (x if p else y) if isinstance(p, bool) else p.select(x, y)
+
+
+def _imin(x, y):
+    return min(x, y) if isinstance(x, int) and isinstance(y, int) else fx.min(x, y)
+
+
+def _imax(x, y):
+    if isinstance(x, int) and isinstance(y, int):
+        return max(x, y)
+    return fx.max(x, fx.Int32(y) if isinstance(y, int) else y)
+
+
 def dn_caps(n_tiles, ug_t, dn_t):
     """The balanced dn shares (``ug_balanced``) of a plan of ``n_tiles``: (light
     CTAs, a light CTA's dn items, a heavy CTA's). The ``h`` heavy CTAs run one ug
@@ -1455,46 +1475,85 @@ def dn_caps(n_tiles, ug_t, dn_t):
     TU, TD = n_tiles * ug_t, n_tiles * dn_t
     R, h = TU // BLOCKS, TU % BLOCKS
     na = BLOCKS - h
-    if isinstance(TD, int):
-        mx = max
-    else:
-
-        def mx(x, y):
-            return fx.max(x, fx.Int32(y))
-
-    def sel(p, x, y):
-        return (x if p else y) if isinstance(p, bool) else p.select(x, y)
-
     # family 1: (m, m - cu) items, E = U R + D m
-    m1 = sel(na * cu >= TD, (TD + na - 1) // na, (TD + h * cu + BLOCKS - 1) // BLOCKS)
+    m1 = _sel(na * cu >= TD, (TD + na - 1) // na, (TD + h * cu + BLOCKS - 1) // BLOCKS)
     e1 = U * R + D * m1
     # family 2: (m + fu, m) items, E = U (R + 1) + D m
-    m2 = (mx(TD - na * fu, 0) + BLOCKS - 1) // BLOCKS
+    m2 = (_imax(TD - na * fu, 0) + BLOCKS - 1) // BLOCKS
     e2 = U * (R + 1) + D * m2
     one = e1 <= e2
-    cap_a = sel(one, m1, m2 + fu)
-    cap_b = sel(one, mx(m1 - cu, 0), m2)
+    cap_a = _sel(one, m1, m2 + fu)
+    cap_b = _sel(one, _imax(m1 - cu, 0), m2)
     return na, cap_a, cap_b, h
+
+
+def dn_share_place(bid, na, h):
+    """The CTA's place in the balanced shares' order: the light CTAs (bid h ..) first,
+    then the heavy ones (bid 0 .. h). A plain Python int or a traced Int32."""
+    return _sel(bid >= h, bid - h, bid + na)
+
+
+def dn_place(j, caps, td, early=None):
+    """Share place ``j``'s dn items [first, end) of a balanced plan of ``td`` items
+    (``caps``: ``dn_caps``): each place its share, in place order, until the items run
+    out.
+
+    ``early`` (``dn_spread``): the items of the plan's full ug rounds; the ``h`` after
+    them are the last, partial round's tiles' (a tile holds as many dn as ug items),
+    whose mids no CTA has before the heavy CTAs end that round. A heavy CTA takes
+    exactly one of them, the one of its own last ug item's tile (in place order they
+    would sit several deep on the places the shares reach last, each behind the weights
+    of the one before), and the light CTAs share the early items by their cap. Only
+    when there are early items and the light CTAs' caps hold them all; otherwise the
+    shares stay in place order. (A plan without a full ug round has no early item, so
+    it keeps place order; without a partial round the two orders are the same, and
+    ``h > 0`` changes nothing there.) Plain Python ints or traced Int32."""
+    na, cap_a, cap_b, h = caps
+
+    def start(j):
+        return _imin(_imin(j, na) * cap_a + _imax(j - na, 0) * cap_b, td)
+
+    d0 = start(j)
+    d1 = start(j + 1)
+    if early is None:
+        return d0, d1
+    spread = (h > 0) & (early > 0) & (na * cap_a >= early)
+
+    def start_s(j):
+        return _imin(_imin(j, na) * cap_a, early) + _imax(j - na, 0)
+
+    # (a place without an item starts, and ends, past the plan, as an empty share in
+    # place order does: the ug stage's last prefetch is then the same clamped one)
+    s0, s1 = start_s(j), start_s(j + 1)
+    s0 = _sel(s1 > s0, s0, td)
+    return _sel(spread, s0, d0), _sel(spread, _imax(s1, s0), d1)
+
+
+def dn_spread(c) -> bool:
+    """Whether the balanced shares hand the last ug round's dn items one to a heavy
+    CTA (``dn_place``): TP experts, where a tile holds as many dn as ug items."""
+    return bool(c["tpx"] and c["ug_t"] == c["dn_t"])
 
 
 def dn_range(c, n_tiles):
     """This CTA's dn items: a contiguous tile-major range (first, count). Balanced
     (``ug_balanced``): the light CTAs first (bid h .., one ug item fewer: they take
     the leading tiles, whose ug items ran in the full rounds), then the heavy ones
-    (bid 0 .. h), each taking its share (``dn_caps``) until the items run out."""
+    (bid 0 .. h), each taking its share (``dn_caps``) until the items run out; under
+    TP experts (``dn_spread``) the last round's items go one to a heavy CTA
+    (``dn_place``)."""
     bid, UGT, DNT = c["bid"], c["ug_t"], c["dn_t"]
     TD = n_tiles * DNT
     if not ug_balanced(c):
         q0 = (bid * TD) // BLOCKS
         return q0, ((bid + 1) * TD) // BLOCKS - q0
-    na, cap_a, cap_b, h = dn_caps(n_tiles, UGT, DNT)
-
-    def start(j):
-        return fx.min(fx.min(j, na) * cap_a + fx.max(j - na, fx.Int32(0)) * cap_b, TD)
-
-    j = (bid >= h).select(bid - h, bid + na)
-    d0 = start(j)
-    return d0, start(j + 1) - d0
+    caps = dn_caps(n_tiles, UGT, DNT)
+    na, h = caps[0], caps[3]
+    j = dn_share_place(bid, na, h)
+    # (``dn_spread``) the plan's last h dn items are the last, partial ug round's
+    early = n_tiles * UGT - h if dn_spread(c) else None
+    d0, d1 = dn_place(j, caps, TD, early)
+    return d0, d1 - d0
 
 
 @flyc.jit
@@ -1709,7 +1768,8 @@ def stage_dn(c, n_tiles, first=None):
     cur_t = fx.Int32(-1)
     # the finalize's sum of squares (v = bf16(bf16(y) pen_w), the fin stage's values)
     # of each item's 32 rows of each column: a wave partial a column in LDS (two
-    # parities), summed and published a group later, behind that group's barrier
+    # parities), summed and published a group later, behind that group's barrier (the
+    # range's last group's: at the end of its own epilogue, behind a barrier of its own)
     tid, lane, wave, misc, put = c["tid"], c["lane"], c["wave"], c["misc"], c["put"]
     r_pw = rsrc(c["args"]["pen_w"])
     j16, rp = (
@@ -1832,11 +1892,19 @@ def stage_dn(c, n_tiles, first=None):
             prev_q, prev_e, prev_c0, prev_n, prev_k = gq, e, col0, n, gk
             gpar = 1 - gpar
             g = fx.Int32(0)
+            if i + 1 >= n_items:
+                # the range's last group publishes its own sums here, right behind its
+                # v and ahead of the pass's closing wait: that wait (the compiler's, for
+                # the next item's weights) counts every store the pass issued, so it
+                # holds until every rank has acknowledged the v
+                lds_barrier()  # the group's partials are in
+                publish_ss(1 - gpar, prev_q, prev_e, prev_c0, prev_n, prev_k)
         else:
             g = fx.Int32(1)
         cur = nxt
-    lds_barrier()  # ``red`` is reused by the fin and unpool stages; the last group's partials are in
-    publish_ss(1 - gpar, prev_q, prev_e, prev_c0, prev_n, prev_k)  # the last group's
+    # the stages after reuse ``red`` and ``misc``: the last publish's ``misc`` reads end
+    # here (a CTA without a dn item: its ug stage's ``red`` reads)
+    lds_barrier()
 
 
 @flyc.jit

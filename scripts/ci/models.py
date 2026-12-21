@@ -592,6 +592,9 @@ MODELS = {
             "test/kernels/test_muse_spark_k3_tp8.py",
             "test/kernels/test_muse_spark_kattn.py",
             "test/kernels/test_muse_spark_layer.py",
+            # the served build keys on eight GPUs: repeatable, error-free, ranks equal
+            # (its --dump / --compare holds a change to another build's bytes)
+            "test/kernels/test_muse_spark_layer_bytes.py",
             "test/kernels/test_muse_spark_dattn.py",
             "test/kernels/test_muse_spark_dhalf.py",
             "test/kernels/test_muse_spark_dmlp.py",
