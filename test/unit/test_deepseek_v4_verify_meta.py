@@ -88,6 +88,7 @@ def test_each_models_steps_are_routed_by_its_own_build(monkeypatch):
     monkeypatch.setattr(glue, "agreed", lambda piece, why: True)
     monkeypatch.setattr(glue.torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(glue, "STATS", {"fused": 0, "sglang": 0, "why": {}})
+    monkeypatch.setattr(glue, "_is_raw", lambda raw: True)  # raw verify metadata
     raw = types.SimpleNamespace(seq_lens=torch.ones(1, dtype=torch.int64))
 
     def orig(be, fb):
@@ -129,6 +130,7 @@ def test_a_verify_step_the_monokernel_forward_does_not_serve_keeps_sglangs_build
     monkeypatch.setattr(glue.torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(glue, "STATS", {"fused": 0, "sglang": 0, "why": {}})
     monkeypatch.setattr(glue, "_ROUTED", {"target verify", "draft"})
+    monkeypatch.setattr(glue, "_is_raw", lambda raw: True)  # raw verify metadata
     raw = types.SimpleNamespace(seq_lens=torch.ones(1, dtype=torch.int64))
 
     def step(draft):

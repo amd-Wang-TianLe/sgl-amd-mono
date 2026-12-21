@@ -172,7 +172,9 @@ What is fail-stop, and not survived:
 - at start-up, an exception inside the sampler's check of its launch against SGLang's block: the check's launches
   exchange between the ranks, so a rank cannot leave it for the others to agree on;
 - at start-up, the two reads the decision makes unguarded: the server's step (`verify_tokens`, read as `spec.py`
-  reads it) and the TP group. A rank that answered without the vote would leave the others waiting in it;
+  reads it) and the TP group. A rank that answered without the vote would leave the others waiting in it. The
+  metadata launch's agreement reads the TP group the same way at a graph capture's warm-up (a process without a
+  distributed runtime, a one-GPU check, answers by itself);
 - at a step, a launch that fails on one rank alone, and a rank that alone runs the layer's own forward at a step of a
   layer with its verdict, or alone makes the plain `post` launch where the others run the next layer's `pre` with it.
   The ranks' launches pair by their count. In a graph capture nothing runs: at a width with pairs the step's end
@@ -344,7 +346,10 @@ more requests runs the draft's own forward and SGLang's sampler.
 launch each, in place of SGLang's about 60 small launches. The build of the span launches routes the verify steps to
 it, the build of the draft's kernels the draft steps. It must give SGLang's metadata bit for bit: the first eager
 call of each kind that hands raw metadata -- a graph capture's warm-up -- runs both builds and compares every
-tensor, and a rank that disagrees keeps SGLang's build for the life of the process. A verify step SGLang runs
+tensor, and the ranks agree there, in one CPU collective that every rank makes whatever it found by itself (a
+backend or a step the launch does not cover, a read that raises, a step its forward does not serve, a build that
+differs): where one rank does not take the launch, every rank keeps SGLang's build for the life of the process. A
+verify step SGLang runs
 eagerly comes with its metadata built and does not take the launch; a routed model's first such step says so on
 each rank, once a reason. Its lines tell a step the launch is not made for -- an eager step, a graph of another
 batch size, a model that is not routed (`... is SGLang's build by design (<the reason>)`) -- from one it is made
@@ -457,6 +462,8 @@ Tests:
   never an eager step of real tokens --, the check at the warm-up, SGLang's batch left unwritten, a draft runner on
   another attention backend. `test_deepseek_v4_spec.py`,
   `test_deepseek_v4_draft.py` and `test_deepseek_v4_verify_meta.py`: the two specs and the metadata launch's routing.
+  `test_deepseek_v4_verify_meta_ranks.py`: that routing on two ranks in lock step -- every rank makes the first
+  call's agreement once, whatever one rank found by itself, and no rank makes it again at the capture.
   `test_deepseek_v4_compiled.py`: each launch a host calls by itself at a step -- the draft's boundary, tail and FFN
   launches, the Markov block, the step's metadata -- is held behind the compiled dispatch and never called plainly.
 - `test/kernels/test_deepseek_v4_kernels.py` with `test/kernels/deepseek_v4/check_ffn.py` (8 GPUs: a process a rank

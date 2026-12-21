@@ -66,9 +66,11 @@ class TwoRanks:
             raise Unpaired(f"collective #{n}: rank {rank} {mine}, the other {theirs}")
         t.copy_(torch.minimum(a, b))
 
-    def run(self, steps):
+    def run(self, steps, check=True):
         """Each rank's step on its own thread: ({rank: what it returned}, {rank: what
-        it raised}). No rank is left waiting for a collective the other did not make."""
+        it raised}). No rank is left waiting for a collective the other did not make
+        (``check``; without it the caller holds what each rank raised: a rank that
+        stops the server leaves the other in a collective, by design)."""
         out, failed = {}, {}
         self.ended = set()
 
@@ -90,6 +92,9 @@ class TwoRanks:
             t.join(60)
         waiting = [n for n, t in enumerate(threads) if t.is_alive()]
         unpaired = {r: e for r, e in failed.items() if isinstance(e, AssertionError)}
+        if not check:
+            assert not waiting, f"ranks still waiting {waiting}"
+            return out, failed
         assert not waiting and not unpaired, (
             f"ranks still waiting {waiting}; a collective without its pair {unpaired}; "
             f"the collectives each rank made: {self.made}"

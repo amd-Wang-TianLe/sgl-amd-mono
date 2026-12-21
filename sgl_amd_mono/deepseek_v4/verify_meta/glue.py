@@ -11,6 +11,13 @@ forward serves this step's graph key, and (4) the fused build agreed with SGLang
 SGLang writes, at the first eager call of that (target / draft, batch) on every rank (``agreed``; a rank
 disagreeing keeps SGLang's build for the life of the process). Everything else runs SGLang's own method.
 
+The agreement is a CPU collective, so every rank has to make it at the same call. Which call that is is read from
+what the ranks see alike: the call's arguments, the raw verify metadata SGLang handed, whose steps the builds
+routed, the step's batch (``_in_graph``). What a rank finds by itself -- a backend or a step ``host.why_not``
+does not cover, a read of it that raises, a step its forward does not serve -- is that rank's vote against the
+fused build at that call, never a way round the vote: every rank then keeps SGLang's build of that (target /
+draft, batch), and none asks again.
+
 That first eager call is a graph capture's warm-up: SGLang hands raw verify metadata on its graph path alone. A
 verify step SGLang runs eagerly comes with its metadata already built, so on a server without decode graphs no
 step takes the fused build; a routed model's first such step says so on each rank, once a reason.
@@ -86,14 +93,17 @@ def _verify_step(forward_batch) -> bool:
 
 
 def _on_every_rank(ok: bool) -> bool:
+    """``ok`` on every rank of the TP group: one CPU all-reduce of the minimum, which every rank makes at the same
+    call. Without a distributed runtime (a one-GPU check of this module) and in a group of one rank, the rank's own
+    answer. With one, the group is read unguarded: a rank that could not read it and answered by itself would
+    leave the others waiting in the collective, so that failure is raised and the step fails."""
     import torch.distributed as dist
 
-    try:
-        from sglang.srt.layers.dp_attention import get_dp_tp_group
-
-        group = get_dp_tp_group()
-    except Exception:  # noqa: BLE001 (no process group: a single-GPU test)
+    if not dist.is_available() or not dist.is_initialized():
         return ok
+    from sglang.srt.layers.dp_attention import get_dp_tp_group
+
+    group = get_dp_tp_group()
     if group.world_size == 1:
         return ok
     t = torch.tensor([int(ok)], dtype=torch.int32)
@@ -102,8 +112,9 @@ def _on_every_rank(ok: bool) -> bool:
 
 
 def agreed(piece, why):
-    """The verdict of ``piece``, made at its first eager call (``why()`` None: it agrees); None under a capture
-    before any verdict (then SGLang's build runs)."""
+    """The verdict of ``piece``, made at its first eager call by every rank (``why()`` None: this rank takes the
+    fused build and it agrees; a reason, or a raise: its vote against); None under a capture before any verdict
+    (then SGLang's build runs: a capture makes no collective)."""
     if piece not in _AGREED:
         if torch.cuda.is_current_stream_capturing():
             return None
@@ -151,28 +162,45 @@ def _first_check(orig, be, fb, raw):
 MAX_BATCH = 1  # requests a step: one, the batch the monokernel forward serves (7 verify rows, 6 draft rows)
 
 
-def _in_graph(orig, self, forward_batch, *args, **kwargs):
-    raw = self.forward_metadata
+def _by_itself(be, fb, raw, draft: bool):
+    """Why this rank does not take the fused build at a call, or None: the backend and the step the build covers
+    (``host.why_not``) and, for the target, whether the monokernel forward serves the step. Read from this rank's own
+    objects, so another rank may find otherwise; a read that raises is a reason."""
     try:
-        why = (
-            "arguments" if args or kwargs else mdfused.why_not(self, forward_batch, raw)
-        )
+        why = mdfused.why_not(be, fb, raw)
     except Exception as e:  # noqa: BLE001 (a backend or step this module does not know)
         why = f"{type(e).__name__}: {e}"[:200]
-    draft = bool(getattr(self, "is_draft_worker", False))
-    if why is None and ("draft" if draft else "target verify") not in _ROUTED:
-        # the other model's build installed the routing: this model's steps are SGLang's
-        why = "this model's steps are not routed"
-    if why is None and raw.seq_lens.shape[0] > MAX_BATCH:
-        why = f"batch {raw.seq_lens.shape[0]} > {MAX_BATCH}"
-    if why is None and not draft and not _served(self, forward_batch):
+    if why is None and not draft and not _served(be, fb):
         # the target's step must be one the monokernel forward serves; the draft's are routed only by the
         # build that made the draft's kernels for a step of one request
         why = "step not served by the monokernel forward"
-    if why is None:
+    return why
+
+
+def _in_graph(orig, self, forward_batch, *args, **kwargs):
+    raw = self.forward_metadata
+    draft = bool(getattr(self, "is_draft_worker", False))
+    # First what every rank sees alike of the call: its arguments, the metadata SGLang handed (raw verify
+    # metadata on its graph path alone), whose steps the builds routed (the ranks agreed on those builds), the
+    # step's batch. A call that is none of the fused build's by these is SGLang's on every rank: no rank asks
+    if args or kwargs:
+        why = "arguments"
+    elif not _is_raw(raw):
+        # finished metadata (an eager step): the build's own reason, or what it raised
+        why = _by_itself(self, forward_batch, raw, draft) or "not raw verify metadata"
+    elif ("draft" if draft else "target verify") not in _ROUTED:
+        # the other model's build installed the routing: this model's steps are SGLang's
+        why = "this model's steps are not routed"
+    elif raw.seq_lens.shape[0] > MAX_BATCH:
+        why = f"batch {raw.seq_lens.shape[0]} > {MAX_BATCH}"
+    else:
+        # A call of a piece: every rank is here. Its first eager one is where the ranks agree (``agreed``, a
+        # collective), and each rank goes into it with what it found by itself: a rank that left for SGLang's
+        # build here would leave the others waiting in the collective
         piece = ("draft_meta" if draft else "verify_meta", raw.seq_lens.shape[0])
-        ok = agreed(piece, lambda: _first_check(orig, self, forward_batch, raw))
-        if ok:
+        why = _by_itself(self, forward_batch, raw, draft)
+        ok = agreed(piece, lambda: why or _first_check(orig, self, forward_batch, raw))
+        if ok and why is None:
             mdfused.in_graph(self, forward_batch)
             STATS["fused"] += 1
             if torch.cuda.is_current_stream_capturing():
@@ -184,7 +212,8 @@ def _in_graph(orig, self, forward_batch, *args, **kwargs):
                     raw.seq_lens.shape[0],
                 )
             return None
-        why = "no verdict yet" if ok is None else "disagreed at the first call"
+        if why is None:
+            why = "no verdict yet" if ok is None else "disagreed at the first call"
     STATS["sglang"] += 1
     STATS["why"][why] = STATS["why"].get(why, 0) + 1
     capturing = torch.cuda.is_current_stream_capturing()
