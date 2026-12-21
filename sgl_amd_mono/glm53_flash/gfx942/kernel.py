@@ -5,6 +5,9 @@
 # ROCm/aiter#6173 at c39b56c36 (Apache-2.0 License),
 # Copyright (c) 2025 FlyDSL Project Contributors:
 # aiter/ops/flydsl/kernels/glm5_mono/glm/kernel.py
+# Adapted from sgl-project/sgl-amd-mono#268 at 53ef802e1f (Apache-2.0):
+# sgl_amd_mono/glm53_flash/gfx950/kernel.py (the block-FP8 experts: their f32
+# 128 x 128 block scales and weight tiles, the MoE inputs polled in parts)
 # ruff: noqa: B008, B023, E501, SIM102
 
 """GLM-5.3-Flash decoder-layer monokernel on gfx942 (MI300X): one persistent launch

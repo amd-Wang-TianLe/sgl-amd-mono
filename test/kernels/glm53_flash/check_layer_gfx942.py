@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted from sgl-project/sgl-amd-mono#268 at 53ef802e1f (Apache-2.0):
+# test/kernels/glm53_flash/check_layer.py (the block-FP8 experts on random
+# weights and the f32 MoE reference of --check-moe)
 """Run the GLM-5.3-Flash gfx942 (MI300X) layer launch on random weights in SGLang's
 layouts under torchrun (TP4): ``torchrun --nproc-per-node 4
 test/kernels/glm53_flash/check_layer_gfx942.py --kind kda --rows 8``. The gfx942 copy

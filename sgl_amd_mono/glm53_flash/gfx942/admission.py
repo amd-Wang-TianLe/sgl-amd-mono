@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted from sgl-project/sgl-amd-mono#268 at 53ef802e1f (Apache-2.0):
+# sgl_amd_mono/glm53_flash/spec.py (the block-FP8 checkpoint's check)
 """What the gfx942 (MI300X) launches of GLM-5.3-Flash serve, and why a setup is
 refused.
 

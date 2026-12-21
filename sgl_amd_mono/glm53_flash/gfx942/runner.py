@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vllm-project/vllm at ca328e297b (Apache-2.0):
 # vllm/models/glm5next/amd/ops/mono/ffn/op.py
+# Adapted from sgl-project/sgl-amd-mono#268 at 53ef802e1f (Apache-2.0):
+# sgl_amd_mono/glm53_flash/gfx950/runner.py (the experts' FP8 flag on a runtime)
 """Host side of the GLM-5.3-Flash layer launch on gfx942: one runtime per (width,
 kind), shared by every covered layer of that kind in a step, and one op per layer
 holding its weights; the tail launch's op.

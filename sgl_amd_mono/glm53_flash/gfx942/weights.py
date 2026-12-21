@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vllm-project/vllm at ca328e297b (Apache-2.0):
 # vllm/models/glm5next/amd/mono/weights.py
+# Adapted from sgl-project/sgl-amd-mono#268 at 53ef802e1f (Apache-2.0):
+# sgl_amd_mono/glm53_flash/gfx950/weights.py (the block-FP8 experts: what is
+# required of them, the shared expert's weights)
 """One GLM-5.3-Flash layer's tensors as the gfx942 launch reads them, and the
 embedding and LM head the first and the tail launches read: views of SGLang's loaded
 parameters, except the copies each function names (each records them in
