@@ -11,8 +11,9 @@ Two parts:
 - the draft's three stages in five launches each (``draft_stage.py``; SGLang's stage makes about 32). They
   run in captured graphs alone: a step that is neither a graph capture nor a capture's warm-up -- an eager
   step of real tokens -- is the draft's own forward (``EAGER``), and a server that captures no decode graph
-  builds no host (``deepseek_v4/draft.py``). The first routed step is the graph runner's warm-up: it runs
-  SGLang's forward and then the launches on the same rows; every rank agrees, or batch 1 runs the draft's
+  builds no host (``deepseek_v4/draft.py``). The first routed step is the graph runner's warm-up: the ranks
+  first agree on the embedding's shards, which SGLang attached after the build (``DraftStages.resolve``); then
+  it runs SGLang's forward and the launches on the same rows; every rank agrees, or batch 1 runs the draft's
   own forward for the server's life. The warm-up's batch says that no row is a real token and SGLang's sums
   over the ranks return zeros there, so there is nothing to hold values against: the check holds that every
   value the launches wrote is finite and that no launch set a guard word, and its log line says that the
@@ -226,12 +227,17 @@ class DraftHost:
         SGLang wrote, at the same slots). Every rank agrees, or the stages are dropped for good
         (and SGLang's forward runs this step again: it rewrites the rows). No value is compared,
         and the line says so: what is held is that every value the launches wrote is finite and
-        that no launch set a guard word."""
+        that no launch set a guard word.
+
+        Before any launch the ranks agree on the embedding's shards (``DraftStages.resolve``, a
+        collective of its own, outside what a rank may raise in below): the embedding launch sums
+        over the ranks, and one rank on SGLang's embedding would leave the others waiting in it."""
         self.checked = True
         ok, why, got = False, "", None
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             why = "no eager step before the graph capture"
         else:
+            self.stages.resolve()
             try:
                 # SGLang's forward on the call's batch as it is (nothing of the batch is written), then the
                 # launches on the same rows

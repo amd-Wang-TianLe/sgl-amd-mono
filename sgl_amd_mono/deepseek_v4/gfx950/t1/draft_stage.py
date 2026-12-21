@@ -403,6 +403,12 @@ class DraftStages:
         compile_only(self.tail.k)
         # the embedding launch compiled itself where it was built; the t1 FFN compiles its launches in attach()
 
+    def resolve(self) -> None:
+        """What the stages can decide at their first routed step alone, agreed by the ranks before any launch of
+        it: the embedding's shards (SGLang attaches the embedding to the draft after the build). A collective:
+        the host calls it once, on every rank, at that step (``draft_host.DraftHost._check``)."""
+        self.embed.resolve()
+
     def _vals(self, i, x, positions, ring, loc, idx, ptr):
         """The attention core launch's arguments at stage ``i``: the family state's own, then each parameter's
         tensor by its local name (the ``d{s}_`` prefix off)."""

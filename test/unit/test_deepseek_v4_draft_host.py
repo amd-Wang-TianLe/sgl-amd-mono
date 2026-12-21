@@ -31,14 +31,20 @@ GUARD = {"attn_core": [0, 0, 0], "embed": [0, 0, 0], "boundary": 0, "tail": 0, "
 
 
 class _Stages:
-    """The stages' launches: what they give, and their guard words."""
+    """The stages' launches: what they give, and their guard words. ``order``: the
+    ranks' agreement on the embedding's shards (``resolve``), SGLang's forward and
+    the launches, as a step made them."""
 
     def __init__(self, out, errors=None):
-        self.out, self.calls = out, 0
+        self.out, self.calls, self.order = out, 0, []
         self._errors = dict(GUARD) if errors is None else errors
+
+    def resolve(self):
+        self.order.append("the shards' agreement")
 
     def forward(self, input_ids, positions, forward_batch):
         self.calls += 1
+        self.order.append("the launches")
         return self.out
 
     def errors(self):
@@ -68,12 +74,14 @@ def host(monkeypatch):
     def build(sglang, ours, errors=None):
         calls = []
 
+        stages = _Stages(ours, errors)
+
         def stock(input_ids, positions, forward_batch):
             calls.append(forward_batch)
+            stages.order.append("SGLang's forward")
             made["ring"] = sglang[:1].clone()
             return NS(hidden_states=sglang)
 
-        stages = _Stages(ours, errors)
         real = stages.forward
 
         def launches(*args):
@@ -132,6 +140,7 @@ def test_an_eager_step_of_real_tokens_is_the_drafts_own_forward(
         assert _step(h, real) is None
     # nothing ran, nothing was decided, nothing was said here (the entry says it)
     assert h.stages.calls == 0 and not h.stock_calls and not h.checked
+    assert h.stages.order == []  # (no agreement either: the ranks made no collective)
     assert h.stages is not None and not caplog.records
     assert h.why_not(NS(key=KEY), ids, pos, None, real) == dh.EAGER
     assert "captured graphs alone" in dh.EAGER
@@ -151,6 +160,15 @@ def test_an_eager_step_of_real_tokens_is_the_drafts_own_forward(
     # and so does another warm-up, unchecked
     assert _step(h, _batch(0, 0)).hidden_states is h.stages.out
     assert h.stages.calls == 3 and len(h.stock_calls) == 1
+    # the ranks agreed on the embedding's shards once, at the first routed step, before
+    # anything of it ran; the capture and the later steps asked no rank
+    assert h.stages.order == [
+        "the shards' agreement",
+        "SGLang's forward",
+        "the launches",
+        "the launches",
+        "the launches",
+    ]
 
 
 def test_a_capture_with_no_warm_up_before_it_keeps_the_drafts_own_forward(
@@ -163,6 +181,7 @@ def test_a_capture_with_no_warm_up_before_it_keeps_the_drafts_own_forward(
     with caplog.at_level(logging.INFO):
         assert _step(h, _batch(0, 0)) is None
     assert h.stages is None and stages.calls == 0 and not h.stock_calls
+    assert stages.order == []  # no launch to come: the shards are not agreed on
     (line,) = [r.getMessage() for r in caplog.records]
     assert line == (
         "monokernel deepseek_v4_dspark_draft_hip: the draft's stages stay SGLang's at "
@@ -225,6 +244,7 @@ def test_a_warm_up_whose_launches_fail_keeps_the_drafts_own_forward(host, caplog
 
 def test_a_launch_that_raises_is_a_disagreement(host, caplog):
     h = host(torch.zeros(ROWS, H), torch.zeros(ROWS, H))
+    stages = h.stages
 
     def fails(*args):
         raise RuntimeError("a launch that does not load")
@@ -234,6 +254,32 @@ def test_a_launch_that_raises_is_a_disagreement(host, caplog):
         assert _step(h, _batch(0, 0)) is None
     assert "RuntimeError: a launch that does not load" in caplog.text
     assert h.stages is None  # dropped for the server's life
+    # the shards' agreement is a collective of its own, made before what raised
+    assert stages.order == ["the shards' agreement", "SGLang's forward"]
+
+
+def test_the_shards_agreement_is_made_where_no_rank_can_have_left(host):
+    """The agreement on the embedding's shards is a collective: it comes before
+    SGLang's forward and the launches, outside what a rank may raise in, so a rank
+    whose forward raises at the first routed step has made it like the others."""
+    h = host(torch.zeros(ROWS, H), torch.zeros(ROWS, H))
+    stages = h.stages
+
+    def fails(*args):
+        raise RuntimeError("SGLang's forward fails on this rank")
+
+    h.stock = fails
+    assert _step(h, _batch(0, 0)) is None and h.stages is None
+    assert stages.order == ["the shards' agreement"] and stages.calls == 0
+
+    def refuses():
+        raise RuntimeError("the group is gone")
+
+    # ... and a collective that fails is not a disagreement to vote on: it is raised
+    h = host(torch.zeros(ROWS, H), torch.zeros(ROWS, H))
+    h.stages.resolve = refuses
+    with pytest.raises(RuntimeError, match="the group is gone"):
+        _step(h, _batch(0, 0))
 
 
 def test_any_other_call_is_the_drafts_own(host):
@@ -280,6 +326,7 @@ def test_a_draft_runner_on_another_attention_backend_keeps_its_own_forward(
     with caplog.at_level(logging.INFO):
         assert _step(h, _batch(0, 0)) is None and _step(h, _batch(0, 0)) is None
     assert h.stages is None and stages.calls == 0 and not h.stock_calls
+    assert stages.order == []  # (nor asked about the embedding's shards)
     lines = [r.getMessage() for r in caplog.records]
     assert lines == [
         "monokernel deepseek_v4_dspark_draft_hip: the draft's stages stay SGLang's at "

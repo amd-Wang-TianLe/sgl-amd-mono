@@ -12,8 +12,9 @@ this rank's 8 bf16 of row t (the shard's row when the id is this rank's, zeros o
 sentinel sum (``stages/allreduce.tile_allreduce``: every rank's partials summed in rank order in fp32, rounded
 once) -> the 8 bf16 stored to the 4 streams of x4 [S, 4, 7168] (``_expand_hc``'s layout).
 
-Bitwise as stock: the shards partition the ids (no padding, no added vocab: checked at build), so exactly one
-rank's partial is nonzero and the fp32 sum of it with zeros, rounded once, is the row itself.
+Bitwise as stock: the shards partition the ids (no padding, no added vocab on any rank: the ranks hold it
+together before the first launch, ``EmbedLaunch.resolve``), so exactly one rank's partial is nonzero and the fp32
+sum of it with zeros, rounded once, is the row itself.
 Waits: the sum's two polls (owner: the 8 sources' pushes; every rank: the owner's reduced oct), under the
 launch's guard (the assembler's runtime); no in-launch hand-off to another group. Peer region: ``sent_bytes(S, 8)`` a
 parity half, filled with SENT (the all-reduce's protocol; the reader re-arms what it read).
@@ -121,8 +122,19 @@ def build_embed(cfg: EmbedCfg = EmbedCfg(), placement=None, timeline=False):
     )
 
 
+def _everywhere(ok: bool, group) -> bool:
+    """``ok`` on every rank of ``group`` (one CPU all-reduce of the minimum; every rank calls it at the same point)."""
+    import torch
+    import torch.distributed as dist
+
+    flag = torch.tensor([int(ok)], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+    return bool(flag.item())
+
+
 def shard_of(emb):
-    """(weight [rows, 7168] bf16, vocab start, rows) of a VocabParallelEmbedding this launch reads, or raise."""
+    """(weight [rows, 7168] bf16, vocab start, rows) of a VocabParallelEmbedding this launch reads, or raise. A
+    rank's own answer: SGLang lays a vocabulary out by the shard, and pads it by the shard."""
     import torch
 
     if emb is None:
@@ -160,9 +172,10 @@ class EmbedLaunch:
     the family's peer buffer, an IPC exchange over the ranks' group that every rank makes in the same order.
 
     The embedding itself is the target's, attached to the draft after the monokernel build
-    (``DSparkWorkerV2`` calls ``attach_shared_modules`` once the draft's model runner exists:
-    ``dspark_worker_v2.py:379``; the build runs inside that runner's ``load_model``,
-    ``model_runner.py:1595``): it is resolved at the first call, the graph runner's warmup step."""
+    (``DSparkWorkerV2`` calls ``attach_shared_modules`` once the draft's model runner exists; the build runs
+    inside that runner's ``load_model``): it cannot be read at the build. It is read at the first routed step,
+    the graph runner's warm-up, by every rank, and the ranks agree on it before any of them launches
+    (``resolve``)."""
 
     def __init__(self, model, device, rows):
         import torch
@@ -171,7 +184,8 @@ class EmbedLaunch:
         self.b = build_embed(EmbedCfg(rows=rows))
         self.b.compile_only()  # every rank compiled before any rank's first launch waits on its peers
         self.x4 = torch.zeros(rows, HC, H, dtype=torch.bfloat16, device=device)
-        self.fs = None  # the family's state with its peer buffer: ``exchange``
+        # the family's state with its peer buffer, and the peers' group: ``exchange``
+        self.fs = self.group = None
         self.w = None
         self.resolved = False
         self.why = ""
@@ -180,6 +194,7 @@ class EmbedLaunch:
         """The family's device state with its peer buffer: collective over ``group_``, every rank in one order."""
         from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
 
+        self.group = group_
         self.fs = LR.FamilyState(
             self.device,
             [self.b.plan],
@@ -190,18 +205,35 @@ class EmbedLaunch:
         )
 
     def resolve(self):
-        """The shard this launch reads, from the embedding attached by now; on a layout it does not read, SGLang's
-        embedding for good (the same modules on every rank: every rank decides alike)."""
-        self.resolved = True
-        try:
-            self.w, self.vstart, self.vrows = shard_of(self.model.embed_tokens)
-        except Exception as e:  # noqa: BLE001 (an unattached or unexpected embedding)
-            self.w, self.why = None, f"{type(e).__name__}: {e}"
-            import logging
+        """The shard this launch reads, from the embedding attached by now, and the ranks' agreement to read
+        theirs: a CPU collective over the peers' group, which every rank makes at the same point -- the first
+        routed step, before any rank launches (``DraftStages.resolve``).
 
-            logging.getLogger(__name__).warning(
-                "draft embedding: SGLang's runs (%s)", self.why
+        A rank cannot decide for itself: the layout is its shard's. A vocabulary of 129,279 tokens at TP 8 is
+        padded to 129,280, and the padded row is in the last rank's shard alone; that rank would run SGLang's
+        embedding, with its all-reduce over the ranks, beside seven ranks waiting in the launch's sum. So where
+        one rank does not read its shard, every rank runs SGLang's embedding, for good. The answer is kept: a
+        later call, a graph capture's, asks no rank."""
+        import logging
+
+        if self.fs is None:
+            raise RuntimeError(
+                "the embedding launch's peers are not set up (exchange): no group to agree in"
             )
+        why = None
+        try:
+            w, vstart, vrows = shard_of(self.model.embed_tokens)
+        except Exception as e:  # noqa: BLE001 (an unattached or unexpected embedding)
+            why = f"{type(e).__name__}: {e}"
+        every = _everywhere(why is None, self.group)
+        self.resolved = True
+        if every:
+            self.w, self.vstart, self.vrows = w, vstart, vrows
+            return
+        self.w, self.why = None, why or "another rank does not read its shard"
+        logging.getLogger(__name__).warning(
+            "draft embedding: SGLang's runs on every rank (%s)", self.why
+        )
 
     def __call__(self, input_ids):
         from sglang.srt.layers.layer_boundary import (
@@ -209,6 +241,7 @@ class EmbedLaunch:
         )
 
         if not self.resolved:
+            # (a host resolves before its first step's launches, where every rank is: DraftStages.resolve)
             self.resolve()
         if self.w is None or get_attn_tp_context().input_scattered:
             # input_scattered: stock does no all-reduce then; keep its path (every rank alike)

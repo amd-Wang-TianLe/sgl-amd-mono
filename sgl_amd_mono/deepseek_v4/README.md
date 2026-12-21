@@ -250,7 +250,11 @@ The draft's kernels run in captured graphs alone; an eager draft step is the dra
 
 - **The recipe's server (decode CUDA graphs).** The draft's kernels run in the captured graphs; each rank logs, at a
   step's first capture, `draft steps of batch size 1 x 6 tokens in a captured graph run the draft kernels`. The first
-  routed step is the graph capture's warm-up: it runs the draft's own forward and then the kernels on the same rows;
+  routed step is the graph capture's warm-up. The ranks first agree on the embedding, which SGLang attaches to the
+  draft after the build: each rank reads the layout of its own shard, and a vocabulary that one rank's shard holds
+  padded (129,279 tokens at TP 8: the last rank's alone) is SGLang's embedding on every rank, said once a rank (`draft
+  embedding: SGLang's runs on every rank ...`); the answer is kept for the capture. Then the step runs the draft's own
+  forward and the kernels on the same rows;
   the ranks agree, or the draft runs its own forward for the life of the process. The warm-up's batch says that no row
   is a real token and SGLang's sums over the ranks return zeros on it, so no value is compared there -- the check
   holds that every value the kernels wrote is finite and that no launch set a guard word, and its line says `values
@@ -466,8 +470,11 @@ Tests:
   by itself (a check, a launch's compile, a weight copy) is every rank's refusal before a peer set-up and a failure
   inside a set-up is raised without a vote; the Markov block's factory likewise.
   `test_deepseek_v4_draft_host.py`: which steps the draft's launches take -- a graph capture's and its warm-up's,
-  never an eager step of real tokens --, the check at the warm-up, SGLang's batch left unwritten, a draft runner on
-  another attention backend. `test_deepseek_v4_spec.py`,
+  never an eager step of real tokens --, the check at the warm-up with the ranks' agreement on the embedding before
+  it, SGLang's batch left unwritten, a draft runner on another attention backend.
+  `test_deepseek_v4_draft_embed_ranks.py`: that agreement on a TP group's eight ranks with SGLang's own shards -- of
+  129,280 tokens every rank launches, of 129,279 every rank runs SGLang's embedding, one vote either way.
+  `test_deepseek_v4_spec.py`,
   `test_deepseek_v4_draft.py` and `test_deepseek_v4_verify_meta.py`: the two specs and the metadata launch's routing.
   `test_deepseek_v4_verify_meta_ranks.py`: that routing on two ranks in lock step -- every rank makes the first
   call's agreement once, whatever one rank found by itself, and no rank makes it again at the capture.

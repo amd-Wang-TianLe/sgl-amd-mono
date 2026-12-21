@@ -34,14 +34,15 @@ class Unpaired(AssertionError):
 
 
 class TwoRanks:
-    """``torch.distributed``'s all-reduce for a group of two threads: a rank's n-th
-    collective waits for the other rank's n-th and gives both the group's answer. A
-    rank whose n-th has no pair -- the other rank ended without one, or did not come
-    in time -- raises ``Unpaired``."""
+    """``torch.distributed``'s all-reduce for a group of threads, two unless ``ranks``
+    says more: a rank's n-th collective waits for every other rank's n-th and gives
+    them all the group's answer. A rank whose n-th has no pair -- another rank ended
+    without one, or did not come in time -- raises ``Unpaired``."""
 
-    def __init__(self, timeout=20.0):
-        self.timeout, self.meet = timeout, threading.Condition()
-        self.rank_of, self.made, self.slots, self.ended = {}, {0: [], 1: []}, {}, set()
+    def __init__(self, timeout=20.0, ranks=2):
+        self.timeout, self.meet, self.ranks = timeout, threading.Condition(), ranks
+        self.rank_of, self.slots, self.ended = {}, {}, set()
+        self.made = {r: [] for r in range(ranks)}
 
     def rank(self) -> int:
         return self.rank_of[threading.get_ident()]
@@ -52,19 +53,26 @@ class TwoRanks:
         kind = f"all_reduce[{t.numel()} x {str(t.dtype).replace('torch.', '')}]"
         self.made[rank].append(kind)
         with self.meet:
-            both = self.slots.setdefault(n, {})
-            both[rank] = (kind, t.clone())
+            met = self.slots.setdefault(n, {})
+            met[rank] = (kind, t.clone())
             self.meet.notify_all()
-            self.meet.wait_for(lambda: len(both) == 2 or self.ended, self.timeout)
-            if len(both) != 2:
-                why = "ended without it" if self.ended else "did not come"
+            # every rank's n-th is here, or a rank ended without making one
+            self.meet.wait_for(
+                lambda: len(met) == self.ranks or self.ended - set(met), self.timeout
+            )
+            if len(met) != self.ranks:
+                why = "ended without it" if self.ended - set(met) else "did not come"
                 raise Unpaired(
                     f"rank {rank}'s collective #{n} ({kind}): the other {why}"
                 )
-        (mine, a), (theirs, b) = both[rank], both[1 - rank]
-        if mine != theirs:
-            raise Unpaired(f"collective #{n}: rank {rank} {mine}, the other {theirs}")
-        t.copy_(torch.minimum(a, b))
+        mine, low = met[rank]
+        for _, (theirs, value) in sorted(met.items()):
+            if mine != theirs:
+                raise Unpaired(
+                    f"collective #{n}: rank {rank} {mine}, the other {theirs}"
+                )
+            low = torch.minimum(low, value)
+        t.copy_(low)
 
     def run(self, steps, check=True):
         """Each rank's step on its own thread: ({rank: what it returned}, {rank: what
@@ -85,7 +93,7 @@ class TwoRanks:
                     self.ended.add(r)
                     self.meet.notify_all()
 
-        threads = [threading.Thread(target=rank, args=(r,)) for r in (0, 1)]
+        threads = [threading.Thread(target=rank, args=(r,)) for r in range(self.ranks)]
         for t in threads:
             t.start()
         for t in threads:
@@ -728,10 +736,18 @@ def _draft_stage_module(monkeypatch, events, fails, refused=None):
         """A launch that sums over the ranks: made by the rank alone (built, compiled,
         its output allocated), then its peer set-up."""
 
+        def agreement():  # the embedding's, on its shards: a vote of the ranks
+            dist.all_reduce(
+                torch.tensor([1], dtype=torch.int32), op=dist.ReduceOp.MIN, group=GROUP
+            )
+            did(f"{name}'s agreement")
+
         def make(*args, **kwargs):
             did(name)
             return NS(
-                k=LAUNCHER, exchange=lambda *a, **kw: exchanged(f"{name}'s exchange")
+                k=LAUNCHER,
+                exchange=lambda *a, **kw: exchanged(f"{name}'s exchange"),
+                resolve=agreement,
             )
 
         return make
@@ -882,6 +898,23 @@ def test_two_healthy_ranks_build_the_draft_stages_in_one_order(stages):
             for held in (launch, st["hf"].down):
                 assert isinstance(held, compiled.Launch)
                 assert held.launch is LAUNCHER
+
+
+def test_the_stages_resolve_is_the_embedding_launchs_agreement(stages):
+    """``DraftStages.resolve``, which the draft host calls at the first routed step
+    before any launch (test_deepseek_v4_draft_host.py), is the embedding launch's
+    agreement on its shards (test_deepseek_v4_draft_embed_ranks.py): one vote of the
+    ranks, and nothing else."""
+    s = stages()
+    built, failed = s.group.run({r: (lambda r=r: s.build(r)) for r in (0, 1)})
+    assert not failed
+    before = {r: (len(s.events[r]), len(s.group.made[r])) for r in (0, 1)}
+    _, failed = s.group.run({r: (lambda r=r: built[r].resolve()) for r in (0, 1)})
+    assert not failed
+    for r in (0, 1):
+        events, made = before[r]
+        assert s.events[r][events:] == ["the embedding's agreement"]
+        assert s.group.made[r][made:] == VOTE
 
 
 @pytest.mark.parametrize(
