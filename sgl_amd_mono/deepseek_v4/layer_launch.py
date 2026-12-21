@@ -2884,6 +2884,7 @@ def build(model, hf_config, ctx) -> Built:
             missing[key] = f"the compile failed: {type(e).__name__}: {e}"[:400]
     _drop_unless_everywhere(hosts, missing, keys, group, "not compiled on another rank")
     states, notes = {}, []
+    own_copies = {}  # layer -> the copies its state made of the layer's own tensors
     ready = []  # (i, b, layer, its keys by preset, its handles or None), prepared here
     for i in layers:
         layer = decoder[i]
@@ -2901,9 +2902,11 @@ def build(model, hf_config, ctx) -> Built:
                 continue
             try:
                 if i not in states:
+                    copied = {}
                     states[i] = layer_state.layer_state(
-                        layer, layer_id=i, rank=p.tp_rank, copies=ctx.copies
+                        layer, layer_id=i, rank=p.tp_rank, copies=copied
                     )
+                    own_copies[i] = copied
                 handles = {
                     preset: hosts[k].prepare(*states[i]) for preset, k in main.items()
                 }
@@ -2979,6 +2982,11 @@ def build(model, hf_config, ctx) -> Built:
             logger.info(
                 "%s", kernels_line(b, [forwards[i, b].pair.host for i in paired[b]])
             )
+    # a layer's own copies (a tensor that was not contiguous, copied when its state
+    # was read) are the build's once the ranks agreed on the layer: a layer that
+    # this or another rank refused keeps SGLang's forward and none of them
+    for i in sorted({i for i, _ in forwards}):
+        ctx.copies.update(own_copies[i])
     # a weight a launch reads in another layout is a copy its binder made at prepare:
     # each registered with the build (SGLang's line lists the build's copies by
     # kind), once a tensor, and their total said here. A pair's handle is prepared

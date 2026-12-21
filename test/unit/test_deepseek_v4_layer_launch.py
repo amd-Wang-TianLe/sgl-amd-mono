@@ -990,6 +990,59 @@ def test_a_pairs_own_tensors_are_no_weight_copies(world, monkeypatch, caplog):
     assert all(copies[ll.COPY, i, "comp static pcw0"] is made[i] for i in pairs)
 
 
+@pytest.mark.parametrize("refused_by", [None, "this rank's prepare", "another rank"])
+def test_a_layers_own_copies_are_the_builds_once_the_ranks_serve_the_layer(
+    world, monkeypatch, caplog, refused_by
+):
+    """A tensor of a layer that is not contiguous is copied when the layer's state is
+    read (layer_state), before the ranks agree on the layer. The build is told of the
+    copy once they did: a layer that this rank could not prepare, or that another
+    rank refused, keeps SGLang's forward and leaves no copy with the build."""
+    real, real_agree = ls.layer_state, ll._agree_each
+    seen = {"states": 0, "votes": 0}
+
+    def with_a_strided_tensor(layer, **kw):
+        seen["states"] += 1
+        layer.strided = torch.arange(8.0)[::2]  # not contiguous: the state copies it
+        return real(layer, **kw)
+
+    def agree(flags, group):
+        out = real_agree(flags, group)
+        if seen["states"] and refused_by == "another rank":
+            seen["votes"] += 1
+            if seen["votes"] == 1:
+                # the first agreement after the layers' states were read is the one
+                # on the prepared layers: another rank's prepare of layer 2 failed
+                assert out == [True] * 4
+                out[2] = False
+        return out
+
+    monkeypatch.setattr(ls, "layer_state", with_a_strided_tensor)
+    monkeypatch.setattr(ll, "_agree_each", agree)
+    hosts = {}
+    if refused_by == "this rank's prepare":
+        hosts = {"fail_prepare": {"post": (2,)}}
+    with caplog.at_level(logging.WARNING):
+        lm, built, _, _ = _build(monkeypatch, hosts=hosts, check="off")
+    served = [0, 1, 3] if refused_by else [0, 1, 2, 3]
+    assert seen["states"] == 4 and _served(built) == served
+    if refused_by == "another rank":
+        why = "the prepare failed on another rank"
+        assert f"layer 2 at 1 x 7 rows ({why})" in caplog.text
+    elif refused_by:
+        assert "layer 2 at 1 x 7 rows (the prepare failed: ValueError" in caplog.text
+    copies = built.test_ctx.copies
+    own = {k: v for k, v in copies.items() if k[0].startswith("contiguous")}
+    # nothing of a layer that is not served ...
+    assert {k[1] for k in own} == set(served)
+    # ... and of a served layer, the copy its launches were prepared on
+    kind = "contiguous attention tensor"
+    for i in served:
+        copy, theirs = own[kind, i, "@strided"], lm.model.layers[i].strided
+        assert copy.is_contiguous() and torch.equal(copy, theirs)
+        assert copy.data_ptr() != theirs.data_ptr()
+
+
 def test_keep_copies_counts_a_tensor_once_and_nothing_of_the_layers_own():
     own = torch.zeros(64)
     copy, other = torch.zeros(8, dtype=torch.float32), torch.zeros(4)
