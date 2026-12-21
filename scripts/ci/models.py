@@ -279,7 +279,17 @@ MODELS = {
             "test/kernels/test_deepseek_v4_cross_layer_kernels.py",
             "test/kernels/test_deepseek_v4_span_guard.py",
         ],
-        "e2e_tests": [],
+        # The DSpark verify steps' serving tests. The file launches its own servers,
+        # one after the other, on the recipe of test/e2e/deepseek_v4_server.py (DSpark,
+        # the shared expert fused; not the `args` above, which the other server
+        # checks serve): the span launches, the check hook, a stalled rank. That
+        # recipe names no draft checkpoint: DEEPSEEK_V4_PRO_MODEL_PATH has to hold
+        # the DSpark draft, as deepseek-ai/DeepSeek-V4-Pro-0813 does; the tests say
+        # so before their first launch where the directory does not.
+        "e2e_tests": ["test/e2e/test_deepseek_v4_server.py"],
+        # about 3x a healthy run of the whole file from cold caches (39 minutes: the
+        # three servers' launches and their requests)
+        "server_tests_timeout": 120 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
         # decode steps of up to 8 rows

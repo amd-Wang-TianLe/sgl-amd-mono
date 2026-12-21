@@ -53,7 +53,7 @@ from deepseek_v4_check_requests import (
     sha256,
     tier,
 )
-from deepseek_v4_server import ARGS, ENV, MODEL
+from deepseek_v4_server import ARGS, ENV, MODEL, draft_checkpoint_problem
 from deepseek_v4_stagger import checked_alone
 from deepseek_v4_stagger import facts as stagger_facts
 from deepseek_v4_stagger import shape, staggered
@@ -168,6 +168,10 @@ def _gfx950_gpus() -> int:
 
 def _launch(extra_args=(), extra_env=None, log=None):
     """The recipe's server with the monokernels on, and what a test adds."""
+    # a model directory without the DSpark draft: said here, not after a load
+    problem = draft_checkpoint_problem(MODEL)
+    if problem:
+        raise RuntimeError(problem)
     return popen_launch_server(
         MODEL,
         DEFAULT_URL_FOR_TEST,
