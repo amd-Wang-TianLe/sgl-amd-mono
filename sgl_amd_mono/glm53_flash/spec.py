@@ -257,8 +257,9 @@ SGLANG_READS = {
 # 0 to 2 the streams are the embedding's, small, so SGLang's FP8-activation MLP sets
 # the streams difference. The tail's are 3x the largest over 270 real inputs.
 #
-# That is gfx950. gfx942's launches serve verify steps only, which this check does
-# not run on. What an expert reads as FP8 they quantize as SGLang does there: the
+# That is gfx950. gfx942's launches serve verify steps only: the check runs on those
+# and logs its values without judging them (no bound here was measured there). What
+# an expert reads as FP8 they quantize as SGLang does there: the
 # layer input and a routed expert's intermediate by AITER's per_1x128 (one f32 scale
 # a 128-wide block, its largest magnitude x f32(1 / 240)), the shared expert's
 # intermediate as AITER's fused clamp + SiLU + multiply makes it (the f32 product,
@@ -552,9 +553,10 @@ class _Built:
         self.max_rows = TP_MAX_ROWS.get(tp, max(WIDTHS))
         # a step's rows a request: the verify step's draft tokens with MTP, else 1
         self.verify, self.max_position = verify, max_position
-        # the launch checks run SGLang's decode layer: decode steps only
-        self.check_layers = (
-            os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and verify == 1
+        # the launch checks run SGLang's layer next to each launch: on decode steps,
+        # and on gfx942, whose launches serve verify steps only, on those
+        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and (
+            verify == 1 or GFX942
         )
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
@@ -722,7 +724,17 @@ class _Built:
             streams = _written(L.module, *(t[:S] for t in ins)) if checking else None
         if checking:
             hidden = self.model.embed_tokens(input_ids[:S]) if L.i == 0 else streams
-            ref = check.reference(L, positions, hidden, forward_batch, S, idx[:S])
+            ref = check.reference(
+                L,
+                positions,
+                hidden,
+                forward_batch,
+                S,
+                idx[:S],
+                verify=V,
+                model=self.model,
+                layers=len(self._layers),
+            )
         if L.kda:
             self._bind_kda(L, backend.linear_attn_backend, V)
             out = op.launch(*ins, state=L.state, state_idx=idx, step=step)
@@ -739,7 +751,9 @@ class _Built:
             written = _written(L.module, *(t[:S] for t in out))
             if L.i == self.last:
                 written = check.contract(written)
-            check.compare(L, ref, written, out, positions, forward_batch, S, idx[:S])
+            check.compare(
+                L, ref, written, out, positions, forward_batch, S, idx[:S], verify=V
+            )
         return _Owed(*out)
 
     @staticmethod
