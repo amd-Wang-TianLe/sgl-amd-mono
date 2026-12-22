@@ -31,7 +31,6 @@ ROUTE_NEG_LOG2E_HI = -1.4426950216293335  # the f32 nearest to -log2(e)
 ROUTE_NEG_LOG2E_LO = -1.925963033500011e-08  # the f32 nearest to -log2(e) - hi
 SWIGLU_LIMIT = 10.0
 EPS = 1e-5
-SCALE_BM = 128
 # what a weight block's largest magnitude is quantized to (the layer check makes its
 # random block-FP8 weights so; the kernel quantizes no weight). gfx942's FP8 is FNUZ,
 # where a byte stands for half its OCP E4M3 value: 224 is the value of the byte OCP
@@ -63,20 +62,19 @@ KDA_PROJ = KDA_HEADS * KDA_DIM
 # the CTAs a verify step's state update of a (request, head) is shared out over in
 # the launches the server builds (``FlashBuild.kda_parts``; 1: one CTA a head)
 KDA_PARTS = 4
-CONV_K = 4
 KDA_LOWER_BOUND = -5.0
 L2_EPS = 1e-6
 O_NORM_EPS = 1e-5
 # sparse (DSA) attention has no launch on gfx942; the step's row table still counts
 # its kpool pools (KPOOL tokens each), as the shared spec lays it out
 KPOOL = 4
-TP_SIZES = (2, 4, 8)
-STEP_TOKENS = (1, 2, 4, 8)
+# the TP size the launches are built for (``admission.TP_SIZES``)
+TP_SIZES = (4,)
 
 
 class FlashShard(msgspec.Struct, frozen=True):
-    """One TP rank's share of the FFN: every routed and the shared expert hold
-    1/TP of the intermediate width."""
+    """One TP rank's share of the dense MLP's intermediate width, of the vocabulary
+    and of the KDA heads and their projections: 1/TP of each."""
 
     tp: int
 
@@ -85,10 +83,6 @@ class FlashShard(msgspec.Struct, frozen=True):
             raise ValueError(
                 f"GLM-5.3-Flash tensor parallel size must be one of {TP_SIZES}"
             )
-
-    @property
-    def inter(self) -> int:
-        return GLOBAL_INTER // self.tp
 
     @property
     def dense_inter(self) -> int:
