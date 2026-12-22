@@ -114,6 +114,7 @@ from sgl_amd_mono.glm53_flash.gfx942.config import (
     GLOBAL_INTER,
     HC_MULT,
     HIDDEN,
+    KDA_PARTS,
     N_EXPERTS,
     VOCAB,
 )
@@ -1223,7 +1224,7 @@ def check_timeline(args, rank, tp, group, device) -> bool:
         f"{layers} launches a step, "
         f"{'one set of weights' if args.shared_weights else 'weights a layer'}"
         f"{', every request the first' if args.twin else ''}"
-        f"{f', a head over {args.kda_parts} CTAs' if args.kda_parts > 1 else ''}"
+        f"{f', a head over {args.kda_parts} CTAs' if 'kda_o' in rt.sc else ''}"
         f"{f', a pool of {args.pool} experts' if args.pool else ''}"
     )
     if moe:
@@ -2208,10 +2209,12 @@ def check_moe_one_card(args, rank, tp, group, device) -> bool:
 def check_embed_verify(args, rank, tp, group, device) -> bool:
     """The launch from the step's tokens in its verify form (``--verify`` L rows a
     request: what a server runs for layer 0 of an MTP verify step) against the dense
-    verify launch on the gathered embedding rows, on the same weights and state: the
-    outputs and the verify scratch after every row are the same bytes, neither launch
-    touches the committed state, and the step tables the token launch writes equal
-    the spec's. Another token in one row changes the output (negative control)."""
+    verify launch on the gathered embedding rows, built unsplit whatever
+    ``--kda-parts`` shares the token launch's heads out over, on the same weights and
+    state: the outputs and the verify scratch after every row are the same bytes,
+    neither launch touches the committed state, and the step tables the token launch
+    writes equal the spec's. Another token in one row changes the output (negative
+    control)."""
     from msgspec.structs import replace
 
     from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
@@ -2251,7 +2254,7 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
             dense=True,
             tokens=tokens,
             verify=L,
-            kda_parts=args.kda_parts,
+            kda_parts=args.kda_parts if tokens else 1,
             stop=False,
         )
         rt = FlashRuntime(key, rank, group, device)
@@ -3919,6 +3922,8 @@ def check_digest(args, rank, tp, group, device) -> bool:
     units = W // L - (args.pad_rows + L - 1) // L
     out, held, words = _run_units(rt, op, kind, W, L, tp, device, list(range(units)))
     ok = resident(rt, rank) and not any(words)
+    # the launch was built with a head shared out (its scratch has their mailbox)
+    split = "kda_o" in rt.sc
     rt.close()
     how = "expert parallel" if EP else "expert-parallel stages" if EP_LOCAL else "tp"
     if stand_in(rank, tp) != (rank, tp):
@@ -3934,7 +3939,7 @@ def check_digest(args, rank, tp, group, device) -> bool:
         same = (
             want["outputs"] == got["outputs"] and want["writes"][rank] == got["writes"]
         )
-        parts = f" (a head over {args.kda_parts} CTAs)" if args.kda_parts > 1 else ""
+        parts = f" (a head over {args.kda_parts} CTAs)" if split else ""
         print(
             f"rank {rank}: {name}{parts}: digests equal the recorded ones {same}",
             flush=True,
@@ -4078,10 +4083,11 @@ def run_check(argv, rank, tp, group, device) -> int:
     ap.add_argument(
         "--kda-parts",
         type=int,
-        default=1,
+        default=KDA_PARTS,
         choices=(1, 2, 4),
         help="--verify L: a (request, head)'s state update shared out over this many "
-        "CTAs (FlashBuild.kda_parts); the launch's bytes are those of 1",
+        "CTAs (FlashBuild.kda_parts; default: as the server builds it, 1: unsplit); "
+        "the launch's bytes are those of 1",
     )
     ap.add_argument(
         "--writes", action="store_true", help="check the rows a launch writes"

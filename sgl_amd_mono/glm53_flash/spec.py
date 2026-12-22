@@ -916,10 +916,13 @@ def _build(model, hf_config, ctx) -> _Built:
             experts=config.N_EXPERTS // tp,
         )
         moe_weights = (tp, rank)
+        # a verify step's KDA state update, a head over ``KDA_PARTS`` CTAs
+        split = dict(kda_parts=config.KDA_PARTS)
     else:
         # every routed and the shared expert sliced by TP
         moe = dict(inter=config.GLOBAL_INTER // tp)
         moe_weights = (moe["inter"],)
+        split = {}
 
     device = model.model.layers[0].input_layernorm.weight.device
     copies = ctx.copies
@@ -1024,6 +1027,7 @@ def _build(model, hf_config, ctx) -> _Built:
                 tp=tp,
                 launches_per_step=len(ids),
                 **moe,
+                **split,
                 kda=kind != "dsa",
                 state_bf16=state_bf16 and kind != "dsa",
                 dsa=kind == "dsa",

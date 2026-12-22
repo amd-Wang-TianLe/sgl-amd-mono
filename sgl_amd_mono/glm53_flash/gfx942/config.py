@@ -60,6 +60,9 @@ SINKHORN_ITERS = 20
 KDA_HEADS = 64
 KDA_DIM = 128
 KDA_PROJ = KDA_HEADS * KDA_DIM
+# the CTAs a verify step's state update of a (request, head) is shared out over in
+# the launches the server builds (``FlashBuild.kda_parts``; 1: one CTA a head)
+KDA_PARTS = 4
 CONV_K = 4
 KDA_LOWER_BOUND = -5.0
 L2_EPS = 1e-6

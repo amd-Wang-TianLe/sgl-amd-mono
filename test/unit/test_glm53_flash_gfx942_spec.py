@@ -455,9 +455,13 @@ def test_the_build_makes_launches_for_the_kda_layers_and_the_tail_only(
         (w, n) for w in widths for n in kinds
     }
     launches = {"embed": 1, "dense": 2, "kda": 31, "head": 1}
+    parts = flash.isa_module("config").KDA_PARTS
     for k in b.keys:
         kind = _kind(k)
         assert (k.tp, k.launches_per_step) == (4, launches[kind]), k
+        # a verify step's state update of a head is shared out over KDA_PARTS CTAs in
+        # every launch with KDA attention; the tail has none and leaves the field
+        assert k.kda_parts == (parts if kind != "head" else 1), k
         # a card's 72 whole routed experts and its 512-wide slice of the shared one
         assert (k.inter, k.shared_inter, k.experts) == (2048, 512, 72), k
         # the MoE runs expert-major at both widths; only a kda launch has a MoE
