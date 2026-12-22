@@ -1,5 +1,5 @@
 """The SGLang methods DeepSeek-V4-Pro's span launches stand in for, pinned by
-source digest on SGLang f2b45e51cf.
+source digest on SGLang c3ecce1844.
 
 ``layer_launch.py`` switches each served layer's ``forward`` to two launches for the
 length of a routed DSpark verify step, with SGLang's indexer scoring and sparse
@@ -47,8 +47,12 @@ PINNED = {
         "layer_launch.LayerForward._attention_after_pre, which runs the indexer's "
         "scoring as this method calls it",
     ),
+    # SGLang #45729: a branch for decode DP under prefill CP, where
+    # cp_decode_attn_mode is "dp". SGLang grants that mode to DeepSeek-V4.1 on SM90
+    # alone (arg_groups/model_hook.py), so a routed step does not take the branch;
+    # without it the same statements run
     ("srt/models/deepseek_v4.py", "MQALayer.forward"): (
-        "2eec9b374a01f0dd",
+        "f0bef75e07064fb1",
         "layer_launch.LayerForward._attention and _arm (the order: the prepare, the "
         "sparse attention on the pre launch's packed Q, wo_a, wo_b)",
     ),
