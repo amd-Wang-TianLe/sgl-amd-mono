@@ -333,7 +333,6 @@ def test_the_lds_plan_is_gfx942s():
     """The plan the builder asserts, without FlyDSL: every kind at both widths within
     64 KB, a launch past it refused; sparse attention and experts sliced by TP
     (row-major or expert-major) refused, each with its reason."""
-    os.environ.setdefault("SGLANG_AMD_MONO_ARCH", "gfx942")
     from sgl_amd_mono.glm53_flash.gfx942 import layout as L
 
     assert L.LDS_BYTES == LDS_BYTES and L.REGISTERS == REGISTERS
