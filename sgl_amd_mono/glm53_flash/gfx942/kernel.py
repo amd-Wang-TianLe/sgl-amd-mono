@@ -434,6 +434,10 @@ class FlashBuild(msgspec.Struct, frozen=True):
     # CTA stores the 100 MHz clock at its stage marks (``layout.TL_MARKS``) into the
     # scratch region ``timeline``, int64 [launches a step, CTAs, ``stamps.TL_POINTS``]
     timeline: bool = False
+    # a verify step's KDA state update: the CTAs a (request, head)'s 128 state rows
+    # are shared out over (1, 2 or 4; ``run_kda_verify``). A state row runs the same
+    # instructions whichever CTA holds it, so the launch's bytes are those of 1
+    kda_parts: int = 1
 
 
 def build_flash_kernel(key: FlashBuild):
@@ -479,6 +483,22 @@ def build_flash_kernel(key: FlashBuild):
     assert not tokens or (kda and W > 1)
     SH = FlashShard(W)
     P, H, IN_ROWS = SH.kda_proj, SH.kda_heads, SH.kda_in_rows
+    # the CTAs a (request, head) of a verify step is shared out over. A part takes the
+    # task number of one of the request's VL rows; a head's part 0 waits on its other
+    # parts, tasks of its own stage, so no CTA may hold two kda tasks (S * H tasks on
+    # BLOCKS CTAs); and a thread of part 0 takes one pair of the other parts' read-outs
+    # (VL rows of KDA_DIM - KDA_DIM / parts of them). A key that asks for a split where
+    # one of these does not hold is built unsplit
+    assert key.kda_parts in (1, 2, 4)
+    KDA_PARTS = (
+        key.kda_parts
+        if kda
+        and VERIFY
+        and VL >= key.kda_parts
+        and S * H <= BLOCKS
+        and VL * (KDA_DIM - KDA_DIM // key.kda_parts) // 2 <= THREADS
+        else 1
+    )
     DENSE_SH = key.dense_shuffled
     EXPERT_FP8 = key.expert_fp8
     TIMELINE = key.timeline
@@ -524,6 +544,8 @@ def build_flash_kernel(key: FlashBuild):
             extra["x"] = N_LOCAL
         if TIMELINE:
             extra["t"] = 1
+        if KDA_PARTS > 1:
+            extra["p"] = KDA_PARTS
         name = kernel_symbol(
             "glm53_flash_layer",
             s=S,
@@ -546,6 +568,11 @@ def build_flash_kernel(key: FlashBuild):
     SC, SY = layout(
         S, W, expert_inter, kda, dsa, max_pools, dense, head, tokens, GROUPED, *EP_ARGS
     )
+    if KDA_PARTS > 1:
+        # past the launch's own mailboxes, whose offsets stay the unsplit launch's: the
+        # read-outs a head's other parts hand its part 0, packed as ``o_in`` is
+        SC["kda_o"] = SC["_bytes"]
+        SC["_bytes"] += S * P // 2 * 8
     if TIMELINE:
         # past the mailboxes: a row of marks a (launch of the step, CTA)
         SC["timeline"] = SC["_bytes"]
@@ -2279,13 +2306,94 @@ def build_flash_kernel(key: FlashBuild):
                 )
             return idx
 
+        def kda_verify_rows(hv, vr, k0, h, valid, r_irs):
+            """A verify task's VL rows of the gated delta rule on this thread's 32
+            state elements ``hv``: row ``vr`` of head ``h``'s state, columns ``k0``
+            ... After row j the elements go to step j of the request's scratch row
+            (``r_irs``; a valid request's) and the row's read-out of state row ``vr``
+            to LDS word j * VB + OO + vr. A state row is four adjacent lanes (the two
+            ``_xred`` steps pair lane ^ 1, lane ^ 2) and reads no other state row: it
+            is the same instructions on whichever wave, and CTA, holds it."""
+
+            def lds_v32(at):
+                out = []
+                for q in range_constexpr(8):
+                    w = fx.Vector(fx.ptr_load(xs + (at + 4 * q), result_type=v4f))
+                    out += [w[e] for e in range(4)]
+                return out
+
+            for j in range_constexpr(VL):
+                beta = sigmoid(lds_ld(misc, 3 * j))
+                kk = lds_v32(j * VB + KO + k0)
+                dk = lds_v32(j * VB + DO + k0)
+                dot = fx.Float32(0.0)
+                for i in range_constexpr(32):
+                    hv[i] = hv[i] * dk[i]
+                    dot = dot + hv[i] * kk[i]
+                for off in (1, 2):
+                    dot = _xred(dot, off, lambda a, b: a + b)
+                vn = beta * (lds_ld(xs, j * VB + VO + vr) - dot)
+                qq = lds_v32(j * VB + QO + k0)
+                o = fx.Float32(0.0)
+                for i in range_constexpr(32):
+                    hv[i] = hv[i] + vn * kk[i]
+                    o = o + hv[i] * qq[i]
+                for off in (1, 2):
+                    o = _xred(o, off, lambda a, b: a + b)
+                if valid:
+                    st_state(r_irs, (j * H + h) * KD * KD + vr * KD + k0, hv)
+                if tid % 4 == 0:
+                    lds_st(
+                        xs,
+                        j * VB + OO + vr,
+                        valid.select(bf16_round(o), fx.Float32(0.0)),
+                    )
+
+        def kda_verify_out(s0, h, won):
+            """A verify task's outputs, a wave a row: row s0 + j's gated RMSNorm over
+            its 128 read-outs (LDS words j * VB + OO ..) -> mailbox ``o_in`` and the
+            head's signal."""
+            for i in range_constexpr(0, VL, WAVES):
+                # wave w: row i + w's output
+                if wave + i < VL:
+                    j = fx.min(wave + i, VL - 1)
+                    row = s0 + j
+                    e0 = 2 * lane
+                    o0 = lds_ld(xs, j * VB + OO + e0)
+                    o1 = lds_ld(xs, j * VB + OO + e0 + 1)
+                    rstd = _rsq(wave_sum(o0 * o0 + o1 * o1) * (1.0 / KD) + O_NORM_EPS)
+                    y0 = o0 * rstd * won[0] * sigmoid(lds_ld(xs, j * VB + G2O + e0))
+                    y1 = o1 * rstd * won[1] * sigmoid(lds_ld(xs, j * VB + G2O + e0 + 1))
+                    put(mb("o_in"), (row * P + h * KD + e0) // 2, bf16_pair(y0, y1))
+                    signal("box_o_in", row * H + h)
+            gpu.barrier()
+
         def run_kda_verify():
             """A verify step: one task a (request, head) runs the request's VL rows
             in order from its committed state, which it leaves as is; after row j it
             writes the state and the conv window to step j of the request's verify
             scratch row (its batch position), as SGLang's verify does. A pad request
             (state index not positive) writes nothing and outputs zeros, as do the
-            width's rows past its whole requests."""
+            width's rows past its whole requests.
+
+            With ``KDA_PARTS`` > 1 a (request, head) is shared out over that many
+            CTAs: part p is the task of the request's row p (task numbers the unsplit
+            launch leaves idle) and holds state rows p * KD / KDA_PARTS .. on its
+            first WAVES / KDA_PARTS waves, a thread the 32 elements it holds unsplit.
+            Every part prepares the head's rows itself (the same instructions on the
+            same inputs); the rows' chain stays inside a part, state row by state row.
+            A part other than 0 hands its read-outs to part 0 through mailbox
+            ``kda_o`` (packed as ``o_in``: they are bf16 values); part 0 puts them
+            where its own are and makes the outputs as the unsplit task does: the RMS
+            is one wave's sum over the same 128 values. Only part 0 writes the conv
+            window; a state element is written by the part that holds it."""
+            # a part's waves, state rows and read-out pairs; the pairs part 0 takes
+            # (a thread a pair, either way)
+            WPP = WAVES // KDA_PARTS
+            VPP = KD // KDA_PARTS
+            NPUT = VL * VPP // 2
+            NGET = VL * (KD - VPP) // 2
+            assert NPUT <= THREADS and NGET <= THREADS
             r_cw = _rsrc(conv_w)
             r_alog = _rsrc(a_log)
             r_dtb = _rsrc(dt_bias)
@@ -2295,11 +2403,18 @@ def build_flash_kernel(key: FlashBuild):
                 t = fx.Int32(t)
                 s = t // H
                 h = t % H
-                if (s % VL == 0) & (s < NREQ * VL):
-                    idx = kda_slot(r_idx, s)
+                if const_expr(KDA_PARTS == 1):
+                    s0 = s
+                    todo = (s % VL == 0) & (s < NREQ * VL)
+                else:
+                    part = s % VL
+                    s0 = s - part
+                    todo = (part < KDA_PARTS) & (s < NREQ * VL)
+                if todo:
+                    idx = kda_slot(r_idx, s0)
                     valid = idx > 0
                     slot = fx.Int64(fx.max(idx, fx.Int32(0)))
-                    req = fx.Int64(s // VL)
+                    req = fx.Int64(s0 // VL)
                     r_cs = _rsrc(conv_state + slot * conv_stride * fx.Int64(2))
                     # the request's verify scratch rows: one resource each, a row's
                     # step in the index (a resource a step takes the launch's scalar
@@ -2323,11 +2438,31 @@ def build_flash_kernel(key: FlashBuild):
                         + (slot * rec_stride + fx.Int64(h * KD * KD))
                         * fx.Int64(STATE_BYTES)
                     )
-                    hv = ld_state(r_rs, vr * KD + k0)
+                    if const_expr(KDA_PARTS == 1):
+                        hv = ld_state(r_rs, vr * KD + k0)
+                        wconv = valid
+                    else:
+                        # this part's state rows (its first WPP waves hold them),
+                        # read before the wait as the unsplit task reads them: the
+                        # other waves read a resource of no length (zeros, nothing
+                        # is fetched; their ``vr`` is past the part's rows)
+                        vr = part * VPP + vr
+                        wconv = valid & (part == 0)
+                        hv = ld_state(
+                            bo.create_buffer_resource_from_addr(
+                                rec_state
+                                + (slot * rec_stride + fx.Int64(h * KD * KD))
+                                * fx.Int64(STATE_BYTES),
+                                num_records_bytes=(wave < WPP).select(
+                                    fx.Int32(KD * KD * STATE_BYTES), fx.Int32(0)
+                                ),
+                            ),
+                            vr * KD + k0,
+                        )
                     # every thread polls (channel and gate clamped) every row
                     specs = []
                     for j in range_constexpr(VL):
-                        row = s + j
+                        row = s0 + j
                         specs += [
                             (mb("proj"), row * IN_ROWS + ch),
                             (
@@ -2352,7 +2487,7 @@ def build_flash_kernel(key: FlashBuild):
                                 lds_st(xs, j * VB + G1O + tid, g)
                             if tid == 0:
                                 lds_st(misc, 3 * j, b_raw)
-                            if valid:
+                            if wconv:
                                 for k in range_constexpr(CONV_TAPS - 1):
                                     bo.buffer_store(
                                         fx.Float32(st[k]).to(fx.BFloat16),
@@ -2391,74 +2526,54 @@ def build_flash_kernel(key: FlashBuild):
                             )
                             lds_st(xs, j * VB + c, lds_ld(xs, j * VB + c) * scale)
                     gpu.barrier()
-
-                    def lds_v32(at):
-                        out = []
-                        for q in range_constexpr(8):
-                            w = fx.Vector(
-                                fx.ptr_load(xs + (at + 4 * q), result_type=v4f)
-                            )
-                            out += [w[e] for e in range(4)]
-                        return out
-
-                    for j in range_constexpr(VL):
-                        beta = sigmoid(lds_ld(misc, 3 * j))
-                        kk = lds_v32(j * VB + KO + k0)
-                        dk = lds_v32(j * VB + DO + k0)
-                        dot = fx.Float32(0.0)
-                        for i in range_constexpr(32):
-                            hv[i] = hv[i] * dk[i]
-                            dot = dot + hv[i] * kk[i]
-                        for off in (1, 2):
-                            dot = _xred(dot, off, lambda a, b: a + b)
-                        vn = beta * (lds_ld(xs, j * VB + VO + vr) - dot)
-                        qq = lds_v32(j * VB + QO + k0)
-                        o = fx.Float32(0.0)
-                        for i in range_constexpr(32):
-                            hv[i] = hv[i] + vn * kk[i]
-                            o = o + hv[i] * qq[i]
-                        for off in (1, 2):
-                            o = _xred(o, off, lambda a, b: a + b)
-                        if valid:
-                            st_state(r_irs, (j * H + h) * KD * KD + vr * KD + k0, hv)
-                        if tid % 4 == 0:
-                            lds_st(
-                                xs,
-                                j * VB + OO + vr,
-                                valid.select(bf16_round(o), fx.Float32(0.0)),
-                            )
+                    if const_expr(KDA_PARTS == 1):
+                        kda_verify_rows(hv, vr, k0, h, valid, r_irs)
+                    else:
+                        if wave < WPP:
+                            kda_verify_rows(list(hv), vr, k0, h, valid, r_irs)
                     gpu.barrier()
                     mark("kda_upd")
-                    for i in range_constexpr(0, VL, WAVES):
-                        # wave w: row i + w's output
-                        if wave + i < VL:
-                            j = fx.min(wave + i, VL - 1)
-                            row = s + j
-                            e0 = 2 * lane
-                            o0 = lds_ld(xs, j * VB + OO + e0)
-                            o1 = lds_ld(xs, j * VB + OO + e0 + 1)
-                            rstd = _rsq(
-                                wave_sum(o0 * o0 + o1 * o1) * (1.0 / KD) + O_NORM_EPS
+                    if const_expr(KDA_PARTS == 1):
+                        kda_verify_out(s, h, won)
+                    else:
+                        if part != 0:
+                            # this part's read-outs (a pad request's zeros too) to
+                            # part 0, a thread a pair of state rows
+                            if tid < NPUT:
+                                kp_j = tid // (VPP // 2)
+                                kp_v = part * VPP + 2 * (tid % (VPP // 2))
+                                put(
+                                    mb("kda_o"),
+                                    ((s0 + kp_j) * P + h * KD + kp_v) // 2,
+                                    bf16_pair(
+                                        lds_ld(xs, kp_j * VB + OO + kp_v),
+                                        lds_ld(xs, kp_j * VB + OO + kp_v + 1),
+                                    ),
+                                )
+                            # the task ends as the others do: no wave of the CTA
+                            # goes on to the next stage before the puts are issued
+                            gpu.barrier()
+                        if part == 0:
+                            # the other parts' read-outs to where the unsplit task
+                            # has them (a thread a pair, the last one's repeated)
+                            kg_t = fx.min(tid, NGET - 1)
+                            kg_j = kg_t // ((KD - VPP) // 2)
+                            kg_v = VPP + 2 * (kg_t % ((KD - VPP) // 2))
+                            kg_o = bf2_f32(
+                                poll(
+                                    [
+                                        (
+                                            mb("kda_o"),
+                                            ((s0 + kg_j) * P + h * KD + kg_v) // 2,
+                                            1,
+                                        )
+                                    ]
+                                )[0][0]
                             )
-                            y0 = (
-                                o0
-                                * rstd
-                                * won[0]
-                                * sigmoid(lds_ld(xs, j * VB + G2O + e0))
-                            )
-                            y1 = (
-                                o1
-                                * rstd
-                                * won[1]
-                                * sigmoid(lds_ld(xs, j * VB + G2O + e0 + 1))
-                            )
-                            put(
-                                mb("o_in"),
-                                (row * P + h * KD + e0) // 2,
-                                bf16_pair(y0, y1),
-                            )
-                            signal("box_o_in", row * H + h)
-                    gpu.barrier()
+                            lds_st(xs, kg_j * VB + OO + kg_v, kg_o[0])
+                            lds_st(xs, kg_j * VB + OO + kg_v + 1, kg_o[1])
+                            gpu.barrier()
+                            kda_verify_out(s0, h, won)
                 if const_expr(NREQ * VL < S):
                     if s >= NREQ * VL:
                         if wave == 0:

@@ -190,6 +190,49 @@ def test_a_timeline_build_fits_and_keeps_its_marks_in_scratch(kind, tmp_path):
 
 
 @pytest.mark.parametrize("rows", [6, 12])
+@pytest.mark.parametrize("parts", [2, 4])
+@pytest.mark.parametrize("kind", ["embed", "dense", "kda_epm"])
+def test_a_verify_launch_split_over_ctas_fits_and_adds_one_mailbox(
+    kind, rows, parts, tmp_path
+):
+    """``FlashBuild.kda_parts``: a verify launch whose (request, head) state update is
+    shared out over 2 or 4 CTAs is a kernel of its own name, fits the same budget, and
+    its scratch gains one mailbox, ``kda_o`` (the read-outs a head's other parts hand
+    its part 0: a bf16 pair a word, as ``o_in``), past every region of the unsplit
+    launch."""
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    rc, out, isa = _compile(dict(_key(kind, rows), kda_parts=parts), tmp_path)
+    assert rc == 0 and isa is not None, out[-3000:]
+    from sgl_amd_mono.common.precompile import llvm_complaints
+
+    assert not llvm_complaints(out), llvm_complaints(out)[:4]
+    assert re.search(rf"^_ZN5aiter\d+glm53_flash_layer_\w+_p{parts}E:", isa, re.M), isa[
+        :400
+    ]
+    assert _field(isa, "group_segment_fixed_size") <= LDS_BYTES
+    assert _field(isa, "next_free_vgpr") <= REGISTERS
+    assert _field(isa, "private_segment_fixed_size") == 0
+    scratch = json.loads(re.search(r"SCRATCH (\{.*\})", out).group(1))
+    # a row's 2048 read-outs on this rank (16 heads of 128), a bf16 pair and its tag
+    assert scratch["_bytes"] - scratch["kda_o"] == rows * 2048 // 2 * 8
+    assert all(v <= scratch["kda_o"] for n, v in scratch.items() if n != "_bytes")
+
+
+def test_a_key_that_cannot_be_split_is_built_unsplit(tmp_path):
+    """A decode launch (one row a request) has no idle task numbers for the parts: a
+    key that asks for a split there builds the unsplit launch, under its name and
+    without the mailbox."""
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    rc, out, isa = _compile(dict(_key("kda_epm", 6, verify=1), kda_parts=4), tmp_path)
+    assert rc == 0 and isa is not None, out[-3000:]
+    assert not re.search(r"^_ZN5aiter\d+glm53_flash_layer_\w+_p\d+E:", isa, re.M)
+    scratch = json.loads(re.search(r"SCRATCH (\{.*\})", out).group(1))
+    assert "kda_o" not in scratch
+
+
+@pytest.mark.parametrize("rows", [6, 12])
 def test_builder_refuses_the_sparse_attention_kind(rows, tmp_path):
     """gfx942 has no sparse-attention launch (the step runs SGLang's own layer for
     those layers): the key is refused, with the reason, before anything is compiled."""

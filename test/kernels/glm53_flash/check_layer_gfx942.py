@@ -963,6 +963,7 @@ def timeline_step(args, rank, tp, group, device, timeline: bool):
         tokens=kind == "embed",
         head=head,
         verify=L,
+        kda_parts=args.kda_parts,
         expert_fp8=moe,
         stop=not args.no_stop,
         timeline=timeline,
@@ -1140,6 +1141,7 @@ def check_timeline(args, rank, tp, group, device) -> bool:
         f"{layers} launches a step, "
         f"{'one set of weights' if args.shared_weights else 'weights a layer'}"
         f"{', every request the first' if args.twin else ''}"
+        f"{f', a head over {args.kda_parts} CTAs' if args.kda_parts > 1 else ''}"
         f"{f', a pool of {args.pool} experts' if args.pool else ''}"
     )
     if moe:
@@ -2167,6 +2169,7 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
             dense=True,
             tokens=tokens,
             verify=L,
+            kda_parts=args.kda_parts,
             stop=False,
         )
         rt = FlashRuntime(key, rank, group, device)
@@ -2365,6 +2368,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
             **moe_key(tp, rows),
             kda=True,
             verify=verify,
+            kda_parts=args.kda_parts,
             expert_fp8=args.fp8_experts,
             stop=False,
         )
@@ -2497,6 +2501,7 @@ def check_state_bf16(args, rank, tp, group, device) -> bool:
             dense=dense,
             tokens=kind == "embed",
             verify=L,
+            kda_parts=args.kda_parts,
             expert_fp8=not dense,
             stop=False,
         )
@@ -2665,6 +2670,7 @@ def _unit_runtime(args, kind, rows, verify, rank, tp, group, device):
         dense=dense,
         head=head,
         verify=verify if kda else 1,
+        kda_parts=args.kda_parts,
         expert_fp8=not dense and not head,
         stop=False,
     )
@@ -3470,7 +3476,8 @@ def check_digest(args, rank, tp, group, device) -> bool:
     each rank's writes (a rank holds its own heads' state). A launch not in it is
     recorded, one in it must give the same digests. A later version of the launch
     that keeps the arithmetic reproduces every digest; a change of any sum's order
-    or rounding does not."""
+    or rounding does not. With ``--pad-rows`` the trailing requests they reach into
+    are pad requests (an entry of its own in the table)."""
     import json
 
     kind, W, L = args.kind, args.rows, max(args.verify, 1)
@@ -3479,13 +3486,16 @@ def check_digest(args, rank, tp, group, device) -> bool:
     if kind in ("ffn", "head"):
         L = 1
     rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
-    out, held, words = _run_units(rt, op, kind, W, L, tp, device, list(range(W // L)))
+    units = W // L - (args.pad_rows + L - 1) // L
+    out, held, words = _run_units(rt, op, kind, W, L, tp, device, list(range(units)))
     ok = resident(rt, rank) and not any(words)
     rt.close()
     how = "expert parallel" if EP else "expert-parallel stages" if EP_LOCAL else "tp"
     if stand_in(rank, tp) != (rank, tp):
         how += " as rank %d of %d" % stand_in(rank, tp)
     name = f"{kind}, {W} rows, verify {L}, tp {tp}, experts {how}"
+    if args.pad_rows:
+        name += f", {args.pad_rows} pad rows"
     got = {"outputs": [_digest(t) for t in out], "writes": [_digest(t) for t in held]}
     path = f"{args.digest}.json"
     table = json.load(open(path)) if os.path.exists(path) else {}
@@ -3494,8 +3504,10 @@ def check_digest(args, rank, tp, group, device) -> bool:
         same = (
             want["outputs"] == got["outputs"] and want["writes"][rank] == got["writes"]
         )
+        parts = f" (a head over {args.kda_parts} CTAs)" if args.kda_parts > 1 else ""
         print(
-            f"rank {rank}: {name}: digests equal the recorded ones {same}", flush=True
+            f"rank {rank}: {name}{parts}: digests equal the recorded ones {same}",
+            flush=True,
         )
         if not same:
             print(
@@ -3618,6 +3630,14 @@ def run_check(argv, rank, tp, group, device) -> int:
     ap.add_argument("--step-rows", type=int, default=0, help="an embed step's rows")
     ap.add_argument(
         "--verify", type=int, default=0, help="an MTP verify launch's rows a request"
+    )
+    ap.add_argument(
+        "--kda-parts",
+        type=int,
+        default=1,
+        choices=(1, 2, 4),
+        help="--verify L: a (request, head)'s state update shared out over this many "
+        "CTAs (FlashBuild.kda_parts); the launch's bytes are those of 1",
     )
     ap.add_argument(
         "--writes", action="store_true", help="check the rows a launch writes"
