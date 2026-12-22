@@ -158,6 +158,9 @@ def test_what_the_gfx942_launches_serve():
     # the layers with KDA attention launch; SGLang's own layer runs the sparse-
     # attention ones, so the launches read no MLA cache and require no type of it
     assert A.LAUNCHED == ("dense", "kda")
+    # the MoE is expert-major at both widths, under expert parallel, and no TP size
+    # is held below the widest launch
+    assert A.GROUPED_FROM == 6 and A.EXPERT_PARALLEL and A.TP_MAX_ROWS == {}
 
 
 def test_the_served_arguments_are_accepted():
@@ -230,6 +233,10 @@ def test_the_spec_states_what_the_gfx942_launches_are_built_for(flash):
     # a step runs at its own rows: no pad rows
     assert [flash._width(r) for r in flash.ROWS] == [6, 12]
     assert flash.LAUNCHED == ("dense", "kda")
+    # the limits the spec declares are its ISA's (``gfx942/admission.py``)
+    names = ("WIDTHS", "GROUPED_FROM", "ROWS", "TP_SIZES", "TP_MAX_ROWS", "LAUNCHED")
+    for name in names:
+        assert getattr(flash, name) == getattr(A, name)
 
 
 def test_sglang_routes_verify_steps_of_one_and_two_requests(flash):

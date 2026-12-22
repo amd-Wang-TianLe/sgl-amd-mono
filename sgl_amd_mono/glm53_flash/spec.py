@@ -79,37 +79,21 @@ from sgl_amd_mono.glm53_flash import (
     wide_spec,
 )
 
-# kernel widths; a step of fewer rows runs at the next width, the rest pad rows
-# (12: two MTP5 or three MTP3 requests)
-WIDTHS = (2, 4, 8, 12, 16)
-# above this width the MoE runs expert-major (``FlashBuild.grouped``)
-GROUPED_FROM = 9
-ROWS = tuple(range(1, max(WIDTHS) + 1))
-TP_SIZES = (2, 4, 8)
-# the rows a step runs on the kernels at most at this TP size: at TP2 a sparse-
-# attention launch of 8 rows does not fit the LDS, so wider steps run the model's
-# forward
-TP_MAX_ROWS = {2: 4}
+# what this process's launches serve, as its ISA's directory states it
+# (``<isa>/admission.py``): the kernel widths (a step of fewer rows runs at the next
+# width, the rest pad rows), the width from which the MoE runs expert-major
+# (``FlashBuild.grouped``), a step's rows and the TP sizes the launches take, the
+# rows a step runs on the kernels at most at a TP size, and the layer kinds
+# (``_Layer.kind``) that run as launches
+admission = isa_module("admission")
+WIDTHS, GROUPED_FROM = admission.WIDTHS, admission.GROUPED_FROM
+ROWS, TP_SIZES, TP_MAX_ROWS = admission.ROWS, admission.TP_SIZES, admission.TP_MAX_ROWS
+LAUNCHED = admission.LAUNCHED
 # SGLang's DSA cache: 256-token KV pages (an index page holds 64 kpool pools)
 PAGE_SIZE = 256
 # the SGLang features the launches take part in
 FEATURES = frozenset({Feature.SPECULATIVE_DECODING})
-# the layer kinds (``_Layer.kind``) that run as launches: all three
-LAUNCHED = ("dense", "kda", "dsa")
-if GFX942:
-    # what the gfx942 launches serve instead (``gfx942/admission.py``): its own
-    # widths with the MoE expert-major at every one (a launch reads an expert's
-    # weights once for all the rows that pick it), expert parallel across the TP
-    # group, and SGLang's own layer for the sparse-attention layers, which have no
-    # launch
-    from sgl_amd_mono.glm53_flash.gfx942.admission import (
-        LAUNCHED,
-        ROWS,
-        TP_SIZES,
-        WIDTHS,
-    )
-
-    GROUPED_FROM, TP_MAX_ROWS = min(WIDTHS), {}
+if admission.EXPERT_PARALLEL:
     FEATURES |= {Feature.EXPERT_PARALLEL}
 
 

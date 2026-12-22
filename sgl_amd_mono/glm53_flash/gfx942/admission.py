@@ -17,6 +17,9 @@ launch on gfx942: SGLang's own layer runs each of them between two launches, wit
 SGLang's own KV cache and index. So the launches read no MLA cache, and any
 ``--kv-cache-dtype`` SGLang serves is accepted.
 
+``spec.py`` reads the values below from its ISA's directory
+(``isa_module("admission")``); ``gfx950/admission.py`` states gfx950's.
+
 ``config_reasons`` is gfx942's part of the spec's ``config_disable_reasons``.
 SGLang collects every rank's reasons before a launch is built and refuses the
 start on all ranks when one has any, so nothing here raises: a condition that does
@@ -52,9 +55,18 @@ WIDTHS = (6, 12)
 # holds. A wider step runs SGLang's forward
 ROWS = tuple(range(VERIFY_ROWS, max(WIDTHS) + 1, VERIFY_ROWS))
 TP_SIZES = (4,)
+# the rows a step runs on the kernels at most at a TP size: none is held below the
+# widest launch
+TP_MAX_ROWS = {}
+# the width from which the MoE runs expert-major (``FlashBuild.grouped``): every
+# width (a launch reads an expert's weights once for all the rows that pick it)
+GROUPED_FROM = min(WIDTHS)
 # the layer kinds that run as launches (``spec._Layer.kind``). A layer of another
 # kind, the sparse-attention ones, runs SGLang's own layer between them
 LAUNCHED = ("dense", "kda")
+# the launches run with expert parallel across the TP group, which ``config_reasons``
+# requires of the server
+EXPERT_PARALLEL = True
 # FP8 on gfx942: the type SGLang holds the weights in there, and the one the ISA's
 # FP8 instructions read and write. A byte stands for half its E4M3FN value, which
 # SGLang's doubled block scales make up for

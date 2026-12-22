@@ -93,12 +93,26 @@ def test_on_gfx950_the_spec_reads_gfx950_s_own_modules():
             "kda_weights",
             "layer_weights",
         ),
+        "admission": (
+            "WIDTHS",
+            "GROUPED_FROM",
+            "ROWS",
+            "TP_SIZES",
+            "TP_MAX_ROWS",
+            "LAUNCHED",
+        ),
     }
     for module, names in read.items():
         own = importlib.import_module(f"sgl_amd_mono.glm53_flash.gfx950.{module}")
         assert isa_module(module) is own
         for name in names:
             assert getattr(isa_module(module), name) is getattr(own, name)
+    # the limits the spec declares are its ISA's (``gfx950/admission.py``)
+    for name in read["admission"]:
+        assert getattr(flash, name) is getattr(isa_module("admission"), name)
+    assert flash.WIDTHS == (2, 4, 8, 12, 16) and flash.GROUPED_FROM == 9
+    assert flash.ROWS == tuple(range(1, 17)) and flash.TP_SIZES == (2, 4, 8)
+    assert flash.TP_MAX_ROWS == {2: 4}
     # and what gfx942 serves instead is not this process's: every layer kind is a
     # launch, without expert parallel, the narrow launches for a bf16 or FP8 MLA
     # cache, and the wide launch's widths next to theirs
