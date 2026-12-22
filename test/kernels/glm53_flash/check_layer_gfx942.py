@@ -2804,10 +2804,30 @@ def check_state_bf16(args, rank, tp, group, device) -> bool:
     return ok
 
 
+def _kernel_name(launch) -> str:
+    """The name of the kernel a compiled launch runs, as the module FlyDSL keeps of
+    it calls it, or "" when it names none. The name carries the build (the rows, the
+    TP size, what the launch holds, a verify launch's rows a request and the CTAs
+    its KDA head is shared out over), which a check's arguments alone do not: the
+    head is shared out only where the launch has a verify head. The module names
+    the kernel in the Itanium form ``_ZN5aiter<length><name>E``."""
+    compiled = getattr(launch, "_last_compiled", None)
+    text = getattr(compiled[1], "ir", "") if compiled else ""
+    mark = "@_ZN5aiter"
+    at = text.find(mark)
+    if at < 0:
+        return ""
+    begin = end = at + len(mark)
+    while end < len(text) and text[end].isdigit():
+        end += 1
+    return text[end : end + int(text[begin:end])] if end > begin else ""
+
+
 def resident(rt, rank: int) -> bool:
     """The runtime's compiled launch fits a resident workgroup on gfx942 (64 KB of
     LDS, 256 vector registers and accumulators, no stack): the builder's own check,
-    on the code this process loaded."""
+    on the code this process loaded. Every check passes through here once its
+    launch is compiled, so this is also where a run says which kernel it built."""
     from sgl_amd_mono.glm53_flash.gfx942.kernel import assert_resident
 
     try:
@@ -2816,6 +2836,9 @@ def resident(rt, rank: int) -> bool:
         print(f"rank {rank}: {e}", flush=True)
         return False
     print(f"rank {rank}: resident launch {got}", flush=True)
+    name = _kernel_name(rt.launch)
+    if name:
+        print(f"rank {rank}: the launch's kernel is {name}", flush=True)
     return True
 
 
