@@ -246,7 +246,12 @@ MODELS = {
         "pr": False,
         "packages": ["deepseek_v4"],
         "tp": 8,
-        "paths": {"DEEPSEEK_V4_PRO_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro"},
+        "paths": {
+            "DEEPSEEK_V4_PRO_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro",
+            # the checkpoint the serving tests' servers take the DSpark draft from:
+            # the target's has none (the `args` below serve no draft)
+            "DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro-DSpark",
+        },
         # SGLang's two-pool fp8 unified KV
         "model_env": "DEEPSEEK_V4_PRO_MODEL_PATH",
         "env": {
@@ -283,8 +288,9 @@ MODELS = {
         # one after the other, on the recipe of test/e2e/deepseek_v4_server.py (DSpark,
         # the shared expert fused; not the `args` above, which the other server
         # checks serve): the span launches, the check hook, a stalled rank. That
-        # recipe names no draft checkpoint: DEEPSEEK_V4_PRO_MODEL_PATH has to hold
-        # the DSpark draft, as deepseek-ai/DeepSeek-V4-Pro-0813 does; where it does
+        # recipe hands its servers the draft of DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH.
+        # Without the variable it names no draft checkpoint: the target's has to
+        # hold the draft, as deepseek-ai/DeepSeek-V4-Pro-0813 does; where it does
         # not, SGLang refuses the first server as it reads its arguments.
         "e2e_tests": ["test/e2e/test_deepseek_v4_server.py"],
         # A healthy run of the whole file from cold caches took 39 minutes (the three

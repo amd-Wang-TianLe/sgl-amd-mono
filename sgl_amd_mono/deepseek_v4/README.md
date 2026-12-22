@@ -537,7 +537,8 @@ Tests:
   fail-stop of the span launches that sum the ranks, under `SGLANG_AMD_MONO_FAULT_INJECT`: every rank must stop within
   one more deadline.
 - `test/e2e/test_deepseek_v4_server.py` on the recipe `test/e2e/deepseek_v4_server.py` (8 GPUs and the checkpoint
-  `DEEPSEEK_V4_PRO_MODEL_PATH` names; in the CI, the `server-tests` of a run dispatched with `models=deepseek_v4`,
+  `DEEPSEEK_V4_PRO_MODEL_PATH` names, the DSpark draft in it or in the one `DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH` names;
+  in the CI, the `server-tests` of a run dispatched with `models=deepseek_v4`,
   which `test/unit/test_deepseek_v4_ci.py` holds to the file's three classes): the startup log
   (`test/e2e/deepseek_v4_startup_log.py`: on every rank the lines that say the span launches of every layer, the
   draft's kernels, the metadata launch in the target's and the draft's captured graph and the sampled Markov block's

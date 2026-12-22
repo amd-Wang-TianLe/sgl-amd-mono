@@ -4,10 +4,16 @@
 
 import os
 
-# The recipe names no draft checkpoint, as InferenceX's does not: SGLang finds the
-# DSpark draft with the target's checkpoint (deepseek-ai/DeepSeek-V4-Pro-0813 bundles
-# it), and refuses a server on one without a draft as it reads its arguments
+# By itself the recipe names no draft checkpoint, as InferenceX's does not: SGLang
+# finds the DSpark draft with the target's checkpoint, which
+# deepseek-ai/DeepSeek-V4-Pro-0813 bundles
 MODEL = os.environ.get("DEEPSEEK_V4_PRO_MODEL_PATH", "deepseek-ai/DeepSeek-V4-Pro-0813")
+# A target without the draft is served with the draft of another checkpoint, named
+# here: the CI's nodes hold deepseek-ai/DeepSeek-V4-Pro for the target and
+# deepseek-ai/DeepSeek-V4-Pro-DSpark, which bundles the draft. Unset or empty, no
+# draft is named; where the target's checkpoint has none either, SGLang refuses the
+# server as it reads its arguments, and says so
+DRAFT = os.environ.get("DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH") or None
 ENV = {
     "SGLANG_USE_AITER": "1",
     "SGLANG_USE_ROCM700A": "0",
@@ -50,6 +56,8 @@ COMMON = [
     # DSpark: verify steps of 7 rows a request (a block of 6 drafts and the anchor)
     "--speculative-algorithm",
     "DSPARK",
+    # the checkpoint with the draft, where one is named
+    *(["--speculative-draft-model-path", DRAFT] if DRAFT else []),
     "--speculative-dspark-block-size",
     "6",
     "--speculative-num-steps",

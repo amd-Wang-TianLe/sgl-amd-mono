@@ -26,11 +26,14 @@ values with SGLang's on served rows: a server with graphs checks its first step 
 a capture's all-zero warm-up. ``TestMonokernelFault``: a rank that stalls in a
 launch's wait stops every rank, and no token of the failed step reaches the client.
 
-``DEEPSEEK_V4_PRO_MODEL_PATH`` names the checkpoint. The recipe names no draft, so
-the checkpoint has to carry the DSpark draft, as deepseek-ai/DeepSeek-V4-Pro-0813
-does: SGLang refuses a DSpark server without one as it reads its arguments, before
-it loads anything, and the failed launch's report holds what it said (SGLang's
-launcher hands a server's output to the test process as well).
+``DEEPSEEK_V4_PRO_MODEL_PATH`` names the checkpoint, and
+``DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH`` the checkpoint the servers take the DSpark
+draft from where the first has none (``deepseek_v4_server.py``). Without the second
+the recipe names no draft, and the checkpoint has to carry it, as
+deepseek-ai/DeepSeek-V4-Pro-0813 does: SGLang refuses a DSpark server without a
+draft as it reads its arguments, before it loads anything, and the failed launch's
+report holds what it said (SGLang's launcher hands a server's output to the test
+process as well).
 Loading the checkpoint takes about twenty minutes a server.
 ``DEEPSEEK_V4_PRO_SERVER_URL`` runs ``TestMonokernelVerify`` against a server that
 is already up (the recipe of ``deepseek_v4_server.py`` with

@@ -3,9 +3,10 @@
 run dispatched with the model runs ``test/e2e/test_deepseek_v4_server.py`` -- three
 classes, each on a server of its own -- and no automatic run does (the entry stays out
 of the PR test, the nightly and the weekly run). No server, no GPU, and nothing of
-SGLang: these tests read the CI's own tables (``models.py``, ``scope.py``) and the
-serving tests' file as text. They import neither sglang nor torch, nor a module that
-does."""
+SGLang: these tests read the CI's own tables (``models.py``, ``scope.py``), the
+serving recipe's arguments (``deepseek_v4_server.py``, which imports ``os`` alone) and
+the serving tests' file as text. They import neither sglang nor torch, nor a module
+that does."""
 
 import importlib.util
 import json
@@ -24,6 +25,11 @@ CLASSES = ("TestMonokernelVerify", "TestMonokernelCheck", "TestMonokernelFault")
 # with it the file's first class runs against a server that is already up, and the
 # two classes that launch their own are skipped
 SERVER_URL = "DEEPSEEK_V4_PRO_SERVER_URL"
+# the variables a job names the target's checkpoint and the one with the DSpark draft
+# in, and the argument a server takes a draft's checkpoint with
+TARGET_PATH = "DEEPSEEK_V4_PRO_MODEL_PATH"
+DRAFT_PATH = "DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH"
+NAMES_DRAFT = "--speculative-draft-model-path"
 
 if not (CI / "models.py").is_file() or not (ROOT / SERVER_TESTS).is_file():
     pytest.skip(
@@ -31,11 +37,16 @@ if not (CI / "models.py").is_file() or not (ROOT / SERVER_TESTS).is_file():
     )
 
 
-def _entry() -> dict:
-    spec = importlib.util.spec_from_file_location("ci_models", CI / "models.py")
+def _load(path: Path):
+    """A file of ours as a module: the CI's registry, the serving tests' recipe."""
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.MODELS[MODEL]
+    return module
+
+
+def _entry() -> dict:
+    return _load(CI / "models.py").MODELS[MODEL]
 
 
 def _matrix(run: str, models: str = "") -> dict:
@@ -94,6 +105,44 @@ def test_no_automatic_run_holds_the_model(tmp_path):
     assert MODEL not in _matrix("nightly") and MODEL not in _matrix("weekly")
     changed = ["sgl_amd_mono/deepseek_v4/layer_launch.py", SERVER_TESTS]
     assert set(_pr_jobs(tmp_path, changed)) == {"common"}
+
+
+def test_the_job_holds_the_target_and_the_checkpoint_with_the_draft():
+    """A job mirrors its entry's ``paths`` to the node and sets each as its variable
+    (slurm_job.sh, run_model.py): the target's checkpoint, which the entry's other
+    server checks serve as before, and the one with the DSpark draft, both among the
+    checkpoints the nodes stage."""
+    models = _load(CI / "models.py")
+    entry = models.MODELS[MODEL]
+    assert entry["paths"] == {
+        TARGET_PATH: f"{models.HF}/deepseek-ai/DeepSeek-V4-Pro",
+        DRAFT_PATH: f"{models.HF}/deepseek-ai/DeepSeek-V4-Pro-DSpark",
+    }
+    assert entry["model_env"] == TARGET_PATH
+    assert set(entry["paths"].values()) <= set(models.CHECKPOINTS)
+
+
+def test_the_recipe_hands_its_servers_the_draft_the_job_names(monkeypatch):
+    """With a job's variables the recipe serves the target's checkpoint and hands every
+    server it describes the checkpoint with the draft. Without the draft's variable,
+    or with it empty, it names no draft, as InferenceX's recipe does not; without
+    either variable the checkpoint is the one that recipe serves."""
+    recipe, paths = ROOT / "test/e2e/deepseek_v4_server.py", _entry()["paths"]
+    for name, path in paths.items():
+        monkeypatch.setenv(name, path)
+    served = _load(recipe)
+    assert served.MODEL == paths[TARGET_PATH]
+    for args in (served.ARGS, served.SINGLE_ARGS):
+        assert args.count(NAMES_DRAFT) == 1
+        assert args[args.index(NAMES_DRAFT) + 1] == paths[DRAFT_PATH]
+    monkeypatch.setenv(DRAFT_PATH, "")
+    served = _load(recipe)
+    assert NAMES_DRAFT not in served.ARGS + served.SINGLE_ARGS
+    monkeypatch.delenv(DRAFT_PATH)
+    monkeypatch.delenv(TARGET_PATH)
+    served = _load(recipe)
+    assert NAMES_DRAFT not in served.ARGS + served.SINGLE_ARGS
+    assert served.MODEL == "deepseek-ai/DeepSeek-V4-Pro-0813"
 
 
 def test_the_job_runs_the_files_three_classes():
