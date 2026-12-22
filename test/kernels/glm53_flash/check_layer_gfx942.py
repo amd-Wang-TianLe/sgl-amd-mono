@@ -4,12 +4,12 @@
 # weights and the f32 MoE reference of --check-moe)
 """Run the GLM-5.3-Flash gfx942 (MI300X) layer launch on random weights in SGLang's
 layouts under torchrun (TP4): ``torchrun --nproc-per-node 4
-test/kernels/glm53_flash/check_layer_gfx942.py --kind kda --rows 8``. The gfx942 copy
-of ``check_layer.py``: FP8 is FNUZ as SGLang presents it on MI300X (bytes quantized
-against 224, the block scales that go with them), the experts are block FP8 only, and
-the f32 references quantize the experts' activations as the gfx942 launch does, which is
-as SGLang does there (one f32 scale a 128-value block, its largest magnitude times
-f32(1 / 240); the mid rounded to bf16 first).
+test/kernels/glm53_flash/check_layer_gfx942.py --kind kda --ep --verify 6 --rows 6``.
+The gfx942 copy of ``check_layer.py``: FP8 is FNUZ as SGLang presents it on MI300X
+(bytes quantized against 224, the block scales that go with them), the experts are
+block FP8 only, and the f32 references quantize the experts' activations as the gfx942
+launch does, which is as SGLang does there (one f32 scale a 128-value block, its
+largest magnitude times f32(1 / 240); the mid rounded to bf16 first).
 
 Kinds: ``ffn`` (the MoE alone), ``kda``, ``dense`` (KDA and the dense FP8 MLP),
 ``embed`` (the dense layer 0 from the step's tokens) and ``head`` (the tail). gfx942
