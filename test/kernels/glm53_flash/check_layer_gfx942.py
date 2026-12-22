@@ -570,6 +570,11 @@ BF16_BIAS_SHARE = 0.15
 # launch's reciprocal 2 and two products 2, AITER's quotient (a reciprocal and a product
 # at most) 3 and product 1
 ROUTE_WEIGHT_RTOL = 18 * 2.0**-24
+# rows without a score (zero_score_router): the router's weight on its one column (a
+# row's logits are -256 x |its value there|: below -128 where the value is 0.5 or
+# more, and exp(128) is past the f32 range), and the draws
+ZERO_GAIN = 256.0
+ZERO_DRAWS = 2
 
 
 def _checkpoint_bias(g, n: int, span, device) -> torch.Tensor:
@@ -626,6 +631,27 @@ def bias_router(ffn, device, span):
     w[torch.arange(N_EXPERTS, device=device), cols] = 1.0
     w = w.bfloat16()
     bias = _checkpoint_bias(g, N_EXPERTS, span, device)
+    return replace(ffn, w_r=pack_bf16(w), bias=bias), w
+
+
+def zero_score_router(ffn, device, a):
+    """``ffn`` with a router that leaves row 0 of the FFN input rows ``a`` without a
+    score: every expert reads the one column where row 0 is largest, with 256 x the
+    opposite of its sign there, so that every logit of the row is far below -87.34
+    (one exact product each, the same in any order) and every sigmoid's reciprocal
+    is 0. A row's 288 scores are equal, so its eight are the eight largest biases
+    (f32, as a checkpoint holds them). Returns the weights and the plain router
+    [288, HIDDEN] bf16."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+
+    col = int(a[0].float().abs().argmax())
+    assert abs(float(a[0, col])) >= 0.5, float(a[0, col])
+    w = torch.zeros(N_EXPERTS, HIDDEN, device=device)
+    w[:, col] = -ZERO_GAIN if float(a[0, col]) > 0 else ZERO_GAIN
+    w = w.bfloat16()
+    bias = _checkpoint_bias(_gen(13, device), N_EXPERTS, BIAS_RANGES[0], device)
     return replace(ffn, w_r=pack_bf16(w), bias=bias), w
 
 
@@ -706,7 +732,10 @@ def check_routing(args, rank, tp, group, device) -> bool:
     others (negative controls): on keys that tie (``tie_router``) lower-id ties and
     f32 logits pick other experts or another order; on biases as a checkpoint holds
     them (``bias_router``, one router a range of BIAS_RANGES) a bias rounded to bf16
-    changes one of the 8 experts in BF16_BIAS_SHARE of the rows or more."""
+    changes one of the 8 experts in BF16_BIAS_SHARE of the rows or more. Then rows
+    whose eight scores are all 0 (``zero_score_router``: every logit of the row far
+    below -87.34): SGLang's router gives such a row weights of 0, and the launch's
+    are those 0s, not the NaN of 0 x (1 / 0)."""
     from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
     from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
 
@@ -778,6 +807,45 @@ def check_routing(args, rank, tp, group, device) -> bool:
             flush=True,
         )
         ok = ok and told
+    # rows without a score. The FFN input does not depend on the router: it is read
+    # from a first launch, the router is made from it, and the launch runs again on
+    # the same inputs
+    last = routers[-1][1][0]
+    for draw in range(ZERO_DRAWS):
+        g = _gen(40 + draw, device)
+        x = torch.randn(args.rows, HIDDEN, generator=g, device=device).bfloat16()
+        _, res, post, comb = layer_inputs(args.rows, device)
+        op.w = last
+        op.launch(x / tp, res, post, comb)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        first = ffn_input(rt, args.rows).clone()
+        weights, w_r = zero_score_router(base, device, first)
+        op.w = weights
+        op.launch(x / tp, res, post, comb)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        a = ffn_input(rt, args.rows)
+        sel, prob = moe_slots(rt, args.rows)
+        got, got_w = sel[:, 1:], prob[:, 1:]
+        ids, ref_w = stock_topk(a, w_r, weights.bias)
+        # the rows SGLang's router leaves without a weight: row 0 by the router's
+        # making, any other row whose value in that column has row 0's sign
+        zero = (ref_w == 0).all(-1)
+        same = torch.equal(got, ids) and torch.equal(a, first)
+        finite = bool(torch.isfinite(got_w).all())
+        zeros = finite and bool((got_w[zero] == 0).all())
+        off = (got_w - ref_w).abs()[~zero]
+        near = bool((off <= ROUTE_WEIGHT_RTOL * ref_w.abs()[~zero]).all())
+        print(
+            f"rank {rank} zero scores draw {draw}: {int(zero.sum())} of {args.rows} "
+            f"rows have no score in SGLang's router (row 0 among them "
+            f"{bool(zero[0])}); top-8 == SGLang's router {same}; the launch's route "
+            f"weights are finite {finite}, 0 on those rows {zeros}, within "
+            f"{ROUTE_WEIGHT_RTOL:.3g} of SGLang's on the other rows {near}",
+            flush=True,
+        )
+        ok = ok and bool(zero[0]) and same and zeros and near
     rt.close()
     return ok
 

@@ -43,6 +43,8 @@ VERIFY_ROWS = 6
 # one would run it with pad rows). Another width is another entry here (18 for three
 # requests): the steps below, the spec's device limits, the runtimes it builds and
 # the steps its forward takes all follow from this one tuple
+# A width above 16 rows is not only another entry: SGLang runs its unfused chain there,
+# and the FFN seam (``seam_post`` in ``kernel.py``) must project the rounded streams
 WIDTHS = (6, 12)
 # the rows of a step the launches take: whole requests, as many as the widest launch
 # holds. A wider step runs SGLang's forward

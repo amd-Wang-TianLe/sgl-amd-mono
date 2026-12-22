@@ -23,6 +23,12 @@ GLOBAL_INTER = 2048
 DENSE_INTER = 12288
 FP8_BLOCK = 128
 ROUTE_SCALE = 2.5
+# -log2(e) split in two f32 for the router's score: for a bf16 logit x,
+# fma(hi, x, lo * x) is the f64 product -log2(e) * x rounded to f32, the exponent
+# AITER's router gives the hardware exp2 (its sigmoid_neg_log2e; the two forms differ
+# only below 2^-100, where the score is 1 / 2 either way)
+ROUTE_NEG_LOG2E_HI = -1.4426950216293335  # the f32 nearest to -log2(e)
+ROUTE_NEG_LOG2E_LO = -1.925963033500011e-08  # the f32 nearest to -log2(e) - hi
 SWIGLU_LIMIT = 10.0
 EPS = 1e-5
 SCALE_BM = 128

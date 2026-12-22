@@ -129,6 +129,7 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.ops import fp8_to_bf16x8 as _fp8_to_bf16x8
 from sgl_amd_mono.common.ops import fresh as fresh_i32
 from sgl_amd_mono.common.ops import hw_exp as _exp
+from sgl_amd_mono.common.ops import hw_exp2 as _exp2
 from sgl_amd_mono.common.ops import hw_rcp as _rcp
 from sgl_amd_mono.common.ops import hw_rsq as _rsq
 from sgl_amd_mono.common.ops import (
@@ -136,6 +137,7 @@ from sgl_amd_mono.common.ops import (
     mfma_bf16,
     mfma_fp8_k128,
     popcount,
+    read_lane_i32,
 )
 from sgl_amd_mono.common.ops import rsrc as _rsrc
 from sgl_amd_mono.common.ops import uniform as _uniform
@@ -167,6 +169,8 @@ from .config import (
     MOE_SLOTS,
     N_EXPERTS,
     O_NORM_EPS,
+    ROUTE_NEG_LOG2E_HI,
+    ROUTE_NEG_LOG2E_LO,
     ROUTE_SCALE,
     ROUTER_CANDIDATES,
     SHARED_EXPERT,
@@ -1437,8 +1441,10 @@ def build_flash_kernel(key: FlashBuild):
             """Top-8 of sample s over 288 experts (one whole wave, after the scores).
 
             Every FP32 bit of (sigmoid + bias) is kept; equal keys go to the lower
-            ``tie_rank``. Returns (expert id, route weight = raw score / sum of the 8 raw
-            scores * ROUTE_SCALE) of pick ``lane``, valid in lanes < TOP_K."""
+            ``tie_rank``. Returns (expert id, route weight) of pick ``lane``, valid in
+            lanes < TOP_K. The weight is the one AITER's router makes of the same
+            scores: the raw score x (ROUTE_SCALE / the 8 raw scores added in pick
+            order, from pick 0), a rounded division; 0 when no score is above 0."""
             raws = getf_many(
                 [
                     (mb("scores"), s * N_EXPERTS + fx.min(candidate(i), N_EXPERTS - 1))
@@ -1484,10 +1490,15 @@ def build_flash_kernel(key: FlashBuild):
             for i in range_constexpr(1, ROUTER_CANDIDATES):
                 raw = (e // 64 == i).select(got[i], raw)
             raw = (lane < TOP_K).select(raw.bitcast(fx.Float32), fx.Float32(0.0))
-            tot = raw
-            for off in (1, 2, 4):
-                tot = _xred(tot, off, lambda a, b: a + b)
-            return e, raw * (_rcp(tot) * ROUTE_SCALE)
+            picked = raw.bitcast(fx.Int32)
+            tot = read_lane_i32(picked, 0).bitcast(fx.Float32)
+            for k in range_constexpr(1, TOP_K):
+                tot = tot + read_lane_i32(picked, k).bitcast(fx.Float32)
+            # a row whose eight scores are all 0 (logits below -87.34, where the
+            # sigmoid's reciprocal is 0): SGLang's router gives it weights of 0, and
+            # the quotient by a sum of 0 is not a number
+            weight = raw * div(fx.Float32(ROUTE_SCALE), tot)
+            return e, (tot > 0.0).select(weight, fx.Float32(0.0))
 
         def peer_reduce(region, t, out_fn, tile):
             """Push BF16 partials to every peer, then sum them in rank order. The
@@ -1553,7 +1564,8 @@ def build_flash_kernel(key: FlashBuild):
         # partials (bf16) or, on the attention side, the previous layer's output;
         # R'[j] = bf16(sum_i comb[i][j] R[i] + post[j] x) -> res_out and mailbox
         # ``rnew``, and the tile's share of the mix projection (fn . R') and of
-        # sum(R'^2) -> mailbox ``pmix``.
+        # sum(R'^2) -> mailbox ``pmix``; on the FFN side both are of R' before its
+        # rounding (``seam_post``).
         XA = 0
         RN = S * ROW_TILE
         RA = RN + S * HC_MULT * ROW_TILE
@@ -1704,8 +1716,9 @@ def build_flash_kernel(key: FlashBuild):
                         r0, r1 = ld_pair(r_res, (s * HC_MULT + i) * HIDDEN + col0 + c)
                     acc0 = acc0 + cij * r0
                     acc1 = acc1 + cij * r1
-                n0 = bf16_round(acc0 + pj * lds_ld(xs, XA + s * ROW_TILE + c))
-                n1 = bf16_round(acc1 + pj * lds_ld(xs, XA + s * ROW_TILE + c + 1))
+                u0 = acc0 + pj * lds_ld(xs, XA + s * ROW_TILE + c)
+                u1 = acc1 + pj * lds_ld(xs, XA + s * ROW_TILE + c + 1)
+                n0, n1 = bf16_round(u0), bf16_round(u1)
                 elem = (s * HC_MULT + j) * HIDDEN + col0 + c
                 if const_expr(mode != "attn"):
                     bo.buffer_store(
@@ -1714,8 +1727,18 @@ def build_flash_kernel(key: FlashBuild):
                         elem,
                     )
                 put(rnew, elem // 2, bf16_pair(n0, n1))
-                lds_st(xs, RN + (s * HC_MULT + j) * ROW_TILE + c, n0)
-                lds_st(xs, RN + (s * HC_MULT + j) * ROW_TILE + c + 1, n1)
+                # what the tile's mix projection and sum of squares read. The streams
+                # are R' (bf16) for every reader; SGLang's FFN boundary at these widths
+                # (a step of at most 16 rows: AITER's mhc_fused_post_pre, FP32 fn)
+                # projects the post's f32 values before their rounding and takes
+                # their sum of squares, and its attention side (mhc_pre on the
+                # streams the layer received) the bf16 values
+                if const_expr(mode == "attn"):
+                    m0, m1 = n0, n1
+                else:
+                    m0, m1 = u0, u1
+                lds_st(xs, RN + (s * HC_MULT + j) * ROW_TILE + c, m0)
+                lds_st(xs, RN + (s * HC_MULT + j) * ROW_TILE + c + 1, m1)
 
             for t in range(start(stage), N_ROW_TILES, G):
                 t = fx.Int32(t)
@@ -2312,6 +2335,18 @@ def build_flash_kernel(key: FlashBuild):
                 return ch * (CONV_TAPS - 1) + j
             return j * (3 * P) + ch
 
+        def conv_sum(cw, st, x):
+            """The short conv's sum of one channel: its weights ``cw`` over the state
+            taps ``st`` (oldest first) and the new input ``x``. The terms are added
+            as SGLang's conv kernels add them (``causal_conv1d_update`` and its fused
+            chain-verify kernel): from 0, the state taps in turn, then x, every
+            product rounded by itself. An f32 sum of four products is not exact, so
+            the order is part of the value the SiLU is taken of."""
+            a = fx.Float32(0.0)
+            for k in range_constexpr(CONV_TAPS - 1):
+                a = a + cw[k] * st[k]
+            return a + cw[CONV_TAPS - 1] * x
+
         def kda_slot(r_idx, s):
             """SGLang's KDA state index of row ``s`` (a token launch's rows past the
             step's are pads: 0)."""
@@ -2502,9 +2537,7 @@ def build_flash_kernel(key: FlashBuild):
                     # its beta and q, k sums of squares at misc 3 j ..
                     for j in range_constexpr(VL):
                         x, g, b_raw = got[3 * j], got[3 * j + 1], got[3 * j + 2]
-                        a = cw[CONV_TAPS - 1] * x
-                        for k in range_constexpr(CONV_TAPS - 1):
-                            a = a + cw[k] * st[k]
+                        a = conv_sum(cw, st, x)
                         st = st[1:] + [x]
                         if tid < 3 * KD:
                             lds_st(xs, j * VB + tid, bf16_round(div(a, 1.0 + _exp(-a))))
@@ -2654,9 +2687,7 @@ def build_flash_kernel(key: FlashBuild):
                             (mb("proj"), s * IN_ROWS + 3 * P + h),
                         ]
                     )
-                    a = cw[CONV_TAPS - 1] * x
-                    for j in range_constexpr(CONV_TAPS - 1):
-                        a = a + cw[j] * st[j]
+                    a = conv_sum(cw, st, x)
                     lds_st(xs, tid, bf16_round(div(a, 1.0 + _exp(-a))))
                     if const_expr(STATES_LAST):
                         lds_st(xs, XO + tid, x)
@@ -3333,10 +3364,19 @@ def build_flash_kernel(key: FlashBuild):
                         )
                 # SGLang rounds the router GEMM's logits to bf16
                 logit = bf16_round(logit)
+                # the score as AITER's router makes it of that logit: the reciprocal
+                # instruction's value of 1 + exp2(t), t = -log2(e) x logit as its f64
+                # product rounded to f32 (the split fma: config.py). The plain f32
+                # product is another f32 for one bf16 logit in six
+                t_exp = fmath.fma(
+                    fx.Float32(ROUTE_NEG_LOG2E_HI),
+                    logit,
+                    fx.Float32(ROUTE_NEG_LOG2E_LO) * logit,
+                )
                 put(
                     mb("scores"),
                     router_sample * N_EXPERTS + t * ROUTER_TILE + r,
-                    _rcp(1.0 + _exp(-logit)),
+                    _rcp(1.0 + _exp2(t_exp)),
                 )
             gpu.barrier()
         mark("router")
