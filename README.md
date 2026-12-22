@@ -43,9 +43,11 @@ are still in the tree but deprecated: their successors above replaced them, and 
 runs them only on request.
 
 On MI300X a GLM-5.3-Flash step runs SGLang's own layers between its launches, and
-a launch that follows one waits at most 60 s for the other ranks. On a cold kernel
-cache, start the server once without `--enable-amd-monokernel` first: SGLang then
-compiles its own kernels before any launch waits on them.
+a launch that follows one waits at most 60 s for the other ranks. A first start on
+a cold kernel cache can therefore stop: a rank that is still compiling one of
+SGLang's own kernels keeps the other ranks' launch waiting past that limit.
+A server without `--enable-amd-monokernel` compiles those kernels as it starts and
+answers requests, with no launch waiting on them.
 
 ## Installation
 
