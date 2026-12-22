@@ -60,7 +60,8 @@ def _gfx942_gpus() -> int:
 CHECK = Path(__file__).with_name("glm53_flash") / "check_layer_gfx942.py"
 # digests of launch outputs and state writes on the check's fixed inputs, recorded on
 # four MI300X (gfx942_tp4.json: a launch's outputs, the same on every rank, and each
-# rank's writes): what a version that keeps the arithmetic reproduces
+# rank's writes): what a version that keeps the arithmetic reproduces. The tests only
+# compare; the table is written by hand, with the check's --record-digest
 RECORDED = Path(__file__).with_name("glm53_flash") / "recorded" / "gfx942_tp4"
 TP = 4
 WIDTHS = (6, 12)
@@ -183,6 +184,23 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         shared = ("--check-saturated", "--launches", "100")
         self._widths("--kind", "ffn", "--ep", *shared)
 
+    def test_a_gate_next_to_the_exp_overflow_gives_sglangs_values(self):
+        # 1 + exp(-x) is finite and above 2^126 for x at -88.5, -88 and -87.5: its
+        # reciprocal is below the smallest normal f32. There, and beside it at -87
+        # and -89, the KDA conv SiLU, the beta gate, the output gate and both mHC
+        # post gates are the bits SGLang's own functions make of the launch's
+        # inputs. The served forms first (the MoE expert-major, whole and with a
+        # head over two CTAs; the dense layers), then the row-major MoE's verify
+        # and decode launches
+        band = ("--verify", "6", "--check-band")
+        self._widths("--kind", "kda", "--ep", "--expert-major", *band)
+        self._widths(
+            "--kind", "kda", "--ep", "--expert-major", "--kda-parts", "2", *band
+        )
+        self._widths("--kind", "dense", *band)
+        self._widths("--kind", "kda", "--ep", *band)
+        self._widths("--kind", "kda", "--ep", "--check-band")
+
     def test_a_request_does_not_depend_on_the_width(self):
         # the same rows in a one-request step and in a two-request step
         pair = f"{WIDTHS[0]},{WIDTHS[1]}"
@@ -191,8 +209,19 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         self._run("--kind", "ffn", "--ep", "--check-widths", pair)
         self._run("--kind", "head", "--check-widths", pair)
 
+    def test_verify_steps_after_a_partial_acceptance_equal_a_decode_chain(self):
+        # steps in a row, each request committing a random 1 .. 6 of its 6 rows as
+        # SGLang's commit does: outputs, scratch cells and the committed state equal
+        # a decode chain of the same tokens after every step. The served forms first
+        # (the MoE expert-major), then the row-major MoE and the dense layers
+        chain = ("--verify", "6", "--chain", "200")
+        self._widths("--kind", "kda", "--ep", "--expert-major", *chain)
+        self._widths("--kind", "kda", "--ep", *chain)
+        self._widths("--kind", "dense", *chain)
+
     def test_recorded_outputs_are_reproduced(self):
-        # every shape listed here is in the tables (one missing would be recorded)
+        # every shape listed here is in the table: one that is not fails (the check
+        # records only with --record-digest)
         for shape in (
             ("--kind", "ffn", "--rows", "12", "--ep"),
             ("--kind", "kda", "--rows", "12", "--ep"),

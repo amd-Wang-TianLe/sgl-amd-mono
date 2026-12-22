@@ -24,7 +24,10 @@ the tokens equals the dense launch on the gathered embedding rows, and writes th
 spec's step tables (with ``--verify`` L: both in their verify form); ``--check-head``: the tail's logits against a torch tail and an
 f32 tail; ``--replays N``: a graph of ``--layers`` launches replays the eager step
 bitwise; ``--verify L`` (``kda``): an MTP verify launch of L rows a request
-equals its tokens' L decode launches bitwise; ``--check-state-bf16``: a launch on a
+equals its tokens' L decode launches bitwise; ``--chain N`` (with ``--verify L``,
+``kda`` or ``dense``): N such steps in a row, every request committing a random
+1 .. L accepted rows after a step, against a decode chain of the same tokens: the
+committed states are the same bytes after every step; ``--check-state-bf16``: a launch on a
 bf16 recurrent state equals the f32 launch on the same values; ``--check-moe``
 (``ffn``): the MoE's output against an f32 MoE on the launch's own FFN input, slots
 and route weights; ``--check-act`` (``ffn``): the FP8 bytes and block scales the launch
@@ -44,9 +47,20 @@ comb = I`` takes the streams it is handed (the entry after a layer that ran outs
 the launches); ``--check-saturated``: gate pre-activations past the overflow of the
 f32 exp give SGLang's values (a KDA decay of 1: the state kept bit for bit; a post
 of 0; ``ffn``: the shared expert's mid a zero, as a server's kernels make it), not
-a NaN; ``--digest FILE``: records the digests of a
-launch's outputs and writes on fixed inputs, or compares them with the recorded ones
-(what a later version that keeps the arithmetic must reproduce).
+a NaN; ``--check-band`` (``kda``, ``dense``): pre-activations next to that overflow,
+where 1 + exp(-x) is finite and its reciprocal is below the smallest normal f32 (-88.5,
+-88, -87.5): the KDA conv SiLU, the beta gate, the output gate and both mHC post gates
+are the bits SGLang's own functions make of the launch's inputs (``band_gfx942.py``);
+``--report-kda`` (``kda``, ``dense``): a report that judges nothing, how many head
+outputs of the launch's KDA step are the bits of SGLang's whole KDA step on the same
+inputs;
+``--report-boundary`` (``ffn``, ``kda``, ``dense``): the same kind of report for
+the mHC boundaries (the owed post, the attention input, the FFN boundary), each
+against SGLang's function on the launch's own values (``boundary_gfx942.py``);
+``--digest FILE``: compares the digests of a
+launch's outputs and writes on fixed inputs with the ones recorded in FILE.json
+(what a later version that keeps the arithmetic must reproduce); a launch that is
+not in the table fails, and ``--record-digest`` records it.
 
 ``--timeline N``: where a launch's time goes, stage by stage. A step of ``--layers``
 launches of one kind in the form a server builds (``--verify`` L rows a request,
@@ -2338,6 +2352,157 @@ def _max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a.float() - b.float()).abs().max()) if a.numel() else 0.0
 
 
+def _token_rows(tokens, device) -> tuple:
+    """The layer inputs of the rows ``tokens``: [(request, token)] (None: a pad row,
+    zeros), each token's drawn from its own seed."""
+    parts, zero = [], None
+    for tok in tokens:
+        if tok is None:
+            if zero is None:
+                zero = tuple(torch.zeros_like(t) for t in layer_inputs(1, device, 1))
+            row = zero
+        else:
+            r, t = tok
+            row = layer_inputs(1, device, seed=1009 * (r + 1) + t)
+        parts.append(row)
+    return tuple(torch.cat([p[n] for p in parts]).contiguous() for n in range(4))
+
+
+def check_chain(args, rank, tp, group, device) -> bool:
+    """``--chain`` N verify steps of a ``kda`` or ``dense`` launch (``--verify`` L
+    rows a request) against the same tokens run one decode launch a token, on the
+    same weights and from the same state, bitwise. A step's rows are each request's
+    next L tokens. Every row's outputs equal its token's decode outputs; the scratch
+    cell after row j equals the decode state after j + 1 tokens; the launch leaves
+    the committed state as it was. Then each request commits a random 1 .. L
+    accepted rows (the scratch cell of the last one into its slot, as SGLang's
+    commit copies it: ``update_mamba_state_after_mtp_verify``'s scatter of the step
+    ``last_correct``) and the decode chain keeps its own state after as many
+    tokens: the two committed states are the same bytes after every step, so a step
+    after a partial acceptance starts from the state a token-by-token decode has."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+
+    kind, W, L, N = args.kind, args.rows, args.verify, max(args.chain, 1)
+    if kind not in ("kda", "dense") or L < 2:
+        raise SystemExit("--chain takes --kind kda or dense and --verify L")
+    U = W // L
+    vrt, vop = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    drt, dop = _unit_runtime(args, kind, W, 1, rank, tp, group, device)
+    base, _ = kda_state(U, tp, device)
+    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    # SGLang's verify scratch: the recurrent cells NaN and the conv windows zero, so
+    # that a cell nothing wrote shows
+    vstate = replace(
+        base,
+        inter_rec=torch.full(
+            (U + 1, L, H, D, D),
+            float("nan"),
+            dtype=base.rec_state.dtype,
+            device=device,
+        ),
+        inter_conv=torch.zeros(U + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device),
+    )
+    # the decode chain's committed state, and the one its launches run ahead on
+    dstate = replace(
+        base, conv_state=base.conv_state.clone(), rec_state=base.rec_state.clone()
+    )
+    ahead = replace(
+        base, conv_state=base.conv_state.clone(), rec_state=base.rec_state.clone()
+    )
+
+    def slots(units, rows_a_unit):
+        idx = torch.zeros(W, dtype=torch.int32, device=device)
+        idx[: units * rows_a_unit] = torch.arange(
+            1, units + 1, device=device
+        ).repeat_interleave(rows_a_unit)
+        return idx
+
+    vidx, didx = slots(U, L), slots(U, 1)
+    gen = torch.Generator().manual_seed(78)
+    done, lens = [0] * U, [0] * (L + 1)
+    used = slice(1, U + 1)
+    bad = {"outputs": 0, "scratch": 0, "committed": 0, "touched": 0}
+    first_bad = None
+    t0 = time.perf_counter()
+
+    def run(op, rt, ins, **kw):
+        out = op.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = _error_words(rt)
+        if any(words):
+            print(f"rank {rank}: error words {words}", flush=True)
+            return None
+        return tuple(t.clone() for t in out)
+
+    for n in range(N):
+        rows = [(u, done[u] + j) for u in range(U) for j in range(L)]
+        ins = _token_rows(rows + [None] * (W - U * L), device)
+        vstate.inter_rec.fill_(float("nan"))
+        vstate.inter_conv.zero_()
+        kept = (vstate.conv_state.clone(), vstate.rec_state.clone())
+        vout = run(vop, vrt, ins, state=vstate, state_idx=vidx)
+        if vout is None:
+            return False
+        if not (
+            _same_bytes(vstate.conv_state, kept[0])
+            and _same_bytes(vstate.rec_state, kept[1])
+        ):
+            bad["touched"] += 1
+        ahead.conv_state.copy_(dstate.conv_state)
+        ahead.rec_state.copy_(dstate.rec_state)
+        after = []
+        for j in range(L):
+            toks = [(u, done[u] + j) for u in range(U)]
+            dins = _token_rows(toks + [None] * (W - U), device)
+            dout = run(dop, drt, dins, state=ahead, state_idx=didx)
+            if dout is None:
+                return False
+            vrows = [u * L + j for u in range(U)]
+            if not all(_same_bytes(v[vrows], d[:U]) for v, d in zip(vout, dout)):
+                bad["outputs"] += 1
+            if not (
+                _same_bytes(vstate.inter_rec[:U, j], ahead.rec_state[used])
+                and _same_bytes(vstate.inter_conv[:U, j], ahead.conv_state[used])
+            ):
+                bad["scratch"] += 1
+            after.append(
+                (ahead.conv_state[used].clone(), ahead.rec_state[used].clone())
+            )
+        for u in range(U):
+            a = int(torch.randint(1, L + 1, (1,), generator=gen))
+            lens[a] += 1
+            vstate.conv_state[u + 1] = vstate.inter_conv[u, a - 1]
+            vstate.rec_state[u + 1] = vstate.inter_rec[u, a - 1]
+            dstate.conv_state[u + 1] = after[a - 1][0][u]
+            dstate.rec_state[u + 1] = after[a - 1][1][u]
+            done[u] += a
+        if not (
+            _same_bytes(vstate.conv_state[used], dstate.conv_state[used])
+            and _same_bytes(vstate.rec_state[used], dstate.rec_state[used])
+        ):
+            bad["committed"] += 1
+        if first_bad is None and any(bad.values()):
+            first_bad = n + 1
+    ok = not any(bad.values())
+    fits = resident(vrt, rank)
+    print(
+        f"rank {rank}: {kind} at {W} rows: {N} verify steps of {L} rows a request "
+        f"against one decode launch a token ({N * L} decode launches): rows' outputs "
+        f"differ in {bad['outputs']} (step, row)s, scratch cells in {bad['scratch']}, "
+        f"the committed state after a step in {bad['committed']} steps, the launch "
+        f"touched the committed state in {bad['touched']}; first step with a "
+        f"difference: {first_bad}; tokens committed a request {done}, accepted "
+        f"lengths 1 .. {L}: {lens[1:]}; {time.perf_counter() - t0:.1f} s; ok {ok}",
+        flush=True,
+    )
+    vrt.close()
+    drt.close()
+    return ok and fits
+
+
 def check_verify(args, rank, tp, group, device) -> bool:
     """An MTP verify launch (``--verify`` rows a request, ``--rows`` wide: whole
     requests, then pad rows) against the requests' draft tokens run one decode
@@ -3055,6 +3220,201 @@ def check_saturated(args, rank, tp, group, device) -> bool:
     return ok and not any(words_a) and not any(words_f)
 
 
+def check_band(args, rank, tp, group, device) -> bool:
+    """Gate pre-activations next to the overflow of the f32 exp (``band_gfx942.py``):
+    where 1 + exp(-x) is finite and above 2^126 (x at -88.5, -88 and -87.5), and
+    beside it at -87 and -89, the launch's KDA conv SiLU, beta gate, output gate and
+    both mHC post gates are SGLang's values bit for bit. A ``kda`` or ``dense`` launch
+    (with ``--verify`` L a verify launch) on probe weights and a probe state, run
+    twice: the first run reads the elements of the normed input that the second
+    run's one-element beta and output gate rows multiply. The launch's projections,
+    head outputs and attention post gate are read from its mailboxes; SGLang's
+    functions get the same projections and the same committed state."""
+    import band_gfx942 as band
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp
+
+    kind, W, L = args.kind, args.rows, max(args.verify, 1)
+    if kind not in ("kda", "dense"):
+        raise SystemExit("--check-band takes --kind kda or dense")
+    U = W // L
+    n = U * L
+    P, H, KD = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    IN = 3 * P + H + 2 * KD
+    assert H > band.HEAD_GATE, "the probes take seven heads of a rank"
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    what = f"rank {rank}: {kind} at {W} rows (verify {L})"
+
+    def box(name, per_row, dtype):
+        # a mailbox's value words (a slot is a word and its flag word)
+        w = rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * W * per_row : 2]
+        return w.contiguous().view(dtype).view(W, -1).clone()
+
+    def launch(ffn, attn):
+        ins, kw, _ = _unit_args(kind, W, L, tp, device, list(range(U)))
+        state = kw["state"]
+        band.band_state(state, tp)
+        committed = state.conv_state.clone(), state.rec_state.clone()
+        out = FlashLayerOp(rt, ffn, 0, kda=attn).launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        return ins, kw, committed, tuple(t.clone() for t in out), _error_words(rt)
+
+    *_, words_a = launch(*band.band_weights(op.w, op.kda, tp))
+    beta, gate = band.steering(box("proj", IN, torch.float32)[0], tp)
+    if None in beta or None in gate:
+        print(
+            f"{what}: no one-element row puts a pre-activation at every point: beta "
+            f"{beta}, output gate {gate}",
+            flush=True,
+        )
+        rt.close()
+        return False
+    ffn, attn = band.band_weights(op.w, op.kda, tp, beta, gate)
+    ins, kw, (conv0, rec0), out, words_b = launch(ffn, attn)
+    proj, gates = box("proj", IN, torch.float32), box("gates", 2 * P, torch.float32)
+    state = kw["state"]
+    # the recurrent state after the first row of the first request: the verify
+    # scratch's first step, or the decode launch's write to its slot
+    after = state.inter_rec[0, 0] if L > 1 else state.rec_state[1]
+    mix = box("mix_a", HC_MULT * (1 + HC_MULT), torch.float32)
+    made = dict(
+        P=P,
+        state=after.float().cpu(),
+        b=proj[0, 3 * P : 3 * P + H].cpu(),
+        g2=gates[0, P:].cpu(),
+        y=box("o_in", P // 2, torch.bfloat16)[:n].cpu(),
+        post={"attention": mix[:n, :HC_MULT].cpu(), "FFN": out[2][:n, :, 0].cpu()},
+        ref=band.sglang_refs(
+            L=L,
+            U=U,
+            x=proj[:n, : 3 * P].bfloat16(),
+            a=gates[:n, :P].bfloat16(),
+            b=proj[:n, 3 * P : 3 * P + H].bfloat16(),
+            g2=gates[:n, P:].bfloat16(),
+            conv0=conv0,
+            rec0=rec0,
+            idx=kw["state_idx"],
+            attn=attn,
+            ffn=ffn,
+            streams=(ins[0][:n], ins[1][:n], ins[2][:n, :, 0], ins[3][:n]),
+        ),
+    )
+    ok = band.verdict(made, what)
+    print(f"{what}: error words {words_a} {words_b}", flush=True)
+    fits = resident(rt, rank)
+    rt.close()
+    return ok and fits and not any(words_a) and not any(words_b)
+
+
+def report_kda(args, rank, tp, group, device) -> bool:
+    """A report, not a test: how many of the head outputs of a ``kda`` or ``dense``
+    launch's KDA step (with ``--verify`` L a verify launch), on weights and a state as
+    drawn, are the bits of SGLang's whole KDA step (its conv, the recurrence of the
+    step's form, its gated output norm: ``band_gfx942.sglang_refs``) on the launch's
+    own projections and the same committed state. The two steps round apart in the
+    order of their sums and in the last place of an exp or a reciprocal square root;
+    nothing is judged but that the launch ran."""
+    import band_gfx942 as band
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp
+
+    kind, W, L = args.kind, args.rows, max(args.verify, 1)
+    if kind not in ("kda", "dense"):
+        raise SystemExit("--report-kda takes --kind kda or dense")
+    U = W // L
+    n = U * L
+    P, H, KD = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    what = f"rank {rank}: {kind} at {W} rows (verify {L})"
+    # SGLang holds the output norm's weight in the model's dtype
+    attn = replace(op.kda, w_on=op.kda.w_on.bfloat16().to(op.kda.w_on.dtype))
+    ins, kw, _ = _unit_args(kind, W, L, tp, device, list(range(U)))
+    state = kw["state"]
+    conv0, rec0 = state.conv_state.clone(), state.rec_state.clone()
+    FlashLayerOp(rt, op.w, 0, kda=attn).launch(*ins, **kw)
+    rt.advance_step()
+    torch.cuda.synchronize()
+    words = _error_words(rt)
+
+    def box(name, per_row, dtype):
+        # a mailbox's value words (a slot is a word and its flag word)
+        w = rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * W * per_row : 2]
+        return w.contiguous().view(dtype).view(W, -1).clone()
+
+    proj = box("proj", 3 * P + H + 2 * KD, torch.float32)
+    gates = box("gates", 2 * P, torch.float32)
+    after = state.inter_rec[0, 0] if L > 1 else state.rec_state[1]
+    band.kda_report(
+        dict(
+            state=after.float().cpu(),
+            y=box("o_in", P // 2, torch.bfloat16)[:n].cpu(),
+            ref=band.sglang_refs(
+                L=L,
+                U=U,
+                x=proj[:n, : 3 * P].bfloat16(),
+                a=gates[:n, :P].bfloat16(),
+                b=proj[:n, 3 * P : 3 * P + H].bfloat16(),
+                g2=gates[:n, P:].bfloat16(),
+                conv0=conv0,
+                rec0=rec0,
+                idx=kw["state_idx"],
+                attn=attn,
+            ),
+        ),
+        what,
+    )
+    print(f"{what}: error words {words}", flush=True)
+    fits = resident(rt, rank)
+    rt.close()
+    return fits and not any(words)
+
+
+def report_boundary(args, rank, tp, group, device) -> bool:
+    """A report, not a test (``boundary_gfx942.py``): the mHC boundaries of an
+    ``ffn``, ``kda`` or ``dense`` launch under torchrun (with ``--verify`` L a verify
+    launch), on weights and inputs as drawn, against SGLang's own functions given
+    the launch's own values at each hand-off: the owed post (``hc_post``), the
+    attention input (``hc_pre``) and the FFN boundary (the fused boundary SGLang's
+    layer takes at up to 16 rows). It counts, a hand-off, how many bf16 values are
+    SGLang's; nothing is judged but that the launch ran."""
+    import boundary_gfx942 as bd
+
+    kind, W = args.kind, args.rows
+    if kind not in ("ffn", "kda", "dense"):
+        raise SystemExit("--report-boundary takes --kind ffn, kda or dense")
+    kda = kind != "ffn"
+    L = max(args.verify, 1) if kda else 1
+    U = W // L
+    n = U * L
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    what = f"rank {rank}: {kind} at {W} rows (verify {L})"
+    ins, kw, _ = _unit_args(kind, W, L, tp, device, list(range(U)))
+    # the peer-buffer slot the launch takes: its step counter and layer (the
+    # kernel's ``read_epoch``)
+    slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
+    out = op.launch(*ins, **kw)
+    rt.advance_step()
+    torch.cuda.synchronize()
+    words = _error_words(rt)
+    vals = {
+        name: (t[:, :n] if name == "parts" else t[:n])
+        for name, t in bd.launch_values(rt, W, slot, kda).items()
+    }
+    vals["post"], vals["comb"] = out[2][:n, :, 0].clone(), out[3][:n].clone()
+    x_attn = bd.reduce_parts(vals["parts"])
+    rows = (ins[0][:n], ins[1][:n], ins[2][:n, :, 0], ins[3][:n])
+    ref = bd.sglang_boundaries(rows, vals, x_attn, op.w, op.kda if kda else None)
+    bd.report(rows, vals, x_attn, ref, what)
+    print(f"{what}: error words {words}", flush=True)
+    fits = resident(rt, rank)
+    rt.close()
+    return fits and not any(words)
+
+
 def major_route_plans(rows: int, tp: int) -> dict:
     """The routings ``--check-major`` steers a launch to: name -> [rows, 8] global
     expert ids, a row's best first (its slot order), with E = 288 / tp experts a rank.
@@ -3473,8 +3833,10 @@ def check_digest(args, rank, tp, group, device) -> bool:
     on the fixed inputs and weights of ``--check-rows`` (``ffn``, ``kda``, ``dense`` or
     ``head`` at ``--rows``; with ``--verify`` L a verify launch). ``--digest FILE``
     keeps one table, ``FILE.json``: a launch's outputs (the same on every rank) and
-    each rank's writes (a rank holds its own heads' state). A launch not in it is
-    recorded, one in it must give the same digests. A later version of the launch
+    each rank's writes (a rank holds its own heads' state). A launch in it must
+    give the same digests. A launch not in it fails the check: only with
+    ``--record-digest`` is it recorded (a table is written on purpose, never by a
+    run that meant to compare and found nothing to compare with). A later version of the launch
     that keeps the arithmetic reproduces every digest; a change of any sum's order
     or rounding does not. With ``--pad-rows`` the trailing requests they reach into
     are pad requests (an entry of its own in the table)."""
@@ -3516,7 +3878,14 @@ def check_digest(args, rank, tp, group, device) -> bool:
                 flush=True,
             )
         return ok and same
-    # not in the table: every rank's digests go to rank 0, which records them
+    if not args.record_digest:
+        print(
+            f"rank {rank}: {name}: not in {path} (nothing to compare with; "
+            f"--record-digest records it)",
+            flush=True,
+        )
+        return False
+    # not in the table, and asked to record: every rank's digests go to rank 0
     every = [None] * tp
     dist.all_gather_object(every, got, group=group)
     agree = all(g["outputs"] == every[0]["outputs"] for g in every)
@@ -3625,6 +3994,13 @@ def run_check(argv, rank, tp, group, device) -> int:
     ap.add_argument("--check-embed", action="store_true")
     ap.add_argument("--check-head", action="store_true")
     ap.add_argument("--replays", type=int, default=0, help="graph replays of a step")
+    ap.add_argument(
+        "--chain",
+        type=int,
+        default=0,
+        help="verify steps (--verify L) against one decode launch a token, each "
+        "request committing a random 1 .. L accepted rows after a step, bitwise",
+    )
     ap.add_argument("--layers", type=int, default=1, help="launches a step (--replays)")
     ap.add_argument("--pad-rows", type=int, default=0, help="trailing pad rows")
     ap.add_argument("--step-rows", type=int, default=0, help="an embed step's rows")
@@ -3660,11 +4036,37 @@ def run_check(argv, rank, tp, group, device) -> int:
         "f32 exp",
     )
     ap.add_argument(
+        "--check-band",
+        action="store_true",
+        help="a kda or dense launch (with --verify: a verify launch) on gate "
+        "pre-activations next to the overflow of the f32 exp, against SGLang's "
+        "own functions",
+    )
+    ap.add_argument(
+        "--report-kda",
+        action="store_true",
+        help="a report, nothing judged: how many head outputs of a kda or dense "
+        "launch's KDA step (with --verify: a verify launch) are the bits of "
+        "SGLang's whole KDA step on the same inputs",
+    )
+    ap.add_argument(
+        "--report-boundary",
+        action="store_true",
+        help="a report, nothing judged: the mHC boundaries of an ffn, kda or dense "
+        "launch (with --verify: a verify launch) against SGLang's own functions on "
+        "the launch's values",
+    )
+    ap.add_argument(
         "--digest",
         type=str,
         default="",
-        help="record the launch's output digests in FILE.json, or compare with the "
-        "ones recorded there",
+        help="compare the launch's output digests with the ones recorded in "
+        "FILE.json (a launch that is not there fails)",
+    )
+    ap.add_argument(
+        "--record-digest",
+        action="store_true",
+        help="with --digest: record a launch that is not in the table yet",
     )
     ap.add_argument(
         "--ep",
@@ -3793,6 +4195,9 @@ def run_check(argv, rank, tp, group, device) -> int:
         (args.check_widths, check_widths),
         (args.check_entry, check_entry),
         (args.check_saturated, check_saturated),
+        (args.check_band, check_band),
+        (args.report_kda, report_kda),
+        (args.report_boundary, report_boundary),
         (args.compare_shuffled, compare_shuffled),
         (args.check_routing, check_routing),
         (args.check_dense, check_dense),
@@ -3801,6 +4206,7 @@ def run_check(argv, rank, tp, group, device) -> int:
         (args.check_embed, check_embed),
         (args.check_head, check_head),
         (args.check_state_bf16, check_state_bf16),
+        (args.chain, check_chain),
         (args.replays, check_replays),
         (args.verify, check_verify),
     ):
