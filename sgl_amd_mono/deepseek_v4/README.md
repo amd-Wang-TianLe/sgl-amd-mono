@@ -171,8 +171,10 @@ What is fail-stop, and not survived:
   runner's. It ends the server's start: inside such a set-up the other ranks are in its next collective, so the rank
   takes no vote there -- it would be another collective than theirs -- and its failure is raised as it is
   (`peer_setup.py`, `ExchangeFailed`). What a rank does by itself for those launches comes before the set-ups and is
-  voted there: the embedding's and the tail's launch built and compiled, the other launches' compile, the buffers and
-  weight copies, the Markov weights' layout. A handshake the peer buffer itself refuses is every rank's refusal;
+  voted there: the embedding's, the tail's and the FFN's launches built and compiled (the FFN's down launch on the
+  geometry its peer buffer will have, which the row class and the TP size give; its set-up holds the buffer to it), the
+  other launches' compile, the buffers and weight copies, the Markov weights' layout. A handshake the peer buffer
+  itself refuses is every rank's refusal;
 - at start-up, an exception inside the sampler's check of its launch against SGLang's block: the check's launches
   exchange between the ranks, so a rank cannot leave it for the others to agree on;
 - at start-up, the two reads the decision makes unguarded: the server's step (`verify_tokens`, read as `spec.py`

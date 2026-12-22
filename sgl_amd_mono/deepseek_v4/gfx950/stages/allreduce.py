@@ -223,6 +223,17 @@ def bind(c, sym, peers, rank, ep, half, sent_off, tp=8):
     return c
 
 
+def sentinel_layout(smax: int, tp: int, head: int = 0) -> tuple:
+    """``(half, sent_off, flags_offset)`` of a rank's peer buffer for up to ``smax`` rows
+    at ``tp`` ranks: a parity half's bytes, the sentinel regions' offset in a half, the
+    guard's flags' offset. The row class and the TP size give it, so a launch can be
+    built on it before any peer buffer is made (``SentinelPeers`` lays its buffer out
+    by it)."""
+    sent_off = -(-head // 256) * 256
+    half = -(-(sent_off + sent_bytes(smax, tp)) // 256) * 256
+    return half, sent_off, 2 * half
+
+
 class SentinelPeers:
     """Host side: one rank's peer buffer for the two-shot sentinel all-reduce of up to
     ``smax`` rows. Two parity halves, each ``[head bytes for the caller | the sentinel
@@ -247,9 +258,7 @@ class SentinelPeers:
 
         self.device = torch.device(device)
         self.rank, self.tp, self.smax, self.group = rank, tp, smax, group
-        self.sent_off = -(-head // 256) * 256
-        self.half = -(-(self.sent_off + sent_bytes(smax, tp)) // 256) * 256
-        self.flags_offset = 2 * self.half
+        self.half, self.sent_off, self.flags_offset = sentinel_layout(smax, tp, head)
         self.peer = PeerBuffer(
             2 * self.half + _guard.FLAG_BYTES, group, rank, tp, self.device
         )

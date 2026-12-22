@@ -289,6 +289,9 @@ class DraftStages:
             self.embed = EmbedLaunch(model, dev, ROWS)
             self.tail = DraftTail(ROWS, tp)
             self.precompile()
+            # the FFN's launches too, on the geometry its peer buffer will have (the row class and the TP size
+            # give it): its attach below makes that buffer and compiles nothing
+            self.ffn.precompile(tp)
             self._buffers(dev)
             local = [
                 self._stage(i, st, checked[i], mine, rank)
@@ -304,7 +307,8 @@ class DraftStages:
         # other in one order. No vote can be taken inside one -- the other ranks are in its next collective
         # --, so a rank's failure there is raised as it is and the server stops (peer_setup.exchanging); a
         # handshake the peer buffer itself refuses is refused on every rank together. The FFN's attach
-        # compiles its launches between its set-up and its barrier (they are built on the peers' geometry)
+        # compiles nothing (its launches were compiled above, before the vote): it makes the peer buffer and
+        # holds its geometry to the one the down launch was built on
         with exchanging("the draft embedding's peer set-up"):
             self.embed.exchange(rank, tp, group, deadline_s)
         with exchanging("the draft tail's peer set-up"):
@@ -401,7 +405,8 @@ class DraftStages:
         for k in self.bnd.kernels().values():
             compile_only(k)
         compile_only(self.tail.k)
-        # the embedding launch compiled itself where it was built; the t1 FFN compiles its launches in attach()
+        # the embedding launch compiled itself where it was built; the FFN compiles its own (its precompile,
+        # the build's next call: it takes the TP size)
 
     def resolve(self) -> None:
         """What the stages can decide at their first routed step alone, agreed by the ranks before any launch of

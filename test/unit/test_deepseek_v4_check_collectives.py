@@ -684,11 +684,15 @@ def _exchange():
     )
 
 
-def _draft_stage_module(monkeypatch, events, fails, refused=None):
+def _draft_stage_module(
+    monkeypatch, events, fails, refused=None, everywhere=False, differs=None
+):
     """``gfx950/t1/draft_stage.py`` by its file, with the kernels' modules it imports
     at its build stood in for: each records what a rank did (``events[rank]``), and
-    the step named by ``fails`` raises on rank 1. ``refused``: a peer set-up whose
-    handshake the peer buffer refuses, on both ranks (its own agreement)."""
+    the step named by ``fails`` raises on rank 1 (``everywhere``: on both ranks).
+    ``refused``: a peer set-up whose handshake the peer buffer refuses, on both ranks
+    (its own agreement). ``differs``: a peer set-up that finds its buffer laid out
+    otherwise than its launches were compiled for, on both ranks."""
     import importlib.util
     import sys
     import types
@@ -697,10 +701,11 @@ def _draft_stage_module(monkeypatch, events, fails, refused=None):
     import sgl_amd_mono
 
     def did(name):
-        """A rank's step ``name``: raises on rank 1 where the test fails it."""
+        """A rank's step ``name``: raises on rank 1 (``everywhere``: on each rank)
+        where the test fails it."""
         rank = GROUPS[-1].rank()
-        if fails == name and rank == 1:
-            raise RuntimeError(f"rank 1's {name} fails")
+        if fails == name and (everywhere or rank == 1):
+            raise RuntimeError(f"rank {rank}'s {name} fails")
         events[rank].append(name)
 
     def exchanged(name):
@@ -714,6 +719,11 @@ def _draft_stage_module(monkeypatch, events, fails, refused=None):
         _exchange()
         if refused == name:  # after the handshake's vote: every rank raises it
             raise PeerMemoryError("peer memory handshake failed on another rank")
+        if differs == name:  # what the t1 layer's attach raises, alike on every rank
+            raise RuntimeError(
+                "t1: the peer buffer's geometry (512, 0, 1024, 9) is not the one the "
+                "launches were compiled on, (256, 0, 512, 9)"
+            )
         events[rank].append(name)
 
     def step(name):
@@ -725,7 +735,13 @@ def _draft_stage_module(monkeypatch, events, fails, refused=None):
                 # a handle as the FFN's: the two launchers a stage's steps call
                 return NS(rug=(LAUNCHER, "the route's layout"), down=LAUNCHER)
 
-            return NS(plan="plan", prepare=prepare, attach=attach)
+            return NS(
+                plan="plan",
+                prepare=prepare,
+                attach=attach,
+                # (the FFN's: its launches compiled by the rank alone, before the vote)
+                precompile=lambda tp: did(f"{name}'s compile"),
+            )
 
         return make
 
@@ -818,6 +834,7 @@ LOCAL = [
     "the embedding",
     "the tail",
     "the launches' compile",
+    "the FFN's compile",
 ]
 EXCHANGES = ["the embedding's exchange", "the tail's exchange", "the FFN's attach"]
 
@@ -828,12 +845,14 @@ def stages(monkeypatch):
     draft's stages on a rank) with the step ``fails`` failing on rank 1."""
     from sgl_amd_mono.deepseek_v4 import layer_state as ls
 
-    def make(fails=None, refused=None):
+    def make(fails=None, refused=None, everywhere=False, differs=None):
         group = TwoRanks()
         GROUPS.append(group)
         monkeypatch.setattr(dist, "all_reduce", group.all_reduce)
         events = {0: [], 1: []}
-        ds = _draft_stage_module(monkeypatch, events, fails, refused)
+        ds = _draft_stage_module(
+            monkeypatch, events, fails, refused, everywhere, differs
+        )
 
         def blockers(stage, hf_config, tp):
             if fails == "a stage's code path" and group.rank() == 1:
@@ -947,6 +966,49 @@ def test_a_draft_stage_that_one_rank_cannot_build_stops_every_rank_before_an_exc
         assert said == f"rank 1's {fails} fails"
 
 
+def test_an_ffn_compile_that_fails_on_every_rank_stops_every_rank_before_an_exchange(
+    stages,
+):
+    """The FFN's launches are compiled by each rank alone, before the vote, as the
+    other launches are: where no rank can compile them (an AITER or a FlyDSL they do
+    not trace on), each rank fails with its own error, the ranks still vote, and no
+    rank enters a peer set-up."""
+    s = stages("the FFN's compile", everywhere=True)
+    built, failed = s.group.run({r: (lambda r=r: s.build(r)) for r in (0, 1)})
+    assert not built and sorted(failed) == [0, 1]
+    assert s.group.made == {0: VOTE, 1: VOTE}
+    assert not set(s.events[0] + s.events[1]) & set(EXCHANGES)
+    for r in (0, 1):
+        assert type(failed[r]) is RuntimeError
+        assert str(failed[r]) == f"rank {r}'s the FFN's compile fails"
+        # everything a rank does alone before it was done, the other compiles too
+        assert s.events[r] == LOCAL[:-1]
+    assert s.copies == {0: {}, 1: {}}
+
+
+def test_a_peer_buffer_laid_out_otherwise_than_the_ffn_was_compiled_for_is_raised(
+    stages,
+):
+    """The FFN's attach compiles nothing: it holds the peer buffer it made to the
+    geometry its down launch was built on. A buffer laid out otherwise is found
+    inside the set-up, by every rank alike, and is raised as a failure of the set-up
+    (``ExchangeFailed``), not voted on."""
+    from sgl_amd_mono.deepseek_v4.peer_setup import ExchangeFailed
+
+    s = stages(differs="the FFN's attach")
+    built, failed = s.group.run({r: (lambda r=r: s.build(r)) for r in (0, 1)})
+    assert not built and sorted(failed) == [0, 1]
+    for r in (0, 1):
+        assert isinstance(failed[r], ExchangeFailed)
+        assert isinstance(failed[r].__cause__, RuntimeError)
+        assert "the peer buffer's geometry" in str(failed[r])
+        assert "the server stops" in str(failed[r])
+        # the two set-ups before it and its own collective were made, and no vote after
+        assert s.group.made[r] == VOTE + [EXCHANGE] * 3
+        assert [e for e in s.events[r] if e in EXCHANGES] == EXCHANGES[:2]
+    assert s.copies == {0: {}, 1: {}}
+
+
 @pytest.mark.parametrize("fails", EXCHANGES)
 def test_a_rank_that_fails_inside_a_peer_set_up_is_raised_and_not_voted_on(
     stages, fails
@@ -1011,8 +1073,8 @@ def host(stages, monkeypatch):
 
     import sgl_amd_mono
 
-    def make(fails=None, refused=None):
-        s = stages(fails, refused)
+    def make(fails=None, refused=None, everywhere=False):
+        s = stages(fails, refused, everywhere)
         path = (
             Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/t1/draft_host.py"
         )
@@ -1060,16 +1122,19 @@ def test_two_healthy_ranks_build_the_draft_host(host):
 
 
 @pytest.mark.parametrize(
-    "fails", ["the embedding", "the tail", "the launches' compile"]
+    "fails",
+    ["the embedding", "the tail", "the launches' compile", "the FFN's compile"],
 )
-def test_a_launch_one_rank_cannot_compile_is_every_ranks_fallback_before_an_exchange(
-    host, fails
+@pytest.mark.parametrize("everywhere", [False, True])
+def test_a_launch_that_does_not_compile_is_every_ranks_fallback_before_an_exchange(
+    host, fails, everywhere
 ):
     """The embedding launch's compile (it is built, compiled and its output allocated
-    in one step of the rank's own), the tail's build, the other launches' compile: a
-    rank that fails there has exchanged nothing. Every rank refuses the draft's
-    stages -- the draft's own forward runs -- and no rank enters a peer set-up."""
-    s = host(fails)
+    in one step of the rank's own), the tail's build, the other launches' compile,
+    the FFN's launches' compile: a rank that fails there has exchanged nothing.
+    Whether one rank fails or every rank does, every rank refuses the draft's stages
+    -- the draft's own forward runs -- and no rank enters a peer set-up."""
+    s = host(fails, everywhere=everywhere)
     hosts, failed = _build(s)
     assert not hosts and sorted(failed) == [0, 1]
     assert s.group.made == {0: VOTE + VOTE, 1: VOTE + VOTE}
@@ -1080,6 +1145,10 @@ def test_a_launch_one_rank_cannot_compile_is_every_ranks_fallback_before_an_exch
             "the draft stages did not build on this or another rank ("
         )
     assert f"rank 1's {fails} fails" in str(failed[1])
+    # the other rank says its own failure where it failed too, and else that another
+    # rank did not build
+    theirs = f"rank 0's {fails} fails" in str(failed[0])
+    assert theirs == everywhere
     assert s.copies == {0: {}, 1: {}}
 
 

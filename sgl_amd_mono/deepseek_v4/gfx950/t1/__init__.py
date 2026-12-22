@@ -124,6 +124,7 @@ class T1Layer:
         self.route = "ffn_route" in key.stages
         self.reduce = "ffn_reduce" in key.stages
         self._ar = None  # the device's _ArState once attached
+        self._built_on = None  # the peer buffer's geometry ``precompile`` built on
         self._down2 = {}  # (post scale, ar geometry) -> the down launch
         self._rug = {}  # (hash, bias bf16) -> (router + ug launch, its mailbox layout)
         self._ug, self._down = self.ex.build(VARIANT, False)
@@ -251,10 +252,52 @@ class T1Layer:
             self._down2[k] = self.ex.build_down2(post_scale, geo, False, VARIANT == 15)
         return self._down2[k]
 
+    def _smax(self) -> int:
+        """The device's peer buffer's row class (up to 9 rows: 7 / 6; up to 16: 14)."""
+        return 9 if self.ex.ROWS <= 9 else 16
+
+    def _compile_routers(self) -> None:
+        """The router launches, compiled (the bias dtype is known at prepare: both are
+        built)."""
+        from sgl_amd_mono.common.precompile import compile_only
+
+        hr = bool(self.key.hash_route)
+        for bb in (False,) if hr else (False, True):
+            if (hr, bb) not in self._rug:
+                self._rug[hr, bb] = self._build_rug(hr, bb)
+            compile_only(self._rug[hr, bb][0])
+
+    def precompile(self, tp_size) -> None:
+        """With ``ffn_reduce``: every launch of the first step built and compiled by this
+        rank alone -- no collective, no peer buffer. The down + sum launch is built on the
+        geometry the device's peer buffer will have, which the row class and the TP size
+        give (``allreduce.sentinel_layout``); ``attach`` then makes the buffer, holds its
+        geometry to this one and compiles nothing. For a caller whose ranks vote on what
+        each did alone: called before that vote, a rank whose compile fails has exchanged
+        nothing."""
+        if not self.reduce:
+            return
+        if tp_size != 8:
+            raise NotImplementedError(f"t1: ffn_reduce is built for TP8, got {tp_size}")
+        from sgl_amd_mono.common.precompile import compile_only
+
+        from ..stages import allreduce as A
+
+        smax = self._smax()
+        geo = (*A.sentinel_layout(smax, tp_size), smax)
+        k = (SCALE if self.key.hash_route else None, geo)
+        if k not in self._down2:
+            self._down2[k] = self.ex.build_down2(k[0], geo, False, VARIANT == 15)
+        compile_only(self._down2[k])
+        self._compile_routers()
+        self._built_on = geo
+
     def attach(self, tp_rank, tp_size, group, device, deadline_s=20.0):
         """Once an object, in the same order on every rank (the glue's hook): with
         ``ffn_reduce``, the device's peer buffer (made by the first object, collective over
-        ``group``, a CPU / gloo group of the TP ranks) and the down + sum launch, compiled
+        ``group``, a CPU / gloo group of the TP ranks). After ``precompile`` nothing is
+        compiled here: the buffer's geometry is held to the one the launches were built
+        on. Without it the down + sum launch and the router launches are compiled here,
         before any rank's first launch waits on its peers."""
         if not self.reduce:
             return
@@ -263,25 +306,26 @@ class T1Layer:
         if tp_size != 8:
             raise NotImplementedError(f"t1: ffn_reduce is built for TP8, got {tp_size}")
         device = torch.device(device)
-        # one peer buffer + epoch a device and row class (up to 9 rows: 7 / 6; up to 16: 14)
-        smax = 9 if self.ex.ROWS <= 9 else 16
+        # one peer buffer + epoch a device and row class
+        smax = self._smax()
         st = _AR_STATE.get((device, smax))
         if st is None:
             st = _AR_STATE[device, smax] = _ArState(
                 device, tp_rank, tp_size, group, deadline_s, smax
             )
         self._ar = st
-        post_scale = SCALE if self.key.hash_route else None
-        from sgl_amd_mono.common.precompile import compile_only
+        if self._built_on is None:
+            from sgl_amd_mono.common.precompile import compile_only
 
-        # every launch of the first step compiled before any rank's down waits on a peer
-        # (the router launch's bias dtype is known at prepare: both are built)
-        compile_only(self._down_for(post_scale))
-        hr = bool(self.key.hash_route)
-        for bb in (False,) if hr else (False, True):
-            if (hr, bb) not in self._rug:
-                self._rug[hr, bb] = self._build_rug(hr, bb)
-            compile_only(self._rug[hr, bb][0])
+            # every launch of the first step compiled before any rank's down waits on a
+            # peer
+            compile_only(self._down_for(SCALE if self.key.hash_route else None))
+            self._compile_routers()
+        elif st.geometry != self._built_on:
+            raise RuntimeError(
+                f"t1: the peer buffer's geometry {st.geometry} is not the one the "
+                f"launches were compiled on, {self._built_on}"
+            )
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
