@@ -301,7 +301,7 @@ def _replayssm_spec() -> bool:
     is gfx950's, and ``_config_disable_reasons`` refuses that server there."""
     from sglang.srt.runtime_context import get_exec
 
-    return not GFX942 and bool(get_exec().mamba.enable_linear_replayssm_spec)
+    return admission.WIDE and bool(get_exec().mamba.enable_linear_replayssm_spec)
 
 
 # The narrow launches' server args (the wide launch does not need them)
