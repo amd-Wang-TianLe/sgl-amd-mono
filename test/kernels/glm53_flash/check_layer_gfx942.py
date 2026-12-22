@@ -17,7 +17,7 @@ rank order); the compiled launch must fit a resident workgroup (LDS, registers, 
 stack). ``--writes``: the launch changes exactly its valid rows' state;
 ``--compare-shuffled``: a dense launch on AITER-shuffled FP8 weights equals the
 row-major one bitwise; ``--check-routing``: the top-8 equals SGLang's router's and
-the route weights are within a bound of its, on keys that tie and on biases as a
+the route weights are its bits, on keys that tie and on biases as a
 checkpoint holds them; ``--check-dense``: the dense MLP's output
 against an f32 MLP on the launch's own FFN input; ``--check-embed``: the launch from
 the tokens equals the dense launch on the gathered embedding rows, and writes the
@@ -571,12 +571,13 @@ BIAS_RANGES = ((6.18, 6.56), (12.29, 12.67))
 # a bias rounded to bf16 must change one of a row's 8 experts in at least this share of
 # a bias_router's rows
 BF16_BIAS_SHARE = 0.15
-# the launch's route weights against SGLang's, both the 8 scores over their sum times
-# ROUTE_SCALE: the launch adds the 8 in pairs and multiplies by a reciprocal, AITER adds
-# them in turn and divides. In f32 roundings (2^-24 each): the sums 3 and 7, the
-# launch's reciprocal 2 and two products 2, AITER's quotient (a reciprocal and a product
-# at most) 3 and product 1
-ROUTE_WEIGHT_RTOL = 18 * 2.0**-24
+# The launch's route weights against SGLang's: no bound, the same bits. Both are the
+# same f32 operations in the same order on the 8 selected scores: their sum from 0 in
+# the order they were picked, ROUTE_SCALE over that sum (one correctly rounded
+# division), and each score times it. So with the same selected logits the weights are
+# the same bits. A selected logit that is not SGLang's bf16 value (its projection's
+# sum rounds to the other side) shows as a difference far above any rounding of these
+# operations, and is not one this check lets through either.
 # rows without a score (zero_score_router): the router's weight on its one column (a
 # row's logits are -256 x |its value there|: below -128 where the value is 0.5 or
 # more, and exp(128) is past the f32 range), and the draws
@@ -734,8 +735,8 @@ def key_order(x, w_r, bias, f32_logits=False, bf16_bias=False, by_id=False):
 
 def check_routing(args, rank, tp, group, device) -> bool:
     """FFN launches on three routers: the launch's top-8 (order included) equals
-    SGLang's router's on the launch's own FFN input and its route weights are within
-    ROUTE_WEIGHT_RTOL of SGLang's, every draw. The inputs tell SGLang's rule from the
+    SGLang's router's on the launch's own FFN input and its route weights are
+    SGLang's bits, every draw. The inputs tell SGLang's rule from the
     others (negative controls): on keys that tie (``tie_router``) lower-id ties and
     f32 logits pick other experts or another order; on biases as a checkpoint holds
     them (``bias_router``, one router a range of BIAS_RANGES) a bias rounded to bf16
@@ -782,15 +783,16 @@ def check_routing(args, rank, tp, group, device) -> bool:
             ids, ref_w = stock_topk(a, w_r, weights.bias)
             same = torch.equal(got, ids)
             off = (got_w - ref_w).abs()
-            near = bool((off <= ROUTE_WEIGHT_RTOL * ref_w.abs()).all())
+            bits = _same_bytes(got_w, ref_w)
             print(
                 f"rank {rank} {name} draw {draw}: top-8 == SGLang's router {same}, "
-                f"route weights within {ROUTE_WEIGHT_RTOL:.3g} of its {near} (largest "
-                f"{float((off / ref_w.abs().clamp_min(1e-30)).max()):.3g}, "
-                f"{int((got_w == ref_w).sum())}/{got_w.numel()} the same bits)",
+                f"route weights its bits {bits} ("
+                f"{int((got_w == ref_w).sum())}/{got_w.numel()} the same bits, the "
+                f"largest relative difference "
+                f"{float((off / ref_w.abs().clamp_min(1e-30)).max()):.3g})",
                 flush=True,
             )
-            ok = ok and same and near
+            ok = ok and same and bits
             for rule, *how in OTHER_RULES:
                 other = key_order(a, w_r, weights.bias, *how)
                 differ[rule][0] += int((got != other).any(-1).sum())
@@ -836,23 +838,23 @@ def check_routing(args, rank, tp, group, device) -> bool:
         sel, prob = moe_slots(rt, args.rows)
         got, got_w = sel[:, 1:], prob[:, 1:]
         ids, ref_w = stock_topk(a, w_r, weights.bias)
-        # the rows SGLang's router leaves without a weight: row 0 by the router's
-        # making, any other row whose value in that column has row 0's sign
+        # the rows SGLang's router leaves without a weight, read from its weights:
+        # row 0 by the router's making, and any other row whose value in that column
+        # has row 0's sign and is large enough for its logits to be below -87.34
         zero = (ref_w == 0).all(-1)
         same = torch.equal(got, ids) and torch.equal(a, first)
         finite = bool(torch.isfinite(got_w).all())
         zeros = finite and bool((got_w[zero] == 0).all())
-        off = (got_w - ref_w).abs()[~zero]
-        near = bool((off <= ROUTE_WEIGHT_RTOL * ref_w.abs()[~zero]).all())
+        bits = _same_bytes(got_w[~zero], ref_w[~zero])
         print(
             f"rank {rank} zero scores draw {draw}: {int(zero.sum())} of {args.rows} "
             f"rows have no score in SGLang's router (row 0 among them "
             f"{bool(zero[0])}); top-8 == SGLang's router {same}; the launch's route "
-            f"weights are finite {finite}, 0 on those rows {zeros}, within "
-            f"{ROUTE_WEIGHT_RTOL:.3g} of SGLang's on the other rows {near}",
+            f"weights are finite {finite}, 0 on those rows {zeros}, SGLang's bits on "
+            f"the other rows {bits}",
             flush=True,
         )
-        ok = ok and bool(zero[0]) and same and zeros and near
+        ok = ok and bool(zero[0]) and same and zeros and bits
     rt.close()
     return ok
 

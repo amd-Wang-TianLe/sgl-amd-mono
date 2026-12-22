@@ -11,7 +11,7 @@ input, on shuffled and row-major FP8 alike; the launch from the step's tokens eq
 the dense launch on the gathered embedding rows; a verify launch of 6 rows a request
 equals its draft tokens' decode launches bitwise; a launch on a bf16 recurrent state
 equals the f32 launch on the same values; the router's top-8 equals SGLang's router's
-and its route weights are within a bound of its, on keys that tie and on biases as a
+and its route weights are its bits, on keys that tie and on biases as a
 checkpoint holds them, where a bias rounded to bf16 picks other experts; the tail's
 logits match a torch tail and an f32 tail; the MoE is
 within a bound of an f32 MoE that quantizes its activations as the launch does (SGLang's
