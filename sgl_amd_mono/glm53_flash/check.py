@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted from sgl-project/sgl-amd-mono#268 at 53ef802e1f (Apache-2.0):
+# test/kernels/glm53_flash/check_layer.py (``moe_slots``)
 """SGLANG_AMD_MONO_CHECK=1 (eager only): each layer's launch also runs the normal
 layer on its input (layer 0: SGLang's embedding of the step's tokens), on the caches
 as they were, and checks the kernel's outputs against it: the written streams (the

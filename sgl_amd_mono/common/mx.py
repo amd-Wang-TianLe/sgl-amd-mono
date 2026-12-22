@@ -3,6 +3,8 @@
 # Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6, MIT License,
 # Copyright (C) 2026, Advanced Micro Devices, Inc.:
 # atom/mono/device/mx.py
+# Adapted from vllm-project/vllm#60731 at 5f0a1dd04d (Apache-2.0):
+# vllm/models/deepseek_v41/amd/mono/common/mx.py (the gfx942 value of ``FP8_MAX``)
 """FP8 / MX arithmetic shared by the mono kernels."""
 
 import flydsl.expr as fx
