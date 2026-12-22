@@ -40,6 +40,12 @@ ACT_BLOCK = 128
 # f32(1 / ACT_MAX); ACT_MAX is FNUZ's largest value
 ACT_MAX = 240.0
 ACT_FLOOR = 1e-10
+# a divisor above DIV_BIG has a reciprocal below the smallest normal f32, which the
+# reciprocal instruction returns as 0: the kernels' division scales such a divisor and
+# its dividend by DIV_DOWN first (powers of two: the quotient is the same). The mHC
+# gates' division gives 0 for such a divisor instead, as SGLang's mHC kernels do
+DIV_BIG = 2.0**126
+DIV_DOWN = 2.0**-32
 HC_MULT = 4
 HC_EPS = 1e-6
 HC_POST_MULT = 2.0

@@ -152,6 +152,8 @@ from .config import (
     ACT_BLOCK,
     ACT_FLOOR,
     ACT_MAX,
+    DIV_BIG,
+    DIV_DOWN,
     EPS,
     FP8_BLOCK,
     HC_EPS,
@@ -833,20 +835,41 @@ def build_flash_kernel(key: FlashBuild):
         def bf16_round(a):
             return fx.Float32(fx.Float32(a).to(fx.BFloat16))
 
-        def div(a, b):
-            # a / b rounded to nearest. ``div_rn`` is IEEE's quotient where b and its
-            # reciprocal are finite. Where b is +-inf the reciprocal is 0 and
-            # ``div_rn``'s correction is 0 x inf, a NaN, where the quotient is +-0:
-            # there a x 0 is the quotient. 1 + exp(-x) is +inf for x < -88.72, where
-            # SGLang's sigmoid is 0, its SiLU -0 and its KDA decay
-            # exp(lower_bound x 0) = 1. No divisor here is 0 or so small that its
-            # reciprocal overflows (a sum of at least 1 or HC_EPS, a scale with a
-            # floor), the cases where ``div_rn`` is a NaN as well.
-            r = _rcp(b)
+        def div(a, b, flushed=False):
+            # a / b rounded to nearest. ``div_rn`` is IEEE's quotient where the
+            # reciprocal it is given is a normal f32. The reciprocal instruction
+            # returns 0 for a divisor above 2^126 (the true reciprocal is below the
+            # smallest normal f32) as for +-inf: a finite divisor above 2^126 and its
+            # dividend are scaled by 2^-32 first, which keeps the quotient and makes
+            # the reciprocal normal (1 + exp(-x) exceeds 2^126 for x < -87.34; its
+            # dividends, 1, x and the KDA lower bound, stay normal times 2^-32).
+            # Where b is +-inf the reciprocal is still 0 and ``div_rn``'s correction
+            # is 0 x inf, a NaN, where the quotient is +-0: there a x 0 is the
+            # quotient. 1 + exp(-x) is +inf for x < -88.72, where SGLang's sigmoid is
+            # 0, its SiLU -0 and its KDA decay exp(lower_bound x 0) = 1. No divisor
+            # here is 0 or so small that its reciprocal overflows (a sum of at least 1
+            # or HC_EPS, a scale with a floor), the cases where ``div_rn`` is a NaN
+            # as well.
+            # ``flushed``, for a dividend of 1: the quotient as the next operation
+            # of a kernel that runs with f32 denormals flushed reads it, 0 where it
+            # is below the smallest normal f32. That is every divisor above 2^126
+            # (the quotient of the next f32 above 2^126 is already the largest
+            # subnormal), and a x 0 is selected on the divisor, not left to what
+            # the reciprocal instruction makes of it. SGLang's mHC gates are such
+            # quotients (AITER's mHC kernels flush f32 denormals on gfx942: their
+            # sigmoid is 0 where 1 + exp(-x) exceeds 2^126); its KDA gates are
+            # Triton kernels, which keep IEEE's quotient there.
+            big = fmath.absf(b) > DIV_BIG
+            if const_expr(flushed):
+                r = big.select(fx.Float32(0.0), _rcp(b))
+            else:
+                a = big.select(a * DIV_DOWN, a)
+                b = big.select(b * DIV_DOWN, b)
+                r = _rcp(b)
             return (r == 0.0).select(a * r, div_rn(a, b, r))
 
-        def sigmoid(a):
-            return div(fx.Float32(1.0), 1.0 + _exp(-a))
+        def sigmoid(a, flushed=False):
+            return div(fx.Float32(1.0), 1.0 + _exp(-a), flushed)
 
         def lds_ld(ptr, i):
             return fx.ptr_load(ptr + i)
@@ -1914,7 +1937,8 @@ def build_flash_kernel(key: FlashBuild):
             rinv = _rsq(lds_ld(sums, N_MIX) * (1.0 / (HC_MULT * HIDDEN)) + EPS)
             pre = [
                 sigmoid(
-                    lds_ld(sums, i) * rinv * lds_ld(sums, SCW) + lds_ld(sums, HBW + i)
+                    lds_ld(sums, i) * rinv * lds_ld(sums, SCW) + lds_ld(sums, HBW + i),
+                    flushed=True,
                 )
                 + HC_EPS
                 for i in range(HC_MULT)
@@ -2020,7 +2044,8 @@ def build_flash_kernel(key: FlashBuild):
                     post_v = (
                         sigmoid(
                             lds_ld(misc, HC_MULT + pi) * rinv * sc1
-                            + lds_ld(misc, HBW + HC_MULT + pi)
+                            + lds_ld(misc, HBW + HC_MULT + pi),
+                            flushed=True,
                         )
                         * HC_POST_MULT
                     )
