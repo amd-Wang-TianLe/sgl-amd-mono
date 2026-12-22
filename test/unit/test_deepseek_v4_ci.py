@@ -71,6 +71,7 @@ def _server_tests(checks) -> list:
 def test_the_entry_registers_the_serving_tests():
     entry = _entry()
     assert entry["e2e_tests"] == [SERVER_TESTS]
+    assert entry["server_tests_timeout"] == 3 * 3600  # three servers, each a load
     # ... and every test file it lists is in the tree
     assert all((ROOT / f).is_file() for f in entry["e2e_tests"] + entry["kernel_tests"])
 

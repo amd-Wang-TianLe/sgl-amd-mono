@@ -287,9 +287,10 @@ MODELS = {
         # the DSpark draft, as deepseek-ai/DeepSeek-V4-Pro-0813 does; where it does
         # not, SGLang refuses the first server as it reads its arguments.
         "e2e_tests": ["test/e2e/test_deepseek_v4_server.py"],
-        # about 3x a healthy run of the whole file from cold caches (39 minutes: the
-        # three servers' launches and their requests)
-        "server_tests_timeout": 120 * 60,
+        # A healthy run of the whole file from cold caches took 39 minutes (the three
+        # servers' launches and their requests); three hours leave room for three
+        # launches that load the checkpoint slowly
+        "server_tests_timeout": 180 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
         # decode steps of up to 8 rows
