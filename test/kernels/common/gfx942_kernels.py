@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted from vllm-project/vllm#60731 at 5f0a1dd04d (Apache-2.0):
+# tests/kernels/models/amd/test_dsv41_mono_gfx942.py (the ``_ld`` and ``_st``
+# accessors; the A and B input layout of the ``mfma_bf16`` test kernel)
 """Test kernels around the ``common.ops`` and ``common.mx`` helpers that stand in, on
 gfx942, for the gfx950 instructions it lacks: each stores what one helper returns for
 the inputs a thread loads, and nothing else.
