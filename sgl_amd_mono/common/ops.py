@@ -14,6 +14,8 @@
 # Adapted from vllm-project/vllm#60731 at 5f0a1dd04d (Apache-2.0):
 # vllm/models/deepseek_v41/amd/mono/common/gfx942.py (the gfx942 forms of
 # ``mfma_bf16``, ``pair_i64``, ``mfma_fp8`` and ``fp8_to_bf16x8``)
+# vllm/models/deepseek_v41/amd/mono/common/ops.py (the gfx942 branches of
+# ``xred`` and ``mfma_bf16``)
 """Device primitives of the mono kernels: wave ops, hardware math, packing and buffer access."""
 
 import flydsl.compiler as flyc
