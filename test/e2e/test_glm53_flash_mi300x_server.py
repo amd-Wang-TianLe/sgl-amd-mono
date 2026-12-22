@@ -773,28 +773,77 @@ class TestMonokernelHiddenStates(CustomTestCase):
 
 
 # ---------------------------------------------------------------- fail-stop
+# Rank 1 stalls at the first wait of a launch once that launch's width has run this
+# many times. A start runs far fewer of any launch (its warm-up request is 8 tokens
+# and a captured shape is called a few times, whatever a step launches), and the
+# test does not rest on that count: it waits for the server's ready line with no
+# fault yet, so the stall meets a step of the test's own request or fails the test
+FAULT_AFTER = 400
+# the request that meets the stall: a verify step gives a request ``VERIFY_ROWS``
+# tokens at most, so this many are more than ``FAULT_AFTER`` steps of its width
+FAULT_TOKENS = 4096
+# the server's line once its warm-up request is answered
+READY = "The server is fired up and ready to roll!"
+# a GPU fault's address, as ROCm prints it
+FAULT = re.compile(r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))")
+EARLY = (
+    "the injected stall met a launch before the server was ready: a start runs "
+    f"{FAULT_AFTER} launches of one width on this tree"
+)
+
+
+def _not_ready(process, logs, timeout=600) -> str:
+    """Why the fault server cannot take the test's request yet, or "": it has logged
+    ``READY`` and no fault."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        log = _text(logs)
+        if FAULT.search(log):
+            return EARLY
+        if READY in log:
+            return ""
+        if process.poll() is not None:
+            return "the server stopped before it was ready"
+        time.sleep(1)
+    return f"the server did not log its ready line in {timeout} s"
+
+
 class TestMonokernelFault(CustomTestCase):
     expect_server_exit = True
 
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
-        # once 20 steps of a width have run (the startup's are fewer), rank 1 stalls
-        # at the first wait of a launch; at the deadline (60 s, the recipe's for the
-        # launches that follow an SGLang layer: half this watchdog) it stops, and its
-        # peers stop on its flag
+        # once ``FAULT_AFTER`` steps of a width have run, rank 1 stalls at the first
+        # wait of a launch; at the deadline (60 s, the recipe's for the launches
+        # that follow an SGLang layer: half this watchdog) it stops, and its peers
+        # stop on its flag
+        self.assertGreater(FAULT_TOKENS, FAULT_AFTER * VERIFY_ROWS)
         logs = _logs()
-        process = _launch(
-            extra_env={
-                "SGLANG_AMD_MONO_FAULT_INJECT": "1:1:20",
-                # the crash dumps (each rank's VRAM, py-spy of each scheduler with
-                # no timeout, a 60 s wait) can outlast the wait for the stop below
-                "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
-                "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
-                "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
-            },
-            extra_args=["--watchdog-timeout", "120"],
-            log=logs,
-        )
         try:
+            process = _launch(
+                extra_env={
+                    "SGLANG_AMD_MONO_FAULT_INJECT": f"1:1:{FAULT_AFTER}",
+                    # the crash dumps (each rank's VRAM, py-spy of each scheduler
+                    # with no timeout, a 60 s wait) can outlast the wait for the
+                    # stop below
+                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+                    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+                },
+                extra_args=["--watchdog-timeout", "120"],
+                log=logs,
+            )
+        except Exception:
+            stalled = FAULT.search(_text(logs))
+            for f in logs:
+                f.close()
+            if stalled:
+                self.fail(EARLY)
+            raise
+        try:
+            # a stall inside the warm-up request would stop the server as well, with
+            # no step of a client's request failed
+            why = _not_ready(process, logs)
+            self.assertFalse(why, why)
             texts = []
             try:
                 r = requests.post(
@@ -802,7 +851,7 @@ class TestMonokernelFault(CustomTestCase):
                     json={
                         "text": ["Write a long essay about lighthouses."] * COVERED,
                         "sampling_params": {
-                            "max_new_tokens": 1024,
+                            "max_new_tokens": FAULT_TOKENS,
                             "temperature": 0,
                             "ignore_eos": True,
                         },
@@ -822,9 +871,7 @@ class TestMonokernelFault(CustomTestCase):
             # a launch never runs on after a failed wait: it stops with a store to
             # the null page, so the only faults are at address 0x0 (ROCm prints
             # "faulting addr: 0x0" or "on address (nil)")
-            faults = re.findall(
-                r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))", log
-            )
+            faults = FAULT.findall(log)
             self.assertTrue(faults, log[-2000:])
             self.assertEqual(set(faults) - {"0x0", "(nil)"}, set(), faults)
         finally:
