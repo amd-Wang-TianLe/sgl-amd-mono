@@ -163,6 +163,23 @@ def test_what_the_gfx942_launches_serve():
     assert A.GROUPED_FROM == 6 and A.EXPERT_PARALLEL and A.TP_MAX_ROWS == {}
 
 
+def test_the_moe_side_of_a_build_is_expert_parallel():
+    from sgl_amd_mono.glm53_flash.gfx942 import config
+
+    # a card's 72 whole routed experts at their full width and its quarter of the
+    # shared one; a head's state update over 4 CTAs
+    moe, moe_weights, split = A.moe_build(config, 4, 3)
+    assert moe == dict(inter=2048, shared_inter=512, experts=72)
+    assert moe_weights == (4, 3) and split == dict(kda_parts=4)
+    # the experts are checked as this card holds them: at the parallel context's TP
+    # size and rank
+    seen = SimpleNamespace(experts_reason=lambda layer, tp, rank: (layer, tp, rank))
+    rank3 = SimpleNamespace(tp_size=4, tp_rank=3)
+    assert A.experts_reason(seen, "layer", rank3) == ("layer", 4, 3)
+    # and the forward a server runs is this directory's mixed step
+    assert A.FORWARD == "forward"
+
+
 def test_the_served_arguments_are_accepted():
     assert A.config_reasons(_cfg942(), FLASH) == []
 

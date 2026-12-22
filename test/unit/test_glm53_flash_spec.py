@@ -123,6 +123,22 @@ def test_on_gfx950_the_spec_reads_gfx950_s_own_modules():
     assert widths == flash.ROWS + flash.wide.widths(flash.wide.SUPPORTED_L[0])
 
 
+def test_the_moe_side_of_a_gfx950_build_is_sliced_by_tp():
+    from sgl_amd_mono.glm53_flash.gfx950 import admission, config
+
+    # every routed and the shared expert at a quarter of their width at TP4
+    moe, moe_weights, split = admission.moe_build(config, 4, 3)
+    assert moe == dict(inter=512)
+    assert moe_weights == (512,) and split == {}
+    # every rank holds every expert: their check takes the layer alone and reads
+    # nothing of the parallel context
+    seen = SimpleNamespace(experts_reason=lambda layer: ("seen", layer))
+    nothing = SimpleNamespace()
+    assert admission.experts_reason(seen, "layer", nothing) == ("seen", "layer")
+    # and the forward a server runs is the spec's own
+    assert admission.FORWARD is None
+
+
 class _Logits:
     """A logits processor whose own logits are the rows' sums."""
 

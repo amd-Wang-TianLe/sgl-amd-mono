@@ -17,8 +17,8 @@ launch on gfx942: SGLang's own layer runs each of them between two launches, wit
 SGLang's own KV cache and index. So the launches read no MLA cache, and any
 ``--kv-cache-dtype`` SGLang serves is accepted.
 
-``spec.py`` reads the values below from its ISA's directory
-(``isa_module("admission")``); ``gfx950/admission.py`` states gfx950's.
+``spec.py`` reads the values below and the build's MoE side from its ISA's
+directory (``isa_module("admission")``); ``gfx950/admission.py`` states gfx950's.
 
 ``config_reasons`` is gfx942's part of the spec's ``config_disable_reasons``.
 SGLang collects every rank's reasons before a launch is built and refuses the
@@ -38,6 +38,8 @@ SGLANG_READS = {
         "speculative_algorithm",
         "speculative_num_draft_tokens",
     ),
+    # the parallel context's fields (``experts_reason``)
+    "srt/runtime_context.py": ('"tp_rank"', '"tp_size"'),
 }
 
 # an MTP verify request's rows (--speculative-num-draft-tokens): the launches are
@@ -67,6 +69,9 @@ LAUNCHED = ("dense", "kda")
 # the launches run with expert parallel across the TP group, which ``config_reasons``
 # requires of the server
 EXPERT_PARALLEL = True
+# the module of this directory whose ``Built`` is the forward a server runs: a mixed
+# step, SGLang's own layer where a layer has no launch
+FORWARD = "forward"
 # FP8 on gfx942: the type SGLang holds the weights in there, and the one the ISA's
 # FP8 instructions read and write. A byte stands for half its E4M3FN value, which
 # SGLang's doubled block scales make up for
@@ -122,3 +127,27 @@ def config_reasons(cfg, hf_config) -> list[str]:
             f"request ({SERVED})"
         )
     return reasons
+
+
+def experts_reason(weights, layer, parallel) -> str | None:
+    """Why the launches cannot read ``layer``'s experts, or None (``weights`` is this
+    directory's ``weights``, ``parallel`` SGLang's parallel context): those this card
+    holds under expert parallel."""
+    return weights.experts_reason(layer, parallel.tp_size, parallel.tp_rank)
+
+
+def moe_build(config, tp: int, rank: int) -> tuple[dict, tuple, dict]:
+    """The MoE side of a rank's build (``config`` is this directory's ``config``):
+    the launch key's fields, what ``weights.layer_weights`` takes for the experts,
+    and the key's KDA split."""
+    # expert parallel across the TP group: a card's whole routed experts (the
+    # global ids from rank * experts) and its TP slice of the shared one
+    moe = dict(
+        inter=config.GLOBAL_INTER,
+        shared_inter=config.GLOBAL_INTER // tp,
+        experts=config.N_EXPERTS // tp,
+    )
+    moe_weights = (tp, rank)
+    # a verify step's KDA state update, a head over ``KDA_PARTS`` CTAs
+    split = dict(kda_parts=config.KDA_PARTS)
+    return moe, moe_weights, split

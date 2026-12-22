@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""What the gfx950 launches of GLM-5.3-Flash serve: the values ``spec.py`` reads
-from its ISA's directory (``isa_module("admission")``), where another ISA's differ
-(``gfx942/admission.py``)."""
+"""What the gfx950 launches of GLM-5.3-Flash serve: the values and the build's MoE
+side that ``spec.py`` reads from its ISA's directory (``isa_module("admission")``),
+where another ISA's differ (``gfx942/admission.py``)."""
 
 from __future__ import annotations
 
@@ -20,3 +20,23 @@ TP_MAX_ROWS = {2: 4}
 LAUNCHED = ("dense", "kda", "dsa")
 # every expert is sliced by TP: the launches take no part in expert parallel
 EXPERT_PARALLEL = False
+# the forward a server runs is the spec's own (``spec._Built``): every layer a launch
+FORWARD = None
+
+
+def experts_reason(weights, layer, parallel) -> str | None:
+    """Why the launches cannot read ``layer``'s experts, or None (``weights`` is this
+    directory's ``weights``). Every rank holds every expert: nothing of ``parallel``
+    (SGLang's parallel context) is read."""
+    return weights.experts_reason(layer)
+
+
+def moe_build(config, tp: int, rank: int) -> tuple[dict, tuple, dict]:
+    """The MoE side of a rank's build (``config`` is this directory's ``config``):
+    the launch key's fields, what ``weights.layer_weights`` takes for the experts,
+    and the key's KDA split."""
+    # every routed and the shared expert sliced by TP
+    moe = dict(inter=config.GLOBAL_INTER // tp)
+    moe_weights = (moe["inter"],)
+    split = {}
+    return moe, moe_weights, split

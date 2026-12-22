@@ -446,10 +446,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             except ValueError as e:
                 reasons.append(f"layer {i}: {e}")
         else:
-            if GFX942:  # and the experts this card holds under expert parallel
-                why = weights.experts_reason(layer, tp, p.tp_rank)
-            else:
-                why = weights.experts_reason(layer)
+            # (under expert parallel, of the experts this card holds)
+            why = admission.experts_reason(weights, layer, p)
             if why is not None:
                 reasons.append(f"layer {i}: {why}")
         attn = layer.self_attn
@@ -905,23 +903,10 @@ def _build(model, hf_config, ctx) -> _Built:
     KPOOL, POOLS_PER_TASK = config.KPOOL, layout.POOLS_PER_TASK
     p = get_parallel()
     tp, rank = p.tp_size, p.tp_rank
-    if GFX942:
-        # expert parallel across the TP group: a card's whole routed experts (the
-        # global ids from rank * experts) and its TP slice of the shared one
-        moe = dict(
-            inter=config.GLOBAL_INTER,
-            shared_inter=config.GLOBAL_INTER // tp,
-            experts=config.N_EXPERTS // tp,
-        )
-        moe_weights = (tp, rank)
-        # a verify step's KDA state update, a head over ``KDA_PARTS`` CTAs
-        split = dict(kda_parts=config.KDA_PARTS)
-    else:
-        # every routed and the shared expert sliced by TP
-        moe = dict(inter=config.GLOBAL_INTER // tp)
-        moe_weights = (moe["inter"],)
-        split = {}
-
+    # the MoE side of this rank's build, as the ISA's directory states it: the launch
+    # key's fields, what ``layer_weights`` takes for the experts, and the key's KDA
+    # split
+    moe, moe_weights, split = admission.moe_build(config, tp, rank)
     device = model.model.layers[0].input_layernorm.weight.device
     copies = ctx.copies
     layers, weights = {}, {}
@@ -1075,8 +1060,9 @@ def _build(model, hf_config, ctx) -> _Built:
         for (rw, _), rt in runtimes.items():
             if rw == w:
                 rt.precompile()
-    # gfx942's forward runs SGLang's own layer where a layer has no launch
-    built = isa_module("forward").Built if GFX942 else _Built
+    # an ISA with a forward of its own (``admission.FORWARD``: SGLang's own layer
+    # where a layer has no launch) builds that one
+    built = isa_module(admission.FORWARD).Built if admission.FORWARD else _Built
     return built(model, layers, runtimes, heads, tp, device, verify, context_len - 1)
 
 
