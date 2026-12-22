@@ -653,7 +653,13 @@ class TestMonokernelFault(CustomTestCase):
         ):
             process = _launch(
                 ["--watchdog-timeout", "20"],
-                {"SGLANG_AMD_MONO_FAULT_INJECT": "1:1:5000"},
+                {
+                    "SGLANG_AMD_MONO_FAULT_INJECT": "1:1:5000",
+                    # the stop faults every rank's GPU on purpose: no core dump of
+                    # one (the rank's VRAM), which can hold the server up past the
+                    # wait for its stop below
+                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                },
                 (out, err),
             )
             try:

@@ -117,3 +117,10 @@ def test_the_job_names_no_server_that_is_already_up():
     ]
     assert named == []
     assert SERVER_URL in (ROOT / SERVER_TESTS).read_text()
+
+
+def test_the_fault_test_turns_gpu_core_dumps_off_itself():
+    """Its server stops by a fault on every rank's GPU, and a job's container does not
+    set the variable: the file names it (by its text; a run on a node is the proof)."""
+    text = (ROOT / SERVER_TESTS).read_text()
+    assert '"HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"' in text
