@@ -161,6 +161,9 @@ def test_what_the_gfx942_launches_serve():
     # the MoE is expert-major at both widths, under expert parallel, and no TP size
     # is held below the widest launch
     assert A.GROUPED_FROM == 6 and A.EXPERT_PARALLEL and A.TP_MAX_ROWS == {}
+    # no wide launch; the launch checks run on verify steps and are not judged
+    assert not A.WIDE and A.NO_WIDE == REPLAYSSM_SPEC
+    assert A.CHECK_VERIFY and not A.CHECK_JUDGED
 
 
 def test_the_moe_side_of_a_build_is_expert_parallel():

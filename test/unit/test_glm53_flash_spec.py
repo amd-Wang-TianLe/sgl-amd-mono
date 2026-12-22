@@ -113,6 +113,9 @@ def test_on_gfx950_the_spec_reads_gfx950_s_own_modules():
     assert flash.WIDTHS == (2, 4, 8, 12, 16) and flash.GROUPED_FROM == 9
     assert flash.ROWS == tuple(range(1, 17)) and flash.TP_SIZES == (2, 4, 8)
     assert flash.TP_MAX_ROWS == {2: 4}
+    # with the wide launch, and launch checks on decode steps that judge their values
+    own = isa_module("admission")
+    assert own.WIDE and not own.CHECK_VERIFY and own.CHECK_JUDGED
     # and what gfx942 serves instead is not this process's: every layer kind is a
     # launch, without expert parallel, the narrow launches for a bf16 or FP8 MLA
     # cache, and the wide launch's widths next to theirs

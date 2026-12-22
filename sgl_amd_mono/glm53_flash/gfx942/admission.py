@@ -72,6 +72,19 @@ EXPERT_PARALLEL = True
 # the module of this directory whose ``Built`` is the forward a server runs: a mixed
 # step, SGLang's own layer where a layer has no launch
 FORWARD = "forward"
+# the wide launch (``wide_spec``) is not built for this ISA; what the spec refuses
+# the server that asks for it with
+WIDE = False
+NO_WIDE = (
+    "--enable-linear-replayssm-spec: the wide launch (MTP verify on "
+    "SGLang's ReplaySSM ring) is built for gfx950 only; the gfx942 "
+    "launches verify on the verify scratch"
+)
+# the launch checks (``SGLANG_AMD_MONO_CHECK``) run on verify steps, the only steps
+# the launches serve. The spec's bounds (``spec.NUMERICS``) are gfx950's: the checks'
+# values are reported here, not judged
+CHECK_VERIFY = True
+CHECK_JUDGED = False
 # FP8 on gfx942: the type SGLang holds the weights in there, and the one the ISA's
 # FP8 instructions read and write. A byte stands for half its E4M3FN value, which
 # SGLang's doubled block scales make up for

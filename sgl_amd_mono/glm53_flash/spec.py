@@ -324,12 +324,8 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     )
 
     if cfg.enable_linear_replayssm_spec:
-        if GFX942:
-            return [
-                "--enable-linear-replayssm-spec: the wide launch (MTP verify on "
-                "SGLang's ReplaySSM ring) is built for gfx950 only; the gfx942 "
-                "launches verify on the verify scratch"
-            ]
+        if not admission.WIDE:
+            return [admission.NO_WIDE]
         return wide_spec.config_disable_reasons(cfg, hf_config)
     reasons = checkpoint_reasons(hf_config)
     reasons += [
@@ -536,9 +532,10 @@ class _Built:
         # a step's rows a request: the verify step's draft tokens with MTP, else 1
         self.verify, self.max_position = verify, max_position
         # the launch checks run SGLang's layer next to each launch: on decode steps,
-        # and on gfx942, whose launches serve verify steps only, on those
+        # and on verify steps where the ISA's launches serve those only
+        # (``admission.CHECK_VERIFY``)
         self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and (
-            verify == 1 or GFX942
+            verify == 1 or admission.CHECK_VERIFY
         )
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
@@ -1072,7 +1069,7 @@ SPEC = MonoSpec(
     # widths are gfx950's
     devices={
         ISA: DeviceLimits(
-            widths=ROWS if GFX942 else ROWS + wide.widths(wide.SUPPORTED_L[0]),
+            widths=ROWS + wide.widths(wide.SUPPORTED_L[0]) if admission.WIDE else ROWS,
             tp_sizes=TP_SIZES,
             resident_blocks=BLOCKS,
         )

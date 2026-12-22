@@ -22,6 +22,12 @@ LAUNCHED = ("dense", "kda", "dsa")
 EXPERT_PARALLEL = False
 # the forward a server runs is the spec's own (``spec._Built``): every layer a launch
 FORWARD = None
+# the wide launch (``wide_spec``) is built for this ISA
+WIDE = True
+# the launch checks (``SGLANG_AMD_MONO_CHECK``) run on decode steps only, and judge
+# their values against the spec's bounds (``spec.NUMERICS``)
+CHECK_VERIFY = False
+CHECK_JUDGED = True
 
 
 def experts_reason(weights, layer, parallel) -> str | None:

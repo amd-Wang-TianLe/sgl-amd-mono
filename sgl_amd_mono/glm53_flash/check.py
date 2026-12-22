@@ -45,7 +45,7 @@ import logging
 import torch
 import torch.nn.functional as F
 
-from sgl_amd_mono.glm53_flash import GFX942, isa_module
+from sgl_amd_mono.glm53_flash import isa_module
 
 logger = logging.getLogger(__name__)
 
@@ -560,7 +560,7 @@ def _report(what: str, values: dict) -> None:
         what,
         " ".join(f"{k}={v:.6g}" for k, v in values.items()),
     )
-    if GFX942:
+    if not isa_module("admission").CHECK_JUDGED:
         # the bounds are gfx950's: gfx942's values are reported, not judged
         return
     for name, bound in NUMERICS.bounds.items():
