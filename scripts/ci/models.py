@@ -534,6 +534,40 @@ MODELS = {
         "concurrency": [],
         "gate_concurrency": [],
     },
+    # The same package's gfx942 launches: MI300X at TP4, the Quark MXFP4 export,
+    # DSpark verify steps of 8 rows a request (one to four requests) and the DSpark
+    # draft's steps of 7.
+    "minimax_m31_mi300x": {
+        "name": "MiniMax-M3.1-Flash (MI300X)",
+        # the weekly run (Saturdays): its unit tests and, of its kernel tests, the
+        # card-less one of the checks' verdict rules (the on-card ones skip on the
+        # CI's MI355X nodes and are run by hand on MI300X)
+        "weekly": True,
+        "packages": ["minimax_m31"],
+        "archs": [
+            "MiniMaxM3SparseForConditionalGeneration",
+            "MiniMaxM3SparseForCausalLM",
+            "DSparkMiniMaxDraftModel",
+        ],
+        "tp": 4,
+        # the launches cover MI300X only; the CI nodes are MI355X
+        "gpus": ["mi300x"],
+        "paths": {},
+        "recipe": ("minimax_m31_mi300x_server", "ARGS"),
+        "kernel_tests": [
+            "test/kernels/test_minimax_m31_gfx942_judge.py",
+            "test/kernels/test_minimax_m31_gfx942_draft.py",
+            "test/kernels/test_minimax_m31_gfx942_four.py",
+            "test/kernels/test_minimax_m31_gfx942_launches.py",
+        ],
+        # InferenceX's recipe (test/e2e/minimax_m31_mi300x_server.py); run by hand on
+        # MI300X, as the kernel tests are
+        "e2e_tests": ["test/e2e/test_minimax_m31_mi300x_server.py"],
+        "microbench": [],
+        "evals": [],
+        "concurrency": [],
+        "gate_concurrency": [],
+    },
     "qwen35_a17b_fp8": {
         "name": "Qwen3.5-397B-A17B (FP8)",
         # the weekly run only (Saturdays), to keep the nightly's two nodes free
