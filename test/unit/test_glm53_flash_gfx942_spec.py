@@ -164,6 +164,8 @@ def test_what_the_gfx942_launches_serve():
     # no wide launch; the launch checks run on verify steps and are not judged
     assert not A.WIDE and A.NO_WIDE == REPLAYSSM_SPEC
     assert A.CHECK_VERIFY and not A.CHECK_JUDGED
+    # no MLA cache type among the server args the launches are held to
+    assert set(A.NARROW_ARGS) == {"enable_linear_replayssm", "enable_hisparse"}
 
 
 def test_the_moe_side_of_a_build_is_expert_parallel():

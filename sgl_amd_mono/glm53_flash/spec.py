@@ -304,18 +304,9 @@ def _replayssm_spec() -> bool:
     return admission.WIDE and bool(get_exec().mamba.enable_linear_replayssm_spec)
 
 
-# The narrow launches' server args (the wide launch does not need them)
-_NARROW_ARGS = {
-    "kv_cache_dtype": ("auto", "bfloat16", "fp8_e4m3"),
-    # the launch updates the KDA state in place; ReplaySSM defers it to a ring
-    "enable_linear_replayssm": (False,),
-    # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
-    "enable_hisparse": (False,),
-}
-if GFX942:
-    # no gfx942 launch reads the MLA cache (the sparse-attention layers run SGLang's
-    # own layer), so its dtype is SGLang's to choose
-    del _NARROW_ARGS["kv_cache_dtype"]
+# The narrow launches' server args (the wide launch does not need them), as the
+# ISA's directory states them
+_NARROW_ARGS = admission.NARROW_ARGS
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:

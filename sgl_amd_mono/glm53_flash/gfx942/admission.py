@@ -85,6 +85,15 @@ NO_WIDE = (
 # values are reported here, not judged
 CHECK_VERIFY = True
 CHECK_JUDGED = False
+# the launches' server args. No gfx942 launch reads the MLA cache (the sparse-attention
+# layers run SGLang's own layer), so its dtype is SGLang's to choose: --kv-cache-dtype
+# is not among them
+NARROW_ARGS = {
+    # the launch updates the KDA state in place; ReplaySSM defers it to a ring
+    "enable_linear_replayssm": (False,),
+    # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
+    "enable_hisparse": (False,),
+}
 # FP8 on gfx942: the type SGLang holds the weights in there, and the one the ISA's
 # FP8 instructions read and write. A byte stands for half its E4M3FN value, which
 # SGLang's doubled block scales make up for

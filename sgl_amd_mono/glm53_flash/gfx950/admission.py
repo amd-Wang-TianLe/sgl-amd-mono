@@ -28,6 +28,14 @@ WIDE = True
 # their values against the spec's bounds (``spec.NUMERICS``)
 CHECK_VERIFY = False
 CHECK_JUDGED = True
+# the narrow launches' server args (the wide launch does not need them)
+NARROW_ARGS = {
+    "kv_cache_dtype": ("auto", "bfloat16", "fp8_e4m3"),
+    # the launch updates the KDA state in place; ReplaySSM defers it to a ring
+    "enable_linear_replayssm": (False,),
+    # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
+    "enable_hisparse": (False,),
+}
 
 
 def experts_reason(weights, layer, parallel) -> str | None:

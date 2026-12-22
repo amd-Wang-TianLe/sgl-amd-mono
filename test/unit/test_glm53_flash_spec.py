@@ -116,6 +116,7 @@ def test_on_gfx950_the_spec_reads_gfx950_s_own_modules():
     # with the wide launch, and launch checks on decode steps that judge their values
     own = isa_module("admission")
     assert own.WIDE and not own.CHECK_VERIFY and own.CHECK_JUDGED
+    assert flash._NARROW_ARGS is own.NARROW_ARGS
     # and what gfx942 serves instead is not this process's: every layer kind is a
     # launch, without expert parallel, the narrow launches for a bf16 or FP8 MLA
     # cache, and the wide launch's widths next to theirs
