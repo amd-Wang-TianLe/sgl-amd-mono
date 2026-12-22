@@ -69,7 +69,6 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53_flash import (
-    GFX942,
     ISA,
     checkpoint_reasons,
     isa_module,
@@ -359,28 +358,9 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             "needs the index cache in AITER's preshuffled layout, which the kernels "
             "write; without AITER's preshuffle paged MQA, SGLang keeps it row-major"
         )
-    qc = getattr(hf_config, "quantization_config", None) or {}
-    quant = qc.get("quant_method")
-    block = qc.get("weight_block_size")
-    if GFX942:
-        # the checkpoint and the parallelism the gfx942 launches are built for
-        reasons += isa_module("admission").config_reasons(cfg, hf_config)
-    elif quant == "fp8" and (
-        block is None
-        or list(block) != [128, 128]
-        or qc.get("fmt", "e4m3") != "e4m3"
-        or qc.get("activation_scheme", "dynamic") != "dynamic"
-    ):
-        reasons.append(
-            f"needs a block-FP8 checkpoint with 128 x 128 E4M3 blocks and dynamic "
-            f"activations, got weight_block_size {block!r}, fmt {qc.get('fmt')!r}, "
-            f"activation_scheme {qc.get('activation_scheme')!r}"
-        )
-    elif quant not in ("quark", "fp8"):
-        reasons.append(
-            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention) or a "
-            f"block-FP8 one (128 x 128), got {quant!r}"
-        )
+    # the checkpoint (and, where the launches are built for one, the parallelism) the
+    # ISA's launches serve
+    reasons += admission.config_reasons(cfg, hf_config)
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
     return reasons

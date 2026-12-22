@@ -76,9 +76,9 @@ def test_on_gfx950_the_spec_reads_gfx950_s_own_modules():
     # and binds what it did
     import importlib
 
-    from sgl_amd_mono.glm53_flash import ISA, isa_module
+    from sgl_amd_mono.glm53_flash import GFX942, ISA, isa_module
 
-    assert ISA == flash.ISA == "gfx950" and not flash.GFX942
+    assert ISA == flash.ISA == "gfx950" and not GFX942
     read = {
         "config": ("HC_MULT", "HIDDEN", "GLOBAL_INTER", "KPOOL"),
         "layout": ("ROW_BT", "ROW_WORDS", "POOLS_PER_TASK"),

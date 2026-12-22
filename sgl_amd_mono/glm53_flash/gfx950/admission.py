@@ -38,6 +38,32 @@ NARROW_ARGS = {
 }
 
 
+def config_reasons(cfg, hf_config) -> list[str]:
+    """What gfx950 refuses of the checkpoint before the weights load, on top of the
+    spec's own checks: it serves the Quark checkpoint and the block-FP8 one."""
+    reasons = []
+    qc = getattr(hf_config, "quantization_config", None) or {}
+    quant = qc.get("quant_method")
+    block = qc.get("weight_block_size")
+    if quant == "fp8" and (
+        block is None
+        or list(block) != [128, 128]
+        or qc.get("fmt", "e4m3") != "e4m3"
+        or qc.get("activation_scheme", "dynamic") != "dynamic"
+    ):
+        reasons.append(
+            f"needs a block-FP8 checkpoint with 128 x 128 E4M3 blocks and dynamic "
+            f"activations, got weight_block_size {block!r}, fmt {qc.get('fmt')!r}, "
+            f"activation_scheme {qc.get('activation_scheme')!r}"
+        )
+    elif quant not in ("quark", "fp8"):
+        reasons.append(
+            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention) or a "
+            f"block-FP8 one (128 x 128), got {quant!r}"
+        )
+    return reasons
+
+
 def experts_reason(weights, layer, parallel) -> str | None:
     """Why the launches cannot read ``layer``'s experts, or None (``weights`` is this
     directory's ``weights``). Every rank holds every expert: nothing of ``parallel``
