@@ -772,10 +772,11 @@ class _Built:
     def _bind_dsa(L: _Layer, verify: int, kv_fp8: bool) -> None:
         from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
-        from sgl_amd_mono.glm53_flash.gfx950.runner import (
-            INDEX_BLOCK_POOLS,
-            FlashDsaCaches,
-        )
+        # (an ISA without a sparse-attention launch has neither name and never
+        # comes here)
+        runner = isa_module("runner")
+        INDEX_BLOCK_POOLS = runner.INDEX_BLOCK_POOLS
+        FlashDsaCaches = runner.FlashDsaCaches
 
         pool = get_token_to_kv_pool()
         kv = pool.get_key_buffer(L.i)
