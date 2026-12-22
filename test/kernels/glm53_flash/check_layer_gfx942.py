@@ -48,6 +48,16 @@ a NaN; ``--digest FILE``: records the digests of a
 launch's outputs and writes on fixed inputs, or compares them with the recorded ones
 (what a later version that keeps the arithmetic must reproduce).
 
+``--timeline N``: where a launch's time goes, stage by stage. A step of ``--layers``
+launches of one kind in the form a server builds (``--verify`` L rows a request,
+shuffled dense FP8, a failed wait stops the launch), each layer on its own random
+weights and state, is built with ``FlashBuild.timeline`` and replayed N times as a
+graph; after each replay the marks every CTA stored (``layout.TL_MARKS``) are read
+back and reduced (``timeline_gfx942.py``): a rank prints, a mark, when its first,
+median and last CTA took it, each stage's share of the launch's length and a CTA's
+own time between marks. ``--timeline-off``: the same step without the marks, for the
+launch's time alone (the two must agree: the marks cost a store a stage).
+
 ``--ep``: the MoE under expert parallel, as SGLang holds it on MI300X at ``--ep-size``
 = ``--tp-size``: a rank has its ``288 / tp`` whole routed experts (global ids
 ``rank * 288 / tp ..``, intermediate width 2048) and its TP slice of the shared expert
@@ -144,8 +154,13 @@ def moe_key(tp: int, rows: int) -> dict:
     )
 
 
+# added to every generator's seed: ``--timeline`` draws each layer of its step its own
+# weights and state with it (0: the draws every other check and the recorded outputs use)
+SEED_SHIFT = 0
+
+
 def _gen(seed: int, device) -> torch.Generator:
-    return torch.Generator(device=device).manual_seed(seed)
+    return torch.Generator(device=device).manual_seed(seed + SEED_SHIFT)
 
 
 def _fp8_experts(g, E: int, rank: int, tp: int, device):
@@ -322,6 +337,21 @@ def kda_weights(rank: int, tp: int, device):
         w_on=(1 + 0.1 * rnd(D)).float(),
         w_o=w_o[:, rank * P : (rank + 1) * P].contiguous(),
     )
+
+
+def pooled(ffn, pool: int, tp: int):
+    """``ffn`` with its routing kept to ``pool`` experts, the first ``pool`` / ranks
+    of every rank (``--pool``; 0: all 288): every other expert's bias is 4 lower,
+    below any key of the pool's (a sigmoid plus a bias within 0.1). The pool's keys
+    are untouched, so a row's 8 experts are its best 8 of the pool: a step of 6 rows
+    on a pool of 72 has about as many different experts as a served step has."""
+    from msgspec.structs import replace
+
+    if not pool:
+        return ffn
+    n = stand_in(0, tp)[1] if EP else tp
+    out = torch.arange(N_EXPERTS, device=ffn.bias.device) % (N_EXPERTS // n)
+    return replace(ffn, bias=ffn.bias - 4.0 * (out >= pool // n))
 
 
 def kda_state(rows: int, tp: int, device):
@@ -891,6 +921,309 @@ def check_replays(args, rank, tp, group, device) -> bool:
         )
     rt.close()
     return ok and not any(words) and agree
+
+
+def timeline_step(args, rank, tp, group, device, timeline: bool):
+    """A step of ``--layers`` launches of ``--kind`` on one runtime, in the form a
+    server builds them: ``--verify`` L rows a request (``kda``, ``dense``, ``embed``),
+    the dense FP8 in AITER's layout, a failed wait stops the launch; built with
+    ``FlashBuild.timeline`` (or without, for the launch's time alone). Each layer has
+    its own random weights and state (``--shared-weights``: one set for all of them),
+    so a replay reads every layer's weights from memory it has not touched since the
+    replay before. ``--twin``: every request of a verify step is the first one, rows
+    and state, so the step routes each request as the one-request step does (a row's
+    result does not depend on the other rows or on the width); ``--pool`` P: the
+    routing keeps to P experts (``pooled``). Returns (the runtime, the step
+    function)."""
+    global SEED_SHIFT
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import (
+        FlashHeadOp,
+        FlashLayerOp,
+        FlashRuntime,
+    )
+
+    kind, W, layers = args.kind, args.rows, args.layers
+    kda = kind in ("kda", "dense", "embed")
+    dense, head = kind in ("dense", "embed"), kind == "head"
+    moe = not dense and not head
+    L = max(args.verify, 1) if kda else 1
+    U = W // L
+    key = FlashBuild(
+        rows=W,
+        tp=tp,
+        launches_per_step=layers,
+        **(moe_key(tp, W) if moe else dict(inter=GLOBAL_INTER // tp)),
+        kda=kda,
+        dense=dense,
+        dense_shuffled=dense,
+        tokens=kind == "embed",
+        head=head,
+        verify=L,
+        expert_fp8=moe,
+        stop=not args.no_stop,
+        timeline=timeline,
+    )
+    rt = FlashRuntime(key, stand_in(rank, tp)[0] if moe else rank, group, device)
+    rt.set_deadline(args.deadline)
+    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    twin = args.twin and U > 1
+    x, res, post, comb = layer_inputs(L if twin else W, device)
+    if twin:  # every request the first one's rows
+        x, res, post, comb = (
+            t.repeat(U, *([1] * (t.dim() - 1))) for t in (x, res, post, comb)
+        )
+    if kind == "ffn":
+        x = x / tp  # the FFN launch takes this rank's unreduced attention share
+    ins = (x, res, post, comb)
+    # layer 0's input besides its tokens: every stream a copy of the embedding row
+    entry = (
+        torch.zeros_like(x),
+        torch.zeros_like(res),
+        torch.ones_like(post),
+        torch.zeros_like(comb),
+    )
+    launches, shared = [], None
+    for n in range(layers):
+        SEED_SHIFT = 0 if args.shared_weights else 100000 * (n + 1)
+        if shared is None or not args.shared_weights:
+            if head:
+                shared = (head_weights(rank, tp, device), None, None)
+            else:
+                shared = (
+                    dense_weights(rank, tp, device, True)
+                    if dense
+                    else pooled(ffn_weights(rank, tp, device), args.pool, tp),
+                    kda_weights(rank, tp, device) if kda else None,
+                    embedding(rank, tp, device)[0] if kind == "embed" else None,
+                )
+        ffn, attn, emb = shared
+        SEED_SHIFT = 100000 * (n + 1)  # a layer's state is its own either way
+        if head:
+            launches.append((FlashHeadOp(rt, ffn, n), {}))
+            continue
+        kw = {}
+        if kda:
+            state, idx = kda_state(1 if twin else U if L > 1 else W, tp, device)
+            if twin:  # every request's slot holds the first one's state
+                conv, rec = state.conv_state, state.rec_state
+                state = replace(
+                    state,
+                    conv_state=torch.cat(
+                        [conv[:1], conv[1:2].repeat(U, 1, 1), conv[2:]]
+                    ),
+                    rec_state=torch.cat(
+                        [rec[:1], rec[1:2].repeat(U, 1, 1, 1), rec[2:]]
+                    ),
+                )
+            if L > 1:
+                idx = torch.zeros(W, dtype=torch.int32, device=device)
+                idx[: U * L] = torch.arange(
+                    1, U + 1, dtype=torch.int32, device=device
+                ).repeat_interleave(L)
+                state = replace(
+                    state,
+                    inter_rec=torch.zeros(
+                        U + 1, L, H, D, D, dtype=torch.float32, device=device
+                    ),
+                    inter_conv=torch.zeros(
+                        U + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
+                    ),
+                )
+            kw = {"state": state, "state_idx": idx}
+        if kind == "embed":
+            kw["step"] = step_inputs(U * L, W, tp, device)
+            kw["state_idx"] = kw["state_idx"][: U * L].clone()
+        launches.append((FlashLayerOp(rt, ffn, n, kda=attn, embedding=emb), kw))
+    SEED_SHIFT = 0
+
+    def step():
+        h = ins
+        for op, kw in launches:
+            if kind == "embed":
+                out = op.launch(*entry, **kw)
+            elif kind in ("ffn", "head"):
+                out = op.launch(*ins, **kw)
+            else:
+                out = h = op.launch(*h, **kw)
+        rt.advance_step()
+        return out if isinstance(out, tuple) else (out,)
+
+    return rt, step
+
+
+def check_timeline(args, rank, tp, group, device) -> bool:
+    """``--timeline N``: a step of ``--layers`` launches (``timeline_step``) runs
+    eagerly, is captured as a graph and replayed N times after ``--warm`` replays.
+    After each replay this rank reads the marks its CTAs stored and, at the end,
+    prints the reduced table (``timeline_gfx942.reduce``) over the launches of every
+    layer but the step's first (the ranks start a replay within the barrier's skew of
+    each other, which the first launch's waits on its peers absorb), the first
+    layer's length apart, and the replay's time a launch; rank 0 then prints the
+    stage spans of every rank side by side. ``--timeline-off``: the step without the
+    marks, for the replay's time a launch alone. ``--timeline-out PREFIX`` saves the
+    marks (``PREFIX.rank<r>.pt``). The check passes when no error word is set and
+    every CTA took the launch's last mark, and its marks in the kernel's order, in
+    every launch."""
+    import statistics
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import timeline_gfx942 as tlx
+
+    from sgl_amd_mono.common.stamps import TL_POINTS
+    from sgl_amd_mono.glm53_flash.gfx942.layout import TL_MARKS
+    from sgl_amd_mono.glm53_flash.gfx942.tiles import BLOCKS
+
+    # this check comes first in the table of checks: say so, rather than run without
+    # what another flag asks for
+    others = (
+        "digest check_twice check_rows check_widths check_entry compare_shuffled "
+        "check_routing check_dense check_moe check_embed check_head check_state_bf16 "
+        "check_act check_saturated check_major time route "
+        "replays writes pad_rows step_rows"
+    ).split()
+    asked = ["--" + n.replace("_", "-") for n in others if getattr(args, n)]
+    if args.act_gain != 1.0:
+        asked.append("--act-gain")
+    if asked:
+        raise SystemExit(f"--timeline times a step and runs no other check: {asked}")
+    kda = args.kind in ("kda", "dense", "embed")
+    if args.verify > 1 and (not kda or args.rows % args.verify):
+        raise SystemExit(
+            "--timeline --verify L takes --kind kda, dense or embed and whole requests"
+        )
+    if args.twin and (args.kind not in ("kda", "dense") or args.verify < 2):
+        raise SystemExit("--twin takes --kind kda or dense and --verify L")
+    moe = args.kind in ("kda", "ffn")
+    if args.pool and (not moe or args.pool % tp or not 8 <= args.pool <= N_EXPERTS):
+        raise SystemExit("--pool P takes a MoE launch and tp | P, 8 <= P <= 288")
+    on = not args.timeline_off
+    layers, L = args.layers, max(args.verify, 1) if kda else 1
+    rt, step = timeline_step(args, rank, tp, group, device, on)
+
+    def marks():
+        """The last step's marks: int64 [layers, CTAs, TL_POINTS]."""
+        at, n = rt.sc["timeline"], layers * BLOCKS * TL_POINTS * 8
+        return rt.scratch[at : at + n].view(torch.int64).view(layers, BLOCKS, TL_POINTS)
+
+    out = step()  # eager first: each launch loads its code outside the capture
+    torch.cuda.synchronize()
+    fits = resident(rt, rank)  # the launch is compiled by now
+    finite = bool(torch.isfinite(out[0].float()).all())
+    dist.barrier(group=group)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    for _ in range(args.warm):
+        graph.replay()
+    torch.cuda.synchronize()
+    begin = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    ticks, per_launch = [], []
+    for _ in range(args.timeline):
+        dist.barrier(group=group)
+        begin.record()
+        graph.replay()
+        end.record()
+        torch.cuda.synchronize()
+        per_launch.append(begin.elapsed_time(end) * 1e3 / layers)
+        if on:
+            ticks.append(marks().cpu().clone())
+    words = _error_words(rt)
+    replay = statistics.median(per_launch)
+    what = (
+        f"{args.kind}, {args.rows} rows, verify {L}, tp {tp}"
+        f"{', expert parallel' if EP else ''}{', expert-major' if MAJOR else ''}, "
+        f"{layers} launches a step, "
+        f"{'one set of weights' if args.shared_weights else 'weights a layer'}"
+        f"{', every request the first' if args.twin else ''}"
+        f"{f', a pool of {args.pool} experts' if args.pool else ''}"
+    )
+    if moe:
+        # what the step's last launch routed, as its scratch holds it: how many
+        # experts a rank read (the launch's length follows the busiest rank's)
+        sel = moe_slots(rt, args.rows)[0][:, 1:].cpu()
+        ranks = stand_in(rank, tp)[1] if EP else tp
+        owner = sel // (N_EXPERTS // ranks)
+        per = [
+            (int((owner == r).sum()), len(set(sel[owner == r].tolist())))
+            for r in range(ranks)
+        ]
+        print(
+            f"rank {rank}: the step's last launch routed its {args.rows} rows to "
+            f"{len(set(sel.flatten().tolist()))} experts; (pairs, experts) a rank: "
+            f"{per}",
+            flush=True,
+        )
+    print(
+        f"rank {rank}: {what}: a replay took {replay:.1f} us a launch (median of "
+        f"{len(per_launch)}; fastest {min(per_launch):.1f}, slowest "
+        f"{max(per_launch):.1f}), marks {'on' if on else 'off'}; error words {words}; "
+        f"the eager step's output finite {finite}",
+        flush=True,
+    )
+    ok = fits and not any(words)
+    summary = dict(rank=rank, replay=replay, clean=not any(words))
+    if on:
+        ticks = torch.stack(ticks)  # [replays, layers, CTAs, TL_POINTS]
+        names = TL_MARKS
+        took_end = bool((ticks[..., names.index("end")] >= ticks[..., 0]).all())
+        # a decode launch of 2 rows or fewer runs o_proj inside its kda task
+        in_order = tlx.ordered(ticks, names) or (kda and L == 1 and args.rows <= 2)
+        ok = ok and took_end and in_order
+        body = ticks[:, 1:] if layers > 1 else ticks
+        rows = tlx.reduce(body, names)
+        ln = tlx.lengths(body, names)
+        first = tlx.lengths(ticks[:, :1], names)
+        # a rank's lines carry its number: four ranks write to one log
+        table = "\n".join(
+            f"rank {rank} | {line}" for line in tlx.table(rows).split("\n")
+        )
+        print(
+            f"rank {rank}: {ln.numel()} launches"
+            f"{' (every layer but the first of each replay)' if layers > 1 else ''}: "
+            f"first entry to last end, median {float(ln.median()):.1f} us (fastest "
+            f"{float(ln.min()):.1f}, slowest {float(ln.max()):.1f}); the step's first "
+            f"launch {float(first.median()):.1f} us; every CTA took the last mark "
+            f"{took_end}, its marks in order {in_order}\n{table}",
+            flush=True,
+        )
+        summary.update(spans=tlx.spans(rows), length=float(ln.median()))
+        if args.timeline_out:
+            os.makedirs(os.path.dirname(args.timeline_out) or ".", exist_ok=True)
+            torch.save(
+                dict(
+                    what=f"rank {rank}: {what}",
+                    marks=list(names),
+                    ticks=tlx.pack(ticks, names),
+                    replay_us_per_launch=per_launch,
+                ),
+                f"{args.timeline_out}.rank{rank}.pt",
+            )
+    got = [None] * tp
+    dist.all_gather_object(got, summary, group=group)
+    if rank == 0 and on:
+        names = [n for n in TL_MARKS if any(n in g["spans"] for g in got)]
+        lines = [
+            f"{'stage span, us':14s} " + " ".join(f"rank {g['rank']:<3d}" for g in got)
+        ]
+        for n in names:
+            lines.append(
+                f"{n:14s} "
+                + " ".join(f"{g['spans'].get(n) or float('nan'):8.1f}" for g in got)
+            )
+        lines.append(f"{'launch':14s} " + " ".join(f"{g['length']:8.1f}" for g in got))
+        lines.append(
+            f"{'replay/launch':14s} " + " ".join(f"{g['replay']:8.1f}" for g in got)
+        )
+        print("\n".join(lines), flush=True)
+    del graph
+    dist.barrier(group=group)
+    rt.close()
+    return ok and all(g["clean"] for g in got)
 
 
 def _dequant(w, s, shuffled: bool) -> torch.Tensor:
@@ -3368,7 +3701,59 @@ def run_check(argv, rank, tp, group, device) -> int:
         help="with --check-rows or --check-widths on a MoE launch: steer the rows to "
         "this routing of --check-major (same, one_rank, pairs, pool, disjoint, ..)",
     )
+    ap.add_argument(
+        "--timeline",
+        type=int,
+        default=0,
+        help="graph replays of a step of --layers launches built with the stage marks",
+    )
+    ap.add_argument(
+        "--timeline-off",
+        action="store_true",
+        help="with --timeline: the same step without the marks (its time alone)",
+    )
+    ap.add_argument(
+        "--timeline-out",
+        type=str,
+        default="",
+        help="with --timeline: save the marks to PREFIX.rank<r>.pt",
+    )
+    ap.add_argument("--warm", type=int, default=10, help="--timeline: replays before")
+    ap.add_argument(
+        "--shared-weights",
+        action="store_true",
+        help="--timeline: every layer of the step on one set of weights",
+    )
+    ap.add_argument(
+        "--no-stop",
+        action="store_true",
+        help="--timeline: a failed wait keeps the launch running (the other checks' form)",
+    )
+    ap.add_argument(
+        "--twin",
+        action="store_true",
+        help="--timeline --verify L: every request of the step is the first one "
+        "(rows and state): the experts of the one-request step at any width",
+    )
+    ap.add_argument(
+        "--pool",
+        type=int,
+        default=0,
+        help="--timeline on a MoE launch: the routing keeps to this many experts",
+    )
     args = ap.parse_args(argv)
+    if not args.timeline and (
+        args.timeline_off
+        or args.timeline_out
+        or args.shared_weights
+        or args.no_stop
+        or args.twin
+        or args.pool
+    ):
+        raise SystemExit(
+            "--timeline-off, --timeline-out, --shared-weights, --no-stop, --twin and "
+            "--pool go with --timeline N"
+        )
     args.fp8_experts = True  # the only experts gfx942 serves
     EP, EP_LOCAL, MAJOR = args.ep, args.ep_local, args.expert_major
     assert not (EP and EP_LOCAL)
@@ -3380,6 +3765,7 @@ def run_check(argv, rank, tp, group, device) -> int:
             "one process runs the expert-parallel MoE alone: --kind ffn --ep"
         )
     for flag, check in (
+        (args.timeline, check_timeline),
         (args.check_major, check_major),
         (args.digest, check_digest),
         (args.check_twice, check_twice),

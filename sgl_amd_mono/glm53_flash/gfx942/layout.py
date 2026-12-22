@@ -45,9 +45,11 @@ LDS_WORDS = LDS_BYTES // 4
 # register file holds 512. Past it the 256 workgroups are not all resident, and the
 # launch's waits never end.
 REGISTERS = 256
-# LDS words of bf16 rows a projection task stages at once (32 KB): a task whose rows
-# take more runs them in groups, its weights kept in registers between the groups
-STAGE_WORDS = 8192
+# LDS words of bf16 rows a projection task stages at once (48 KB: the 6 rows of a
+# one-request step's layer input; the launch's other regions take under 16 KB at
+# every width): a task whose rows take more runs them in groups, its weights kept in
+# registers between the groups
+STAGE_WORDS = 12288
 # why a MoE key without expert parallel, a key of the expert-major MoE without it and
 # a sparse-attention key are refused
 NO_TP_MOE = (
@@ -115,6 +117,49 @@ STEP_TAB = (
 # the step-input table's int32 entries (the rest are pointers)
 STEP_COUNTS = frozenset(
     name for name in STEP_TAB if name.endswith(("_words", "_lo", "_hi", "_rows"))
+)
+
+# The marks of a timeline build (``FlashBuild.timeline``), in the order a CTA takes
+# them: a mark's index is its word in the CTA's row. A stage's mark is taken by every
+# CTA as it leaves the stage (at once by one without a task there); an ``_in`` mark by
+# a CTA with a task there, once the task's inputs arrived (its first wait is over);
+# ``inproj_mid``: a CTA's first projection task is done; ``kda_upd``: a KDA task's
+# state updates are; ``down`` / ``reduce_in`` / ``reduce``: a CTA's FFN output tile is
+# computed, the ranks' partials of it arrived, their sum is stored.
+TL_MARKS = (
+    "entry",
+    "epoch",
+    "aseam_in",
+    "aseam",
+    "agate",
+    "inproj_in",
+    "inproj_mid",
+    "inproj",
+    "fgb_in",
+    "fgb",
+    "kda_in",
+    "kda_upd",
+    "kda",
+    "oproj_in",
+    "oproj",
+    "seam_in",
+    "seam",
+    "gate",
+    "router_in",
+    "router",
+    "route",
+    "ug",
+    "midq",
+    "dug_in",
+    "dug",
+    "down",
+    "reduce_in",
+    "reduce",
+    "hpost",
+    "lmhead_in",
+    "lmhead",
+    "gather_in",
+    "end",
 )
 
 # a box: each consumer CTA's own 128-byte lines, a word a producer in a line's first

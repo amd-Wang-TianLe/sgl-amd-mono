@@ -55,7 +55,9 @@ quantization point of the result:
 
 A stage whose bf16 input rows do not fit the 64 KB of LDS next to the launch's other
 regions stages them ``layout.staged_rows`` at a time and keeps its weights in
-registers between the groups; a row's sums do not depend on its group.
+registers between the groups; a row's sums do not depend on its group, nor on the
+order a task takes the groups in (a CTA's next task on the same rows starts with the
+group the last one left staged).
 
 With ``FlashBuild.experts`` the MoE runs under expert parallel, as SGLang serves the
 model on MI300X (``--ep-size`` = ``--tp-size``): a rank holds ``experts`` whole routed
@@ -144,6 +146,7 @@ from sgl_amd_mono.common.ops import (
 )
 from sgl_amd_mono.common.ops import xred as _xred
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.stamps import TL_POINTS, stamp
 
 from .config import (
     ACT_BLOCK,
@@ -194,6 +197,7 @@ from .layout import (
     ROW_WORDS,
     STEP_COUNTS,
     STEP_TAB,
+    TL_MARKS,
     XQ_BLOCKS,
     box_lines,
     check_descriptor,
@@ -426,6 +430,10 @@ class FlashBuild(msgspec.Struct, frozen=True):
     # the shared expert's intermediate width on this rank (always a TP slice);
     # 0: ``inter``
     shared_inter: int = 0
+    # a test hook (SGLANG_AMD_MONO_TIMELINE; serving never sets it): thread 0 of each
+    # CTA stores the 100 MHz clock at its stage marks (``layout.TL_MARKS``) into the
+    # scratch region ``timeline``, int64 [launches a step, CTAs, ``stamps.TL_POINTS``]
+    timeline: bool = False
 
 
 def build_flash_kernel(key: FlashBuild):
@@ -473,6 +481,8 @@ def build_flash_kernel(key: FlashBuild):
     P, H, IN_ROWS = SH.kda_proj, SH.kda_heads, SH.kda_in_rows
     DENSE_SH = key.dense_shuffled
     EXPERT_FP8 = key.expert_fp8
+    TIMELINE = key.timeline
+    assert len(TL_MARKS) <= TL_POINTS
     assert not EXPERT_FP8 or not (dense or head)
     assert EXPERT_FP8 or dense or head, (
         "gfx942: the MoE launch reads block-FP8 experts only (MXFP4 experts need "
@@ -493,7 +503,9 @@ def build_flash_kernel(key: FlashBuild):
     assert not GROUPED or EP_MOE, NO_GROUPED
     assert W <= guard.FLAG_WORDS
     if head:
-        name = kernel_symbol("glm53_flash_tail", s=S, tp=W)
+        name = kernel_symbol(
+            "glm53_flash_tail", s=S, tp=W, **({"t": 1} if TIMELINE else {})
+        )
     else:
         extra = {
             k: 1
@@ -510,6 +522,8 @@ def build_flash_kernel(key: FlashBuild):
             extra["v"] = VL
         if EP_MOE:
             extra["x"] = N_LOCAL
+        if TIMELINE:
+            extra["t"] = 1
         name = kernel_symbol(
             "glm53_flash_layer",
             s=S,
@@ -532,6 +546,10 @@ def build_flash_kernel(key: FlashBuild):
     SC, SY = layout(
         S, W, expert_inter, kda, dsa, max_pools, dense, head, tokens, GROUPED, *EP_ARGS
     )
+    if TIMELINE:
+        # past the mailboxes: a row of marks a (launch of the step, CTA)
+        SC["timeline"] = SC["_bytes"]
+        SC["_bytes"] += launches_per_step * G * TL_POINTS * 8
     # producers of each box: the gates' rows and the kda heads
     BOXES = {"box_a_in": S, "box_a": S, "box_o_in": S * H}
     assert not kda or S * H % BOX_WORDS == 0
@@ -677,6 +695,19 @@ def build_flash_kernel(key: FlashBuild):
         outs = xs + OUT_OFF
         v4f = fx.Vector.make_type(4, fx.Float32)
 
+        def mark(point):
+            """A timeline build: thread 0 stores the clock at mark ``point``
+            (``layout.TL_MARKS``) of this CTA's row of this launch. The row's address
+            is rebuilt from the kernarg segment at every mark: no register holds it
+            between the stages."""
+            if const_expr(TIMELINE):
+                a = ka("scratch", "layer")
+                row = fx.Int64(a.layer) * fx.Int64(G) + fx.Int64(bid)
+                at = fx.Int64(SC["timeline"]) + row * fx.Int64(TL_POINTS * 8)
+                stamp({"tl": a.scratch + at, "tid": tid}, TL_MARKS.index(point))
+
+        mark("entry")
+
         # this launch's epoch: every mailbox tag must equal it. ``step`` is the
         # guard block, whose word 0 the host bumps once a decode step; ``layer``
         # makes the tag unique per layer within the step.
@@ -794,6 +825,10 @@ def build_flash_kernel(key: FlashBuild):
             return fx.ptr_load(ptr + i)
 
         def lds_st(ptr, i, v):
+            # a store on the X pointer: the rows a task left staged there are no
+            # longer what the area holds (``x_held``, kept while the kernel is built)
+            if const_expr(ptr is xs):
+                x_staged()
             fx.ptr_store(v, ptr + i)
 
         def bf16_pair(a, b):
@@ -1189,7 +1224,19 @@ def build_flash_kernel(key: FlashBuild):
                 again.append((fmt, wv, coef, bw))
             return again
 
-        def run_row_groups(per, stage, make_unit, cpw, batch, pre, emit, R=1):
+        # What the X staging area holds while the kernel is built: the rows a
+        # ``run_row_groups`` task staged last, (its ``stage``, ``per``, (first, count));
+        # None once anything else stored there: a helper that stages rows, or
+        # ``lds_st`` on the X pointer. A task that reuses the staged rows instead of
+        # staging them (k > 0 below) rests on this, and checks it.
+        x_held = [None]
+
+        def x_staged():
+            """Every helper that stages rows into the X area calls this first, and so
+            does ``lds_st`` for a store on the X pointer."""
+            x_held[0] = None
+
+        def run_row_groups(per, stage, make_unit, cpw, batch, pre, emit, R=1, k=0):
             """One projection task on every row, ``per`` rows at a time (what the LDS
             holds of their bf16 input: ``layout.staged_rows``). ``stage(first,
             count)`` puts rows first .. first + count - 1 at the B columns 0 .. of
@@ -1201,12 +1248,36 @@ def build_flash_kernel(key: FlashBuild):
             groups. A group's rows overwrite the previous group's once every wave has
             stored its sums (``reduce_rows``' barrier); a later group of fewer rows
             leaves the previous group's in its last columns, whose sums are dropped.
-            A row's sums are the same MFMAs on the same words whatever its group."""
+            A row's sums are the same MFMAs on the same words whatever its group.
+
+            ``k``: the task's ordinal among the tasks its CTA runs back to back on
+            the same rows (a projection's second task, the tail's tiles). An odd one
+            takes the groups from the last to the first, so every task after the
+            CTA's first starts with the group the task before it left staged, and
+            does not stage it again: nothing else writes these LDS words between the
+            two, and a row's sums do not depend on the order of the groups.
+
+            That premise is checked when the kernel is built, as far as the record
+            (``x_held``) goes: a task with k > 0 must find that the task before it, of
+            the same stage, staged exactly the group it starts with, and that since
+            then no helper staged anything and nothing was stored with ``lds_st`` on
+            the X pointer. A store through a pointer derived from it, or with
+            ``fx.ptr_store`` itself, is not seen by this check: do not add one between
+            two tasks."""
             units = []
             groups = row_groups(S, per)
+            if const_expr(k % 2):
+                groups = groups[::-1]
+            if const_expr(k > 0):
+                assert x_held[0] == (stage.__code__, per, groups[0]), (
+                    "run_row_groups: task %d reuses rows %s, the X area holds %s"
+                    % (k, groups[0], x_held[0] and x_held[0][1:])
+                )
             for gi in range_constexpr(len(groups)):
                 first, count = groups[gi]
-                stage(first, count)
+                if const_expr(k == 0 or gi > 0):
+                    stage(first, count)
+                    x_held[0] = (stage.__code__, per, (first, count))
                 gpu.barrier()
                 if const_expr(gi == 0):
                     acc = run_units(make_unit, cpw, batch, pre, units)
@@ -1263,6 +1334,7 @@ def build_flash_kernel(key: FlashBuild):
             """Poll the gate's packed FP8 activation + block scales of ``samples``
             into LDS, ``chunk`` samples a poll (all at once by default): a chunk's
             values are stored before the next is loaded, so few stay live."""
+            x_staged()
             nxw = HIDDEN // 4 // THREADS
             nscale = XQ_BLOCKS
             step = len(samples) if chunk is None else chunk
@@ -1371,6 +1443,7 @@ def build_flash_kernel(key: FlashBuild):
             """Push BF16 partials to every peer, then sum them in rank order. The
             thread's indices are its own (``fresh_i32``): at the launch's end, none is
             kept live from the attention push's."""
+            mark("down")
             tid_ = fresh_i32(tid)
             region_base = fx.Int64(SY[region]) + fx.Int64(peer_slot) * fx.Int64(
                 SY["_part_stride"]
@@ -1408,6 +1481,7 @@ def build_flash_kernel(key: FlashBuild):
                         for src in range(W)
                     ]
                     got = poll(specs, "one-as")
+                    mark("reduce_in")
                     parts = [bf2_f32(v[0]) for v in got]
                 t0 = fx.Float32(0.0)
                 t1 = fx.Float32(0.0)
@@ -1415,6 +1489,7 @@ def build_flash_kernel(key: FlashBuild):
                     t0 = t0 + parts[src][0]
                     t1 = t1 + parts[src][1]
                 out_fn(s, row, t0, t1)
+            mark("reduce")
 
         def start(name):
             return (bid + (G - base[name])) & (G - 1)
@@ -1659,6 +1734,7 @@ def build_flash_kernel(key: FlashBuild):
                             v0, v1 = bf16_round(v0), bf16_round(v1)
                         lds_st(xs, XA + s * ROW_TILE + c, v0)
                         lds_st(xs, XA + s * ROW_TILE + c + 1, v1)
+                mark("aseam_in" if mode == "attn" else "seam_in")
                 for i in range_constexpr(len(hf_q)):
                     hrow = hf_q[i] // (ROW_TILE // 4)
                     fx.ptr_store(
@@ -1975,6 +2051,7 @@ def build_flash_kernel(key: FlashBuild):
             mailbox ``box`` into LDS words ``(n - first) * K / 2 ..``, the B operand
             layout of ``unit_rm``; at most ``STAGE_GROUP`` loads a thread are held at
             once."""
+            x_staged()
             nq = count * K // 4
             q0 = first * K // 4
             full = nq // THREADS
@@ -1998,6 +2075,7 @@ def build_flash_kernel(key: FlashBuild):
         def stage_plain(base, K, first=0, count=S):
             """``stage_rows`` for a mailbox of plain words (packed bf16 pairs) its box
             releases: one read, 16 bytes a load."""
+            x_staged()
             nl = count * K // 8 // THREADS
             assert nl * THREADS * 8 == count * K
             r = _rsrc(base)
@@ -2059,7 +2137,6 @@ def build_flash_kernel(key: FlashBuild):
 
         # rows of the attention input a projection task stages at once
         IN_PER = staged_rows(S, HIDDEN)
-        IN_ONCE = IN_PER >= S
 
         def run_inproj():
             r_w = _rsrc(w_in)
@@ -2084,12 +2161,14 @@ def build_flash_kernel(key: FlashBuild):
                 row0 = row0_of(t)
                 if const_expr(k == 0):
                     wait_ready("box_a_in")
+                    mark("inproj_in")
 
                 def stage(first, count):
-                    # every row at once: the CTA's first task stages them, a later
-                    # task reuses them; in groups: each task stages its groups
-                    if const_expr(k == 0 or not IN_ONCE):
-                        stage_plain(mb("a_in"), HIDDEN, first, count)
+                    # the CTA's first task stages every group; a later task finds
+                    # the group it starts with staged (``run_row_groups``): between
+                    # this task's last group and the next task nothing may store
+                    # into the X area (now: a barrier, a mark, the next units' loads)
+                    stage_plain(mb("a_in"), HIDDEN, first, count)
 
                 def emit(rl, n, v):
                     row = row0 + rl
@@ -2104,8 +2183,11 @@ def build_flash_kernel(key: FlashBuild):
                     IN_AHEAD,
                     pre,
                     emit,
+                    k=k,
                 )
                 gpu.barrier()
+                if const_expr(k == 0):
+                    mark("inproj_mid")
                 if const_expr(k + 1 < IN_ROUNDS):
                     if t + IN_G < N_IN:
                         nxt = list(early) + ahead_of(t + IN_G, len(early))
@@ -2143,6 +2225,7 @@ def build_flash_kernel(key: FlashBuild):
                         v0, v1 = get2_many([(mb("proj"), n * IN_ROWS + src + 2 * w)])[0]
                         lds_st(xs, n * (KD // 2) + w, bf16_pair(v0, v1))
                 gpu.barrier()
+                mark("fgb_in")
                 acc = mma_units([fx.Float32(0.0) for _ in range(4)], units)
                 # C[r][n] sits in lane n + 16 (r // 4), element r % 4
                 if lane % 16 < S:
@@ -2254,6 +2337,7 @@ def build_flash_kernel(key: FlashBuild):
                             (mb("proj"), row * IN_ROWS + 3 * P + h),
                         ]
                     got = getf_many(specs)
+                    mark("kda_in")
                     # row j's q, k, v, gates, o, decay at LDS words j * VB ..,
                     # its beta and q, k sums of squares at misc 3 j ..
                     for j in range_constexpr(VL):
@@ -2344,6 +2428,7 @@ def build_flash_kernel(key: FlashBuild):
                                 valid.select(bf16_round(o), fx.Float32(0.0)),
                             )
                     gpu.barrier()
+                    mark("kda_upd")
                     for i in range_constexpr(0, VL, WAVES):
                         # wave w: row i + w's output
                         if wave + i < VL:
@@ -2449,6 +2534,7 @@ def build_flash_kernel(key: FlashBuild):
                     if tid == 0:
                         lds_st(misc, 0, b_raw)
                 gpu.barrier()
+                mark("kda_in")
                 if wave < 2:
                     a0 = lds_ld(xs, wave * KD + lane)
                     a1 = lds_ld(xs, wave * KD + lane + 64)
@@ -2491,6 +2577,7 @@ def build_flash_kernel(key: FlashBuild):
                 if tid % 4 == 0:
                     lds_st(xs, OO + vr, valid.select(bf16_round(o), fx.Float32(0.0)))
                 gpu.barrier()
+                mark("kda_upd")
                 if wave == 0:
                     e0 = 2 * lane
                     o0 = lds_ld(xs, OO + e0)
@@ -2550,6 +2637,7 @@ def build_flash_kernel(key: FlashBuild):
                                 [(_uniform(wave) + li * WAVES, 0, BOX_WORDS)],
                             )
                     gpu.barrier()
+                    mark("oproj_in")
                 run_row_groups(
                     O_PER,
                     lambda first, count: stage_rows(mb("o_in"), K, first, count),
@@ -2721,6 +2809,7 @@ def build_flash_kernel(key: FlashBuild):
                     if c == 0:
                         put(mb("hss"), s * N_ROW_TILES + t, ss)
                 gpu.barrier()
+            mark("hpost")
             r_wh, r_g = _rsrc(w_r), _rsrc(g_norm)
             logits_base = fx.Int64(SY["logits"]) + fx.Int64(peer_slot) * fx.Int64(
                 SY["_logits_stride"]
@@ -2759,7 +2848,10 @@ def build_flash_kernel(key: FlashBuild):
                 return [u_h(row0, c) for c in range(HD_AHEAD)]
 
             def tile_task(k, tile, pre):
-                # every row at once: staged before the CTA's first tile and reused
+                # every row at once: staged before the CTA's first tile and reused;
+                # in groups: a tile after the first reuses the group it starts with.
+                # Either way nothing may store into the X area between two tiles of
+                # a CTA (now: the tile's logits to the peers, the next units' loads)
                 def stage(first, count):
                     if const_expr(HD_PER < S):
                         stage_normed(first, count)
@@ -2772,6 +2864,7 @@ def build_flash_kernel(key: FlashBuild):
                     HD_AHEAD,
                     pre,
                     emit_out(HEAD_TILE),
+                    k=k,
                 )
                 gpu.barrier()
                 if wave < W:
@@ -2818,10 +2911,12 @@ def build_flash_kernel(key: FlashBuild):
                     if lane == 0:
                         lds_st(misc, sw, _rsq(tot * (1.0 / HIDDEN) + EPS))
             gpu.barrier()
+            mark("lmhead_in")
             if const_expr(HD_PER >= S):
                 stage_normed(0, S)
                 gpu.barrier()
             tile_task(0, t0, pre)
+            mark("lmhead")
             own = sym + logits_base
             r_out = _rsrc(x_out)
             n_g = (G_PER + THREADS - 1) // THREADS
@@ -2830,6 +2925,7 @@ def build_flash_kernel(key: FlashBuild):
                 for i in range(n_g)
             ]
             got = poll([(own, q, 1) for q in qs], "one-as")
+            mark("gather_in")
             for i in range_constexpr(n_g):
                 if tid + i * THREADS < G_PER:
                     v0, v1 = bf2_f32(got[i][0])
@@ -2849,8 +2945,10 @@ def build_flash_kernel(key: FlashBuild):
             peer_dst = read_peer(pv)
             launch_guard = new_guard()
 
+        mark("epoch")
         if const_expr(head):
             run_head()
+            mark("end")
             return
         if const_expr(kda):
             r_wo_kda = _rsrc(w_o)
@@ -2858,9 +2956,13 @@ def build_flash_kernel(key: FlashBuild):
             if const_expr(tokens):
                 write_step_tables()
             run_seam("aseam", "attn", early_seam)
+            mark("aseam")
             run_gate("agate", "attn", early_gate)
+            mark("agate")
             run_inproj()
+            mark("inproj")
             run_fgb()
+            mark("fgb")
 
             def kda_oproj(done=None):
                 run_oproj(
@@ -2879,11 +2981,15 @@ def build_flash_kernel(key: FlashBuild):
                 run_kda_verify()
             else:
                 run_kda(kda_oproj)
+            mark("kda")
             kda_oproj(start("kda") < S * H if OPROJ_IN_KDA else None)
+            mark("oproj")
             run_seam("seam", "ffn_own")
         else:
             run_seam("seam", "ffn")
+        mark("seam")
         run_gate("gate", "ffn")
+        mark("gate")
         # ======== dense MLP (layers 0-2): FP8 gate | up + clamped SiLU, FP8 down + TP reduce
         # bf16 activations; gate and up rounded to bf16 as SGLang's GEMM stores them, mid
         # rounded to bf16 as its activation stores it
@@ -2928,6 +3034,7 @@ def build_flash_kernel(key: FlashBuild):
 
                 pre = [u_gu(c) for c in range(DUG_AHEAD)]
                 wait_ready("box_a")
+                mark("dug_in")
                 run_row_groups(
                     DUG_PER,
                     lambda first, count: stage_rows(mb("a"), HIDDEN, first, count),
@@ -2964,6 +3071,7 @@ def build_flash_kernel(key: FlashBuild):
                         bf16_pair(mids[0], mids[1]),
                     )
                 gpu.barrier()
+            mark("dug")
             # one task 16 output rows of the whole K, then the TP reduce of the tile
             for t in range(start("down"), HIDDEN // DN_TILE, G):
                 t = fx.Int32(t)
@@ -3007,6 +3115,7 @@ def build_flash_kernel(key: FlashBuild):
 
         if const_expr(dense):
             run_dense()
+            mark("end")
             return
         # ====== 2. router scores (one sample a CTA)
         r_wr = _rsrc(w_r)
@@ -3065,6 +3174,7 @@ def build_flash_kernel(key: FlashBuild):
                             vals[i][j].bitcast(fx.Float32),
                         )
             gpu.barrier()
+            mark("router_in")
             acc = run_units(u_r, R_CPW, R_CPW, pre)
             fx.ptr_store(
                 fx.Vector.from_elements(acc, fx.Float32),
@@ -3089,6 +3199,7 @@ def build_flash_kernel(key: FlashBuild):
                     _rcp(1.0 + _exp(-logit)),
                 )
             gpu.barrier()
+        mark("router")
 
         def dn_route(bs):
             """Expert routing: one whole wave per sample, in wave-sized batches.
@@ -3251,6 +3362,7 @@ def build_flash_kernel(key: FlashBuild):
                             )
                         if lane == 0:
                             put(mb("local"), s * MOE_SLOTS, popcount(bal))
+            mark("route")
 
             # ---- up/gate
             UG_CPW = HIDDEN // ACT_BLOCK // (WAVES // 2)
@@ -3304,6 +3416,7 @@ def build_flash_kernel(key: FlashBuild):
                                 mid_at(s, slot, is_sh) + tile * UG_TILE + r,
                                 mids,
                             )
+            mark("ug")
 
             # ---- mid quant
             for t in range(start("midq"), S * MOE_SLOTS, G):
@@ -3340,6 +3453,7 @@ def build_flash_kernel(key: FlashBuild):
                                     at // ACT_BLOCK + tid // MQ_TPB,
                                     scale,
                                 )
+            mark("midq")
 
             # ---- down
             DN_T = HIDDEN // BLOCKS
@@ -3563,6 +3677,7 @@ def build_flash_kernel(key: FlashBuild):
                             )
                         if lane == 0:
                             put(mb("local"), s * MOE_SLOTS, popcount(bal))
+            mark("route")
 
             # ---- up/gate: this CTA's share of the step's tasks, in order
             UG_CPW = HIDDEN // ACT_BLOCK // (WAVES // 2)
@@ -3576,6 +3691,7 @@ def build_flash_kernel(key: FlashBuild):
                 """Rows ``row_of(j)``, j = j0 .. j1 - 1: their FP8 input into LDS
                 words j * XW .., its block scales into misc words 8 + j *
                 XQ_BLOCKS .. (``stage_xq`` at a column)."""
+                x_staged()
                 nxw = XW // THREADS
                 cols = list(range(j0, j1))
                 rows_ = [row_of(j) for j in cols]
@@ -3685,6 +3801,7 @@ def build_flash_kernel(key: FlashBuild):
                     if ti >= SH_TASKS:
                         at = s * MID_ROW + (slot - 1) * R_INTER
                         put_bf(mb("mid"), at + tile * UG_TILE + r, mids)
+            mark("ug")
 
             # ---- mid quant
             for t in range(start("midq"), S * MOE_SLOTS, G):
@@ -3723,6 +3840,7 @@ def build_flash_kernel(key: FlashBuild):
                                     at // ACT_BLOCK + tid // MQ_TPB,
                                     scale,
                                 )
+            mark("midq")
 
             # ---- down
             DN_T = HIDDEN // BLOCKS
@@ -3756,6 +3874,7 @@ def build_flash_kernel(key: FlashBuild):
 
                     def stage_mids(j0, j1, q):
                         """Columns j0 .. j1 - 1, ``q`` two-word loads a thread."""
+                        x_staged()
                         nc = j1 - j0
                         assert nc * NW2 <= q * THREADS and nc * NK <= THREADS
                         specs = []
@@ -3894,6 +4013,7 @@ def build_flash_kernel(key: FlashBuild):
             run_moe_units()
         else:
             run_moe_rows()
+        mark("end")
 
     @flyc.jit
     def launch(

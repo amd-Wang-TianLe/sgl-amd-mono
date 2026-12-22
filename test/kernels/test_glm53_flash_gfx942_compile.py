@@ -36,11 +36,25 @@ import inspect, json, sys
 
 from sgl_amd_mono.glm53_flash.gfx942 import kernel
 
-launch, _, _ = kernel.build_flash_kernel(kernel.FlashBuild(**json.loads(sys.argv[1])))
+launch, scratch, _ = kernel.build_flash_kernel(kernel.FlashBuild(**json.loads(sys.argv[1])))
 names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
 launch(*([0] * len(names)))
 print("DESCRIPTOR " + json.dumps(kernel.assert_resident(launch)))
+print("SCRATCH " + json.dumps(scratch))
 """
+
+# ``_COMPILE`` with the kernel module read from an edited copy of its source (argv[2])
+_COMPILE_EDITED = (
+    r"""
+import importlib.util, sys
+
+name = "sgl_amd_mono.glm53_flash.gfx942.kernel"
+spec = importlib.util.spec_from_file_location(name, sys.argv[2])
+sys.modules[name] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sys.modules[name])
+"""
+    + _COMPILE
+)
 
 
 def _key(kind: str, rows: int, verify: int = 6) -> dict:
@@ -77,8 +91,9 @@ def _key(kind: str, rows: int, verify: int = 6) -> dict:
     )
 
 
-def _compile(key: dict, tmp_path: Path):
-    """Compile one launch for gfx942: (return code, output, its assembly or None)."""
+def _compile(key: dict, tmp_path: Path, edited: Path | None = None):
+    """Compile one launch for gfx942: (return code, output, its assembly or None).
+    ``edited``: a copy of kernel.py to build from in place of the package's."""
     env = dict(os.environ)
     env.update(
         SGLANG_AMD_MONO_ARCH="gfx942",
@@ -96,8 +111,9 @@ def _compile(key: dict, tmp_path: Path):
         ),
     )
     env.pop("SGLANG_AMD_MONO_BLOCKS", None)
+    script = [_COMPILE] if edited is None else [_COMPILE_EDITED, str(edited)]
     run = subprocess.run(
-        [sys.executable, "-c", _COMPILE, json.dumps(key)],
+        [sys.executable, "-c", script[0], json.dumps(key), *script[1:]],
         env=env,
         cwd=tmp_path,
         capture_output=True,
@@ -145,6 +161,34 @@ def test_launch_fits_gfx942(kind, rows, verify, tmp_path):
     assert regs <= got["registers"] <= REGISTERS
 
 
+@pytest.mark.parametrize("kind", ["embed", "dense", "head", "kda_ep"])
+def test_a_timeline_build_fits_and_keeps_its_marks_in_scratch(kind, tmp_path):
+    """``FlashBuild.timeline`` (the test hook that times a launch's stages): the build
+    is a kernel of its own name, fits the same budget (the marks live in scratch, not
+    in LDS), and its scratch ends with a row of ``TL_POINTS`` int64 marks a (launch of
+    the step, CTA) past the regions of the build without them."""
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    from sgl_amd_mono.common.stamps import TL_POINTS
+
+    key = _key(kind, 6)
+    rc, out, isa = _compile(dict(key, timeline=True), tmp_path)
+    assert rc == 0 and isa is not None, out[-3000:]
+    from sgl_amd_mono.common.precompile import llvm_complaints
+
+    assert not llvm_complaints(out), llvm_complaints(out)[:4]
+    assert re.search(r"^_ZN5aiter\d+glm53_flash_\w+_t1E:", isa, re.M), isa[:400]
+    assert _field(isa, "group_segment_fixed_size") <= LDS_BYTES
+    assert _field(isa, "next_free_vgpr") <= REGISTERS
+    assert _field(isa, "private_segment_fixed_size") == 0
+    scratch = json.loads(re.search(r"SCRATCH (\{.*\})", out).group(1))
+    marks = key["launches_per_step"] * 256 * TL_POINTS * 8
+    assert scratch["_bytes"] - scratch["timeline"] == marks
+    assert all(v <= scratch["timeline"] for n, v in scratch.items() if n != "_bytes")
+    # a CTA marks with the 100 MHz clock the guard's deadline checks read
+    assert isa.count("s_memrealtime") > 6
+
+
 @pytest.mark.parametrize("rows", [6, 12])
 def test_builder_refuses_the_sparse_attention_kind(rows, tmp_path):
     """gfx942 has no sparse-attention launch (the step runs SGLang's own layer for
@@ -167,6 +211,81 @@ def test_builder_refuses_experts_sliced_by_tp(kind, tmp_path):
     assert "the MoE is built under expert parallel only" in out, out[-3000:]
 
 
+# Wrong edits of kernel.py, as (a text that is once in the file, its replacement).
+# Each breaks what a CTA's task rests on when it reuses the rows the task before it
+# left staged (``run_row_groups``, k > 0): something is staged, or stored on the X
+# pointer, between two tasks of the KDA input projection or two tiles of the tail;
+# an odd task takes the groups in an even one's order; a task gets a wrong ordinal.
+_NEXT_INPROJ = "                if const_expr(k + 1 < IN_ROUNDS):\n"
+_NEXT_TILE = "                if const_expr(k + 1 < HD_ROUNDS):\n"
+_X_STORE = "                lds_st(xs, tid, fx.Float32(0.0))\n"
+_STAGED_ROWS_EDITS = {
+    "helper-inproj": (
+        _NEXT_INPROJ,
+        '                stage_plain(mb("a_in"), HIDDEN, 0, 1)\n' + _NEXT_INPROJ,
+    ),
+    "helper-tiles": (
+        _NEXT_TILE,
+        '                stage_rows(mb("hc"), HIDDEN, 0, 1)\n' + _NEXT_TILE,
+    ),
+    "store-inproj": (_NEXT_INPROJ, _X_STORE + _NEXT_INPROJ),
+    "store-tiles": (_NEXT_TILE, _X_STORE + _NEXT_TILE),
+    "no-reversal": (
+        "            if const_expr(k % 2):\n",
+        "            if const_expr(False):\n",
+    ),
+    "ordinal-2": ("task(k + 1, t + IN_G, nxt)", "task(k + 2, t + IN_G, nxt)"),
+    "first-ordinal-1": ("task(0, t0, pre, early)", "task(1, t0, pre, early)"),
+}
+_ONE_GROUP = "task 1 reuses rows (0, 6), the X area holds None"
+_LAST_GROUP = "task 1 reuses rows (6, 6), the X area holds None"
+_OTHER_GROUP = "reuses rows (0, 6), the X area holds (6, (6, 6))"
+# (the edit, the launch, its rows, what the check says)
+_STAGED_ROWS_CASES = [
+    ("helper-inproj", "kda_ep", 6, _ONE_GROUP),
+    ("helper-inproj", "kda_ep", 12, _LAST_GROUP),
+    ("helper-tiles", "head", 6, _ONE_GROUP),
+    ("helper-tiles", "head", 12, _LAST_GROUP),
+    ("store-inproj", "kda_ep", 6, _ONE_GROUP),
+    ("store-inproj", "kda_ep", 12, _LAST_GROUP),
+    ("store-tiles", "head", 6, _ONE_GROUP),
+    ("store-tiles", "head", 12, _LAST_GROUP),
+    ("no-reversal", "kda_ep", 12, "task 1 " + _OTHER_GROUP),
+    ("no-reversal", "head", 12, "task 1 " + _OTHER_GROUP),
+    ("ordinal-2", "kda_ep", 12, "task 2 " + _OTHER_GROUP),
+    ("first-ordinal-1", "kda_ep", 6, _ONE_GROUP),
+    ("first-ordinal-1", "kda_ep", 12, _LAST_GROUP),
+]
+
+
+@pytest.mark.parametrize(
+    "edit, kind, rows, said",
+    _STAGED_ROWS_CASES,
+    ids=[f"{edit}-{kind}-{rows}" for edit, kind, rows, _ in _STAGED_ROWS_CASES],
+)
+def test_a_task_that_would_reuse_rows_not_staged_stops_the_build(
+    edit, kind, rows, said, tmp_path
+):
+    """A CTA's task after its first does not stage the group of rows it starts with:
+    the task before it left them in the X area. The builder checks that premise from
+    a record it keeps while the kernel is built. Each case builds a launch from a
+    copy of kernel.py with one wrong edit (``_STAGED_ROWS_EDITS``); the build must
+    stop at the check, naming the task, the rows it would reuse and what the record
+    holds. One group of rows (6) and two (12), where the wrong edit shows at both."""
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    old, new = _STAGED_ROWS_EDITS[edit]
+    src = (REPO / "sgl_amd_mono/glm53_flash/gfx942/kernel.py").read_text()
+    assert src.count(old) == 1, (
+        f"{edit}: {old!r} is {src.count(old)} times in kernel.py"
+    )
+    edited = tmp_path / "kernel_edited.py"
+    edited.write_text(src.replace(old, new))
+    rc, out, isa = _compile(_key(kind, rows), tmp_path, edited)
+    assert rc != 0 and isa is None, out[-3000:]
+    assert f"run_row_groups: {said}" in out, out[-3000:]
+
+
 def test_the_lds_plan_is_gfx942s():
     """The plan the builder asserts, without FlyDSL: every kind at both widths within
     64 KB, a launch past it refused; sparse attention and experts sliced by TP
@@ -176,6 +295,25 @@ def test_the_lds_plan_is_gfx942s():
 
     assert L.LDS_BYTES == LDS_BYTES and L.REGISTERS == REGISTERS
     ep = dict(experts=72, shared_inter=512)
+    # the rows a projection stages at once (K = HIDDEN, the dense mid, the KDA o): a
+    # one-request step's 6 rows together, two requests' in two groups or one
+    assert [L.staged_rows(6, k) for k in (4096, 3072, 2048)] == [6, 6, 6]
+    assert [L.row_groups(12, L.staged_rows(12, k)) for k in (4096, 3072, 2048)] == [
+        [(0, 6), (6, 6)],
+        [(0, 8), (8, 4)],
+        [(0, 12)],
+    ]
+    # and every width the builder takes still fits
+    for rows in range(2, 17):
+        for plan in (
+            L.lds_plan(rows, 4, 2048, kda=True, verify=min(rows, 6), **ep),
+            L.lds_plan(
+                rows, 4, 2048, kda=True, verify=min(rows, 6), grouped=True, **ep
+            ),
+            L.lds_plan(rows, 4, 512, kda=True, dense=True, verify=min(rows, 6)),
+            L.lds_plan(rows, 4, 512, head=True),
+        ):
+            assert plan["work_bytes"] <= LDS_BYTES, (rows, plan)
     for rows in (6, 12):
         for kind in ("embed", "dense", "head"):
             plan = L.lds_plan(
