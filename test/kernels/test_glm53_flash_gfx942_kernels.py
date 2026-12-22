@@ -36,12 +36,22 @@ launch on routings steered to share experts between rows in every way
 (``--check-major``), on the recorded outputs, and in the row, width, twice and replay
 checks.
 
+The fail-stop: the KDA layer's verify launch as a server builds it, a process a rank;
+a wait stalled on one rank stops the launch on every rank (no rank completes that
+step, every process ends by itself with an error), and the same launches run to
+their end while the stall is not armed.
+
 The CI nodes are MI355X: run by hand on four MI300X and attach the results. gfx942
 has no sparse-attention launch (the step runs SGLang's own layer for those layers), so
 there is no test of one here."""
 
+import os
+import re
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -65,6 +75,171 @@ CHECK = Path(__file__).with_name("glm53_flash") / "check_layer_gfx942.py"
 RECORDED = Path(__file__).with_name("glm53_flash") / "recorded" / "gfx942_tp4"
 TP = 4
 WIDTHS = (6, 12)
+
+# The fail-stop test. Its worker (``--fail-stop``) runs the KDA layer's verify launch
+# as a server builds it (expert parallel, expert-major, 6 rows a request, one
+# request; a failed wait stops the launch) for STEPS steps, with a deadline of
+# STALL_DEADLINE_S seconds from the second step on. The injection ``rank:site:after``
+# stalls that rank's wait at ``site`` from step ``after`` on; site 1 is the launch's
+# first guarded wait, the attention-side mHC gate's wait for the streams its seam
+# publishes. A rank may take STOP_MARGIN_S (a deadline and a host margin) to end
+# after the stalled rank has; a run that has not ended after HANG_LIMIT_S is killed.
+STEPS = 6
+STALL_DEADLINE_S = 6.0
+STOP_MARGIN_S = STALL_DEADLINE_S + 15.0
+HANG_LIMIT_S = 420.0
+FAIL_STOP_WORKER = (
+    str(CHECK),
+    "--fail-stop",
+    "--kind",
+    "kda",
+    "--ep",
+    "--expert-major",
+    "--verify",
+    "6",
+    "--rows",
+    "6",
+    "--launches",
+    str(STEPS),
+    "--deadline",
+    str(STALL_DEADLINE_S),
+)
+# ROCm names a GPU fault's address: a launch stopped by the guard faults on the
+# null page and nowhere else
+FAULT_ADDRESS = re.compile(r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))")
+
+
+def _spawn_ranks(worker, inject: str, hang_limit: float = HANG_LIMIT_S) -> dict:
+    """One process a rank, each started with its rank in the environment and the
+    fault injection ``inject``, and waited for by this process: torchrun kills the
+    siblings of a worker that fails, which would hide a peer that hung. A process
+    still alive ``hang_limit`` seconds on is killed. Returns rank -> (the return
+    code, None for a process that was killed; the time it ended; its output)."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = str(sock.getsockname()[1])
+    procs, ended = {}, {}
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            for rank in range(TP):
+                env = {
+                    **os.environ,
+                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                    "SGLANG_AMD_MONO_FAULT_INJECT": inject,
+                    "WORLD_SIZE": str(TP),
+                    "LOCAL_RANK": str(rank),
+                    "RANK": str(rank),
+                    "MASTER_ADDR": "127.0.0.1",
+                    "MASTER_PORT": port,
+                }
+                with open(Path(tmp) / str(rank), "w") as log:
+                    procs[rank] = subprocess.Popen(
+                        [sys.executable, *worker],
+                        env=env,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                    )
+            limit = time.monotonic() + hang_limit
+            while time.monotonic() < limit and len(ended) < len(procs):
+                for rank, proc in procs.items():
+                    if proc.poll() is not None:
+                        ended.setdefault(rank, time.monotonic())
+                time.sleep(0.1)
+        finally:
+            for proc in procs.values():
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=30)
+        return {
+            rank: (
+                proc.returncode if rank in ended else None,
+                ended.get(rank),
+                (Path(tmp) / str(rank)).read_text(errors="replace"),
+            )
+            for rank, proc in procs.items()
+        }
+
+
+def _stall_problems(ranks: dict, stalled: int, after: int) -> list:
+    """What is wrong with a run whose rank ``stalled`` was stalled at step ``after``
+    (nothing, when the stop reached every rank): every process ended by itself, with
+    a code other than 0, after the steps before ``after`` and without that step,
+    within STOP_MARGIN_S of the stalled rank, and the GPU fault it reports is the
+    guard's store to the null page."""
+    problems = []
+    for rank, (code, _, out) in sorted(ranks.items()):
+        if code is None:
+            problems.append(f"rank {rank} hung after the injected stall")
+            continue
+        if code == 0:
+            problems.append(f"rank {rank} exited 0")
+        for n in range(after):
+            if f"rank {rank} completed {n}:" not in out:
+                problems.append(f"rank {rank} did not complete step {n}")
+        if f"rank {rank} completed {after}:" in out:
+            problems.append(f"rank {rank} completed the stalled step {after}")
+        faults = set(FAULT_ADDRESS.findall(out))
+        if not faults:
+            problems.append(f"rank {rank} reports no GPU fault")
+        elif faults - {"0x0", "(nil)"}:
+            problems.append(f"rank {rank} faulted at {sorted(faults)}")
+    first = ranks[stalled][1]
+    for rank, (_, at, _) in sorted(ranks.items()):
+        if first is not None and at is not None and at - first > STOP_MARGIN_S:
+            problems.append(
+                f"rank {rank} ended {at - first:.1f} s after rank {stalled}"
+            )
+    return problems
+
+
+def _finish_problems(ranks: dict, steps: int) -> list:
+    """What is wrong with a run nothing stalled: every process ended by itself with
+    code 0 after ``steps`` steps, each with no error word set."""
+    problems = []
+    for rank, (code, _, out) in sorted(ranks.items()):
+        if code is None:
+            problems.append(f"rank {rank} hung")
+        elif code != 0:
+            problems.append(f"rank {rank} exited {code}")
+        for n in range(steps):
+            if f"rank {rank} completed {n}: error words [0, 0, 0]" not in out:
+                problems.append(f"rank {rank} did not complete step {n} cleanly")
+    return problems
+
+
+def _tails(ranks: dict) -> str:
+    return "\n".join(
+        f"-- rank {rank} (exit {code}):\n{out[-1500:]}"
+        for rank, (code, _, out) in sorted(ranks.items())
+    )
+
+
+def _report(ranks: dict, stalled: int = -1) -> None:
+    """A line a rank for the run's log: how its process ended, when against the
+    stalled rank's end, the last step it completed and the GPU faults it names;
+    then the lines of its output that name them, as the runtime wrote them."""
+    first = ranks[stalled][1] if stalled in ranks else None
+    for rank, (code, at, out) in sorted(ranks.items()):
+        how = "was killed at the hang limit" if code is None else f"ended, code {code}"
+        when = (
+            f", {at - first:+.1f} s against rank {stalled}"
+            if first is not None and at is not None
+            else ""
+        )
+        steps = re.findall(rf"rank {rank} completed (\d+):", out)
+        faults = sorted(set(FAULT_ADDRESS.findall(out)))
+        print(
+            f"fail-stop: rank {rank} {how}{when}; last completed step "
+            f"{steps[-1] if steps else 'none'}; GPU faults at {faults or 'none'}",
+            flush=True,
+        )
+        told = dict.fromkeys(
+            line.strip()[:300]
+            for line in out.splitlines()
+            if FAULT_ADDRESS.search(line)
+        )
+        for line in list(told)[:3]:
+            print(f"fail-stop: rank {rank} was told: {line}", flush=True)
 
 
 @unittest.skipIf(_gfx942_gpus() < TP, "needs 4 gfx942 GPUs")
@@ -285,6 +460,19 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         self._widths("--kind", "ffn", "--ep", "--check-entry")
         self._widths("--kind", "kda", "--ep", "--check-entry")
         self._widths("--kind", "dense", "--check-entry")
+
+    # ---- the fail-stop: a stalled wait on one rank stops the launch on every rank
+    def test_no_rank_stops_while_the_stall_is_not_armed(self):
+        # the control: the same launches, rank 1's with the stall compiled in at
+        # site 1 and armed only after more steps than the run has
+        ranks = _spawn_ranks(FAIL_STOP_WORKER, f"1:1:{STEPS + 100}")
+        _report(ranks)
+        self.assertEqual(_finish_problems(ranks, STEPS), [], _tails(ranks))
+
+    def test_one_stalled_rank_stops_every_rank(self):
+        ranks = _spawn_ranks(FAIL_STOP_WORKER, "1:1:3")
+        _report(ranks, 1)
+        self.assertEqual(_stall_problems(ranks, 1, 3), [], _tails(ranks))
 
 
 if __name__ == "__main__":

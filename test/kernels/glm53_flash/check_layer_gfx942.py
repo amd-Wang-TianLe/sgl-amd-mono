@@ -72,6 +72,12 @@ median and last CTA took it, each stage's share of the launch's length and a CTA
 own time between marks. ``--timeline-off``: the same step without the marks, for the
 launch's time alone (the two must agree: the marks cost a store a stage).
 
+``--fail-stop`` (``kda`` or ``dense`` with ``--verify``): the fail-stop test's worker,
+one process a rank and not under torchrun. The verify launch in the form a server
+builds (a failed wait stops the launch) runs ``--launches`` steps and prints a line
+a completed step; ``SGLANG_AMD_MONO_FAULT_INJECT=rank:site:after`` stalls that rank's
+wait at ``site`` from step ``after`` on, which must stop the launch on every rank.
+
 ``--ep``: the MoE under expert parallel, as SGLang holds it on MI300X at ``--ep-size``
 = ``--tp-size``: a rank has its ``288 / tp`` whole routed experts (global ids
 ``rank * 288 / tp ..``, intermediate width 2048) and its TP slice of the shared expert
@@ -2886,9 +2892,74 @@ def check_twice(args, rank, tp, group, device) -> bool:
     return ok and outs and writes and wrote and finite
 
 
-def _unit_runtime(args, kind, rows, verify, rank, tp, group, device):
+# --fail-stop: the first step's deadline, for a rank's first launch on buffers nothing
+# has touched; the steps after it take --deadline
+FIRST_STEP_DEADLINE_S = 60.0
+
+
+def _no_core() -> None:
+    """Keep this rank's deliberate GPU fault from dumping a core, whatever the host's
+    ``core_pattern``; refuse to run where that fails."""
+    import ctypes
+
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE = 4
+        raise SystemExit(
+            f"prctl(PR_SET_DUMPABLE, 0) failed: errno {ctypes.get_errno()}"
+        )
+
+
+def check_fail_stop(args, rank, tp, group, device) -> bool:
+    """The fail-stop test's worker: the verify launch of ``--kind`` (``kda`` or
+    ``dense``) built as a server builds it, a failed wait stopping the launch
+    (``stop=True``), runs ``--launches`` steps and prints "rank r completed n" after
+    each. With ``SGLANG_AMD_MONO_FAULT_INJECT=rank:site:after`` that rank's wait at
+    ``site`` stalls from step ``after`` on: its deadline passes, it flags every peer
+    and the launch stops on every rank, so no rank prints that step and no process
+    outlives it. The kernels are compiled and the first step runs under
+    FIRST_STEP_DEADLINE_S before the ranks take ``--deadline`` together, so that a
+    deadline times a step and never a peer's compile or first launch; a rank
+    whose stall is armed within the run takes a quarter of it, so that its peers
+    stop on its flag and not on their own deadline. Not for torchrun, which kills
+    the siblings of a worker that fails and so would hide a rank that hung: the
+    test starts one process a rank."""
+    from sgl_amd_mono.common import guard
+
+    kind, W, L = args.kind, args.rows, args.verify
+    if kind not in ("kda", "dense") or L <= 1:
+        raise SystemExit("--fail-stop takes --kind kda or dense with --verify")
+    _no_core()
+    fault = guard.fault_injection(rank)
+    armed = fault is not None and fault[1] < args.launches
+    rt, op = _unit_runtime(
+        args, kind, W, L, rank, tp, group, device, stop=True, fault=fault
+    )
+    rt.precompile()
+    rt.set_deadline(FIRST_STEP_DEADLINE_S)
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+    order = list(range(W // L))
+    for n in range(args.launches):
+        _, _, words = _run_units(rt, op, kind, W, L, tp, device, order)
+        if n == 0:
+            dist.barrier(group=group)
+            rt.set_deadline(args.deadline / 4 if armed else args.deadline)
+        print(f"rank {rank} completed {n}: error words {words}", flush=True)
+        if any(words):
+            return False
+    ok = resident(rt, rank)
+    print(f"rank {rank}: finished {args.launches} steps", flush=True)
+    rt.close()
+    return ok
+
+
+def _unit_runtime(
+    args, kind, rows, verify, rank, tp, group, device, stop=False, fault=None
+):
     """A runtime and op of ``kind`` (``ffn``, ``kda``, ``dense`` or ``head``) at
-    ``rows`` rows, ``verify`` rows a request (1: decode)."""
+    ``rows`` rows, ``verify`` rows a request (1: decode). ``stop``: a failed wait
+    stops the launch, as in a server's (the checks read the error words instead, so
+    theirs returns). ``fault``: this rank's test fault injection, (site, after)."""
     from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
     from sgl_amd_mono.glm53_flash.gfx942.runner import (
         FlashHeadOp,
@@ -2908,7 +2979,8 @@ def _unit_runtime(args, kind, rows, verify, rank, tp, group, device):
         verify=verify if kda else 1,
         kda_parts=args.kda_parts,
         expert_fp8=not dense and not head,
-        stop=False,
+        stop=stop,
+        **({} if fault is None else dict(fault_site=fault[0], fault_after=fault[1])),
     )
     moe = not dense and not head
     rt = FlashRuntime(key, stand_in(rank, tp)[0] if moe else rank, group, device)
@@ -4099,6 +4171,13 @@ def run_check(argv, rank, tp, group, device) -> int:
         "a verify launch)",
     )
     ap.add_argument("--check-twice", action="store_true")
+    ap.add_argument(
+        "--fail-stop",
+        action="store_true",
+        help="the fail-stop test's worker (one process a rank, not torchrun): a "
+        "kda or dense verify launch that stops on a failed wait, --launches steps, "
+        "a line a completed step; SGLANG_AMD_MONO_FAULT_INJECT stalls a rank",
+    )
     ap.add_argument("--check-rows", action="store_true")
     ap.add_argument("--check-widths", type=str, default="", help="two widths, A,B")
     ap.add_argument("--check-entry", action="store_true")
@@ -4264,6 +4343,7 @@ def run_check(argv, rank, tp, group, device) -> int:
         (args.timeline, check_timeline),
         (args.check_major, check_major),
         (args.digest, check_digest),
+        (args.fail_stop, check_fail_stop),
         (args.check_twice, check_twice),
         (args.check_rows, check_rows),
         (args.check_widths, check_widths),
