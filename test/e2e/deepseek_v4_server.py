@@ -4,49 +4,10 @@
 
 import os
 
+# The recipe names no draft checkpoint, as InferenceX's does not: SGLang finds the
+# DSpark draft with the target's checkpoint (deepseek-ai/DeepSeek-V4-Pro-0813 bundles
+# it), and refuses a server on one without a draft as it reads its arguments
 MODEL = os.environ.get("DEEPSEEK_V4_PRO_MODEL_PATH", "deepseek-ai/DeepSeek-V4-Pro-0813")
-# where SGLang looks for a DSpark draft that is a folder of the target's checkpoint
-DRAFT_SUBFOLDER = "dspark"
-
-
-def draft_checkpoint_problem(model_path: str = MODEL):
-    """Why a server of this recipe cannot start on ``model_path``, or None.
-
-    The recipe names no draft checkpoint, so SGLang has to find the DSpark draft with
-    the target's (``srt/arg_groups/speculative_hook.py``, ``_handle_dspark``): the
-    target's config marks a bundled draft (``checkpoint_bundles_dspark_draft``: its
-    ``dspark_*`` keys, as deepseek-ai/DeepSeek-V4-Pro-0813 has them), or the checkpoint
-    has a ``dspark/`` subfolder with a config of its own; else SGLang refuses the
-    server. A local directory is looked at here, with SGLang's own loader and rule, so
-    that a job whose variable names a checkpoint without the draft says so before it
-    loads one. A Hub name, and a directory whose config SGLang's loader does not read,
-    are left to SGLang."""
-    if not os.path.isdir(model_path):
-        return None
-    if os.path.isfile(os.path.join(model_path, DRAFT_SUBFOLDER, "config.json")):
-        return None
-    from sglang.srt.hf_transformers import get_config
-    from sglang.srt.speculative.dspark_components.dspark_config import (
-        checkpoint_bundles_dspark_draft,
-    )
-
-    try:  # the target's config as the server loads it (the recipe trusts remote code)
-        bundled = checkpoint_bundles_dspark_draft(
-            get_config(model_path, trust_remote_code=True)
-        )
-    except Exception:  # noqa: BLE001 (not for this check to say: the server will)
-        return None
-    if bundled:
-        return None
-    return (
-        "DEEPSEEK_V4_PRO_MODEL_PATH has to name a checkpoint that carries the DSpark "
-        "draft (for example deepseek-ai/DeepSeek-V4-Pro-0813): the recipe passes no "
-        f"--speculative-draft-model-path, and {model_path} neither marks a bundled "
-        f"draft in its config (dspark_* keys) nor has a {DRAFT_SUBFOLDER}/ subfolder "
-        "with a config.json"
-    )
-
-
 ENV = {
     "SGLANG_USE_AITER": "1",
     "SGLANG_USE_ROCM700A": "0",

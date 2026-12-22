@@ -26,6 +26,11 @@ values with SGLang's on served rows: a server with graphs checks its first step 
 a capture's all-zero warm-up. ``TestMonokernelFault``: a rank that stalls in a
 launch's wait stops every rank, and no token of the failed step reaches the client.
 
+``DEEPSEEK_V4_PRO_MODEL_PATH`` names the checkpoint. The recipe names no draft, so
+the checkpoint has to carry the DSpark draft, as deepseek-ai/DeepSeek-V4-Pro-0813
+does: SGLang refuses a DSpark server without one as it reads its arguments, before
+it loads anything, and the failed launch's report holds what it said (SGLang's
+launcher hands a server's output to the test process as well).
 Loading the checkpoint takes about twenty minutes a server.
 ``DEEPSEEK_V4_PRO_SERVER_URL`` runs ``TestMonokernelVerify`` against a server that
 is already up (the recipe of ``deepseek_v4_server.py`` with
@@ -55,7 +60,7 @@ from deepseek_v4_check_requests import (
     sha256,
     tier,
 )
-from deepseek_v4_server import ARGS, ENV, MODEL, draft_checkpoint_problem
+from deepseek_v4_server import ARGS, ENV, MODEL
 from deepseek_v4_stagger import checked_alone
 from deepseek_v4_stagger import facts as stagger_facts
 from deepseek_v4_stagger import shape, staggered
@@ -137,10 +142,6 @@ def _gfx950_gpus() -> int:
 
 def _launch(extra_args=(), extra_env=None, log=None):
     """The recipe's server with the monokernels on, and what a test adds."""
-    # a model directory without the DSpark draft: said here, not after a load
-    problem = draft_checkpoint_problem(MODEL)
-    if problem:
-        raise RuntimeError(problem)
     return popen_launch_server(
         MODEL,
         DEFAULT_URL_FOR_TEST,
