@@ -41,6 +41,7 @@ leaves its server's log in and, next to it, ``<that file>.requests.json``: where
 request's lines are in that log, and the sha256 of each request's token ids.
 """
 
+import glob
 import json
 import os
 import re
@@ -76,6 +77,12 @@ from sglang.test.test_utils import (
 )
 
 LAUNCH_TIMEOUT = 3600
+# After a server of this file is stopped, the GPUs' memory has to be back before the
+# next launch. amdgpu says how many bytes of a card's VRAM are in use (an idle card
+# holds about 0.3 GiB): the wait ends when every card is below VRAM_FREE GiB, or
+# after VRAM_WAIT seconds
+VRAM_USED = "/sys/class/drm/card*/device/mem_info_vram_used"
+VRAM_FREE, VRAM_WAIT = 4, 60
 URL = os.environ.get("DEEPSEEK_V4_PRO_SERVER_URL") or DEFAULT_URL_FOR_TEST
 LOG = os.environ.get("DEEPSEEK_V4_PRO_SERVER_LOG")
 # decode against prefill: the calls made at each step batch (4 prompts each). Two
@@ -150,6 +157,33 @@ def _launch(extra_args=(), extra_env=None, log=None):
         env={**os.environ, **ENV, **(extra_env or {})},
         return_stdout_stderr=log,
     )
+
+
+def _stop(process):
+    """Stop a server of this file, then wait until the GPUs' memory is back, for the
+    next launch to find it, and say how long that took. SGLang's own wait for it
+    (``wait_for_gpu_release``) reads NVML, which an AMD node does not have."""
+    terminate_and_kill_process_tree(process)
+    start = time.time()
+    while True:
+        try:
+            used = [int(Path(f).read_text()) for f in glob.glob(VRAM_USED)]
+        except (OSError, ValueError):
+            used = []
+        if not used:
+            # the 15 s the CI waits after a server of its own (run_model.py, ``stop``)
+            time.sleep(15)
+            said = "no card to read, waited 15 s"
+            break
+        most, waited = max(used) / 2**30, time.time() - start
+        if most < VRAM_FREE:
+            said = f"back after {waited:.0f} s ({most:.1f} GiB on a card)"
+            break
+        if waited >= VRAM_WAIT:
+            said = f"not back after {VRAM_WAIT} s ({most:.1f} GiB on a card), going on"
+            break
+        time.sleep(1)
+    print(f"GPU memory after a stop: {said}", flush=True)
 
 
 def _logprobs(*, input_ids, max_new_tokens, logprob_start_len):
@@ -259,7 +293,7 @@ class TestMonokernelVerify(CustomTestCase):
     @classmethod
     def tearDownClass(cls):
         if cls.process is not None:
-            terminate_and_kill_process_tree(cls.process)
+            _stop(cls.process)
         for log in cls.logs:
             log.close()
 
@@ -449,7 +483,7 @@ class TestMonokernelCheck(CustomTestCase):
                 )
                 time.sleep(5)  # the ranks' last lines
             finally:
-                terminate_and_kill_process_tree(process)
+                _stop(process)
             err.seek(0)
             out.seek(0)
             log = err.read() + out.read()
@@ -702,7 +736,7 @@ class TestMonokernelFault(CustomTestCase):
                         "an illegal memory access was encountered", log, log[-2000:]
                     )
             finally:
-                terminate_and_kill_process_tree(process)
+                _stop(process)
 
 
 if __name__ == "__main__":
