@@ -54,6 +54,9 @@ a NaN; ``--check-band`` (``kda``, ``dense``): pre-activations next to that overf
 where 1 + exp(-x) is finite and its reciprocal is below the smallest normal f32 (-88.5,
 -88, -87.5): the KDA conv SiLU, the beta gate, the output gate and both mHC post gates
 are the bits SGLang's own functions make of the launch's inputs (``band_gfx942.py``);
+``--shuffled`` (``--check-band`` on ``dense``; ``--check-embed`` with ``--verify`` L):
+the check's dense launches take AITER-shuffled FP8 weights, the layout a server's
+dense launches read (``FlashBuild.dense_shuffled``; without it they are row-major);
 ``--report-kda`` (``kda``, ``dense``): a report that judges nothing, how many head
 outputs of the launch's KDA step are the bits of SGLang's whole KDA step on the same
 inputs;
@@ -2225,7 +2228,8 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
     state: the outputs and the verify scratch after every row are the same bytes,
     neither launch touches the committed state, and the step tables the token launch
     writes equal the spec's. Another token in one row changes the output (negative
-    control)."""
+    control). With ``--shuffled`` both launches take AITER-shuffled dense FP8
+    weights, the layout a server's dense launches read."""
     from msgspec.structs import replace
 
     from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
@@ -2263,6 +2267,7 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
             inter=GLOBAL_INTER // tp,
             kda=True,
             dense=True,
+            dense_shuffled=args.shuffled,
             tokens=tokens,
             verify=L,
             kda_parts=args.kda_parts if tokens else 1,
@@ -2272,7 +2277,7 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
         rt.set_deadline(args.deadline)
         op = FlashLayerOp(
             rt,
-            dense_weights(rank, tp, device),
+            dense_weights(rank, tp, device, args.shuffled),
             0,
             kda=kda_weights(rank, tp, device),
             embedding=emb if tokens else None,
@@ -3003,6 +3008,7 @@ def _unit_runtime(
         **(dict(inter=GLOBAL_INTER // tp) if dense or head else moe_key(tp, rows)),
         kda=kda,
         dense=dense,
+        dense_shuffled=dense and args.shuffled,
         head=head,
         verify=verify if kda else 1,
         kda_parts=args.kda_parts,
@@ -3015,7 +3021,10 @@ def _unit_runtime(
     rt.set_deadline(args.deadline)
     if head:
         return rt, FlashHeadOp(rt, head_weights(rank, tp, device))
-    ffn = dense_weights(rank, tp, device) if dense else ffn_weights(rank, tp, device)
+    if dense:
+        ffn = dense_weights(rank, tp, device, args.shuffled)
+    else:
+        ffn = ffn_weights(rank, tp, device)
     attn = kda_weights(rank, tp, device) if kda else None
     return rt, FlashLayerOp(rt, ffn, 0, kda=attn)
 
@@ -3396,7 +3405,8 @@ def check_band(args, rank, tp, group, device) -> bool:
     where 1 + exp(-x) is finite and above 2^126 (x at -88.5, -88 and -87.5), and
     beside it at -87 and -89, the launch's KDA conv SiLU, beta gate, output gate and
     both mHC post gates are SGLang's values bit for bit. A ``kda`` or ``dense`` launch
-    (with ``--verify`` L a verify launch) on probe weights and a probe state, run
+    (with ``--verify`` L a verify launch; a ``dense`` one with ``--shuffled`` on
+    AITER-shuffled FP8 weights) on probe weights and a probe state, run
     twice: the first run reads the elements of the normed input that the second
     run's one-element beta and output gate rows multiply. The launch's projections,
     head outputs and attention post gate are read from its mailboxes; SGLang's
@@ -4224,6 +4234,13 @@ def run_check(argv, rank, tp, group, device) -> int:
         "own functions",
     )
     ap.add_argument(
+        "--shuffled",
+        action="store_true",
+        help="--check-band on a dense launch, --check-embed with --verify: the dense "
+        "FP8 weights in AITER's (16, 16) layout, which a server's dense launches "
+        "read (FlashBuild.dense_shuffled)",
+    )
+    ap.add_argument(
         "--report-kda",
         action="store_true",
         help="a report, nothing judged: how many head outputs of a kda or dense "
@@ -4367,6 +4384,12 @@ def run_check(argv, rank, tp, group, device) -> int:
         raise SystemExit(
             "one process runs the expert-parallel MoE alone: --kind ffn --ep"
         )
+    # --shuffled is taken by two checks, and only as the check that runs (the first of
+    # the table below that was asked for): with any other, or with none, it is refused
+    shuffled_with = (
+        "--shuffled goes with --check-band on --kind dense and with --check-embed "
+        "--verify L"
+    )
     for flag, check in (
         (args.timeline, check_timeline),
         (args.check_major, check_major),
@@ -4393,7 +4416,14 @@ def run_check(argv, rank, tp, group, device) -> int:
         (args.verify, check_verify),
     ):
         if flag:
+            if args.shuffled and not (
+                (check is check_band and args.kind == "dense")
+                or (check is check_embed and args.verify > 1)
+            ):
+                raise SystemExit(shuffled_with)
             return 0 if check(args, rank, tp, group, device) else 1
+    if args.shuffled:
+        raise SystemExit(shuffled_with)
     rt, launches, _, ins = build(args, args.kind, rank, tp, group, device)
     op, extra = launches[0]
     outs, written = [], True
