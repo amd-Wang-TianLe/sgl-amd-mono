@@ -1,5 +1,5 @@
 """The SGLang methods DeepSeek-V4-Pro's span launches stand in for, pinned by
-source digest on SGLang c3ecce1844.
+source digest on SGLang e44ddda929.
 
 ``layer_launch.py`` switches each served layer's ``forward`` to two launches for the
 length of a routed DSpark verify step, with SGLang's indexer scoring and sparse
@@ -113,8 +113,12 @@ PINNED = {
         "the pre launch's idx.q_fp4 and idx.q_scale, given to the indexer "
         "(layer_launch.LayerForward._attention_after_pre)",
     ),
+    # SGLang #59985: the two second-stream branches are passed over when the method
+    # is called with skip_shared_experts. Both want the shared experts not fused; a
+    # served layer has them fused (layer_state.moe_blockers), so it takes neither,
+    # with the argument or without, and reaches forward_normal as before
     ("srt/models/deepseek_v2.py", "DeepseekV2MoE.forward"): (
-        "45f9295494df775d",
+        "b62b1c5bb623c085",
         "the post launch's FFN half (the router, the experts, the ranks' sum)",
     ),
     # SGLang #56874: the shared experts on a second stream next to the routed ones,
