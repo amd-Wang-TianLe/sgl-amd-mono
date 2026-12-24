@@ -100,13 +100,11 @@ launch.
 ``--expert-major``: the MoE launches of the run take the expert-major stages
 (``FlashBuild.grouped``: an expert's weights read once for every row that picks it)
 instead of the row-major ones; every check above then runs on them, and ``--digest``
-compares with the digests recorded from the row-major launch; ``--route NAME`` runs
-``--check-rows`` or ``--check-widths`` on rows steered to share experts. ``--check-major``
+compares with the digests recorded from the row-major launch. ``--check-major``
 (``ffn``, or ``kda`` with or without ``--verify``): the row-major and the expert-major
 launch on the same weights, inputs, state and routing, over routings steered to share
 experts between rows in every way (``major_route_plans``): the outputs, the state
-writes and every (row, slot)'s mid and quantized mid are the same bytes; ``--time N``
-adds a diagnostic of each launch's time on each routing (N graph replays)."""
+writes and every (row, slot)'s mid and quantized mid are the same bytes."""
 
 import argparse
 import gc
@@ -259,12 +257,11 @@ def _fp8_experts_ep(rank: int, tp: int, device):
     return routed, shared
 
 
-def ffn_weights(rank: int, tp: int, device, fp8: bool = True):
+def ffn_weights(rank: int, tp: int, device):
     """One MoE layer's random weights (every rank builds the same) as this rank's
     shard in SGLang's post-load layout: block FP8 (the only experts gfx942 serves).
     Experts sliced by TP: the shared expert is slot 288 of the routed tensors. With
     ``--ep``: the rank's whole routed experts and its slice of the shared one, apart."""
-    assert fp8, "gfx942 reads block-FP8 experts only"
     g = _gen(0, device)
     if EP:
         r, n = stand_in(rank, tp)
@@ -758,10 +755,10 @@ def check_routing(args, rank, tp, group, device) -> bool:
         tp=tp,
         launches_per_step=1,
         **moe_key(tp, args.rows),
-        expert_fp8=args.fp8_experts,
+        expert_fp8=True,
         stop=False,
     )
-    base = ffn_weights(rank, tp, device, args.fp8_experts)
+    base = ffn_weights(rank, tp, device)
     rt = FlashRuntime(key, stand_in(rank, tp)[0], group, device)
     rt.set_deadline(args.deadline)
     op = FlashLayerOp(rt, base, 0)
@@ -893,7 +890,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
         dense_shuffled=shuffled and dense,
         tokens=kind == "embed",
         head=kind == "head",
-        expert_fp8=args.fp8_experts and moe,
+        expert_fp8=moe,
         stop=False,
     )
     rt = FlashRuntime(key, stand_in(rank, tp)[0] if moe else rank, group, device)
@@ -904,7 +901,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
         ops = [FlashHeadOp(rt, w, n) for n in range(layers)]
         return rt, [(op, {}) for op in ops], [], (x, res, post, comb)
     ffn = dense_weights(rank, tp, device, shuffled) if dense else None
-    ffn = ffn or ffn_weights(rank, tp, device, args.fp8_experts)
+    ffn = ffn or ffn_weights(rank, tp, device)
     attn = kda_weights(rank, tp, device) if kda else None
     emb = embedding(rank, tp, device)[0] if kind == "embed" else None
     if kind == "ffn":
@@ -1180,7 +1177,7 @@ def check_timeline(args, rank, tp, group, device) -> bool:
     others = (
         "digest check_twice check_rows check_widths check_entry compare_shuffled "
         "check_routing check_dense check_moe check_embed check_head check_state_bf16 "
-        "check_act check_saturated check_major time route "
+        "check_act check_saturated check_major "
         "replays writes pad_rows step_rows"
     ).split()
     asked = ["--" + n.replace("_", "-") for n in others if getattr(args, n)]
@@ -2621,7 +2618,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
             kda=True,
             verify=verify,
             kda_parts=args.kda_parts,
-            expert_fp8=args.fp8_experts,
+            expert_fp8=True,
             stop=False,
         )
         rt = FlashRuntime(key, rank, group, device)
@@ -2629,7 +2626,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
         return rt
 
     vrt, drt = runtime(W, L), runtime(DW, 1)
-    ffn = ffn_weights(rank, tp, device, args.fp8_experts)
+    ffn = ffn_weights(rank, tp, device)
     attn = kda_weights(rank, tp, device)
     vop = FlashLayerOp(vrt, ffn, 0, kda=attn)
     dop = FlashLayerOp(drt, ffn, 0, kda=attn)
@@ -3101,25 +3098,6 @@ def _unit_args(kind, rows, L, tp, device, order, others=None, pool=0, shape=None
     return ins, kw, held
 
 
-def _steer(rt, op, kind, rows, L, tp, device, order, name, pool=0):
-    """Give ``op`` a router that routes the launch's own rows (``_run_units``' draw,
-    run once as drawn for its FFN input) as ``major_route_plans``' routing ``name``
-    (``--route``): rows that share experts as the plan says. The routing follows a
-    row's FFN input, so a row keeps its experts at another place in the step.
-    Returns the router ([288, HIDDEN] bf16), for a launch of another width."""
-    import msgspec
-
-    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
-
-    _, _, words = _run_units(rt, op, kind, rows, L, tp, device, order, pool=pool)
-    assert not any(words), words
-    ranks = stand_in(rt.rank, tp)[1] if EP else 4
-    plan = major_route_plans(rows, ranks)[name]
-    router = steer_router(ffn_input(rt, rows).float(), plan)
-    op.w = msgspec.structs.replace(op.w, w_r=pack_bf16(router))
-    return router
-
-
 def check_rows(args, rank, tp, group, device) -> bool:
     """A row's result depends only on its own inputs and state: a launch of ``ffn``,
     ``kda``, ``dense`` or ``head`` at ``--rows`` (with ``--verify`` L: units of L rows
@@ -3136,8 +3114,6 @@ def check_rows(args, rank, tp, group, device) -> bool:
     U = W // L - (args.pad_rows + L - 1) // L
     rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
     order = list(range(U))
-    if args.route:
-        _steer(rt, op, kind, W, L, tp, device, order, args.route)
     base, held0, words = _run_units(rt, op, kind, W, L, tp, device, order)
     ok = resident(rt, rank) and not any(words)
     rows0 = list(range(L))
@@ -3189,21 +3165,9 @@ def check_widths(args, rank, tp, group, device) -> bool:
     widths = [int(v) for v in args.check_widths.split(",")]
     n = min(widths) // L * L
     outs, ok = [], True
-    router = None
-    if args.route:
-        # the widest launch first: the router is built for its rows
-        widths = sorted(widths, reverse=True)
     for W in widths:
         rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
         order = list(range(W // L))
-        if args.route and router is None:
-            router = _steer(rt, op, kind, W, L, tp, device, order, args.route)
-        elif args.route:
-            import msgspec
-
-            from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
-
-            op.w = msgspec.structs.replace(op.w, w_r=pack_bf16(router))
         out, _, words = _run_units(
             rt, op, kind, W, L, tp, device, order, pool=max(widths)
         )
@@ -3706,33 +3670,6 @@ def _moe_scratch(rt, rows: int) -> dict:
     return dict(sel=sel, prob=prob, local=held, slots=slots)
 
 
-def _time_units(rt, op, kind, rows, L, tp, device, order, group, n: int) -> float:
-    """A diagnostic, not a measurement: the median time (us) of ``n`` graph replays
-    of one launch on ``_run_units``' arguments (random weights; the ranks start a
-    replay within the barrier's skew of each other)."""
-    ins, kw, _ = _unit_args(kind, rows, L, tp, device, order)
-
-    def step():
-        out = op.launch(*ins, **kw)
-        rt.advance_step()
-        return out
-
-    step()  # eager first: the launch loads its code outside the capture
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        step()
-    times = []
-    for _ in range(n):
-        torch.cuda.synchronize()
-        dist.barrier(group=group)
-        t0 = time.perf_counter()
-        graph.replay()
-        torch.cuda.synchronize()
-        times.append(time.perf_counter() - t0)
-    return sorted(1e6 * t for t in times)[len(times) // 2]
-
-
 def check_major(args, rank, tp, group, device) -> bool:
     """The expert-major MoE stages against the row-major ones: a launch of ``ffn`` or
     ``kda`` (with ``--verify`` L: a verify launch) at ``--rows`` is built both ways
@@ -3746,7 +3683,7 @@ def check_major(args, rank, tp, group, device) -> bool:
 
     One process on one card (``--ep`` under torchrun with one rank) stands in for
     each of ``--ranks`` ranks in turn (the MoE alone: its output is the rank's
-    partial rows). ``--time N``: also the time of each launch on each routing."""
+    partial rows)."""
     global MAJOR, STAND_IN
     import msgspec
 
@@ -3786,13 +3723,6 @@ def check_major(args, rank, tp, group, device) -> bool:
                     words=words,
                     **_moe_scratch(rt, W),
                 )
-                if args.time:
-                    got[name]["us"] = _time_units(
-                        rt, op, kind, W, L, tp, device, order, group, args.time
-                    )
-                    got[name]["words"] = [
-                        a_ | b_ for a_, b_ in zip(words, _error_words(rt))
-                    ]
             runs.append(got)
             rt.close()
             del rt, op, w0
@@ -3843,12 +3773,6 @@ def check_major(args, rank, tp, group, device) -> bool:
                 and len(a_["slots"]) == len(picked) + W
             )
             good = good and this
-            took = ""
-            if args.time:
-                took = (
-                    f"; a launch took {a_['us']:.0f} us row-major, {b_['us']:.0f} us "
-                    f"expert-major (medians of {args.time} replays, a diagnostic)"
-                )
             print(
                 f"{tag}: {kind} at {W} rows, routing '{name}': as planned {steered} "
                 f"(slot order too {in_order}); the rank holds {len(picked)} "
@@ -3857,7 +3781,7 @@ def check_major(args, rank, tp, group, device) -> bool:
                 f"{writes}, routing words {routing}, the mid, quantized mid and "
                 f"scales of {len(a_['slots'])} (row, slot)s differ in "
                 f"{len(differ)}{' ' + str(differ[:6]) if differ else ''}; finite "
-                f"{finite}; error words {a_['words']} {b_['words']}{took} "
+                f"{finite}; error words {a_['words']} {b_['words']} "
                 f"-> {'ok' if this else 'FAILED'}",
                 flush=True,
             )
@@ -4163,11 +4087,6 @@ def run_check(argv, rank, tp, group, device) -> int:
     ap.add_argument("--compare-shuffled", action="store_true")
     ap.add_argument("--check-routing", action="store_true")
     ap.add_argument("--check-dense", action="store_true")
-    ap.add_argument(
-        "--fp8-experts",
-        action="store_true",
-        help="accepted for the gfx950 harness's command lines: always on here",
-    )
     ap.add_argument("--check-moe", action="store_true")
     ap.add_argument(
         "--check-act",
@@ -4309,19 +4228,6 @@ def run_check(argv, rank, tp, group, device) -> int:
         help="the expert-major launch against the row-major one on steered routings",
     )
     ap.add_argument(
-        "--time",
-        type=int,
-        default=0,
-        help="with --check-major: graph replays that time each launch (a diagnostic)",
-    )
-    ap.add_argument(
-        "--route",
-        type=str,
-        default="",
-        help="with --check-rows or --check-widths on a MoE launch: steer the rows to "
-        "this routing of --check-major (same, one_rank, pairs, pool, disjoint, ..)",
-    )
-    ap.add_argument(
         "--timeline",
         type=int,
         default=0,
@@ -4374,7 +4280,6 @@ def run_check(argv, rank, tp, group, device) -> int:
             "--timeline-off, --timeline-out, --shared-weights, --no-stop, --twin and "
             "--pool go with --timeline N"
         )
-    args.fp8_experts = True  # the only experts gfx942 serves
     EP, EP_LOCAL, MAJOR = args.ep, args.ep_local, args.expert_major
     assert not (EP and EP_LOCAL)
     assert not MAJOR or EP or EP_LOCAL, "--expert-major takes --ep (or --ep-local)"
