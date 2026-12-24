@@ -92,9 +92,11 @@ LOG = os.environ.get("DEEPSEEK_V4_PRO_SERVER_LOG")
 # requests a step are past the covered width: SGLang's own path, on the cache rows
 # covered steps wrote before
 GROUPS = {1: 4, 2: 2}
-# Provisional, for gross failures only: set it from the first paired runs of this
-# recipe with the monokernels off.
-GSM8K_BOUND = 0.80
+# 8-shot GSM8K, 200 questions, 6 at a time, on 8x MI355X; the monokernels off (five
+# calls on one server) / on (31 runs, each on its own server): 0.975 to 0.985 /
+# 0.965 to 0.99. The bound fails a run from 190 correct answers down, three under
+# the lowest of these.
+GSM8K_BOUND = 0.95
 # decode vs prefill, mean KL of a step batch's prompts (a prompt now and then has
 # a heavy tail on either path)
 KL_BOUND = 0.03
