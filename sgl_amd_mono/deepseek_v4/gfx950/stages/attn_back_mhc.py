@@ -14,8 +14,8 @@ the layer launches run the same stages as groups of their own (``t1/post_attenti
 
 stock: per1x128, CK wo_b, aiter CustomAllreduce, mhc_post_pre (5 launches: mhc_post_pre is two).
 
-``mhc_boundary_ar.build_mhc_ar`` is the template (its default path: ``v2``, ``agd``, ``arw``): the one change
-is the slice stage, whose partial octs come from this launch's wo_b instead of a ``part`` tensor.
+The sum's steps and the row stage are ``mhc_boundary_ar``'s (the ``v2`` / ``agd`` / ``arw`` path); the slice
+stage is here: its partial octs come from this launch's wo_b.
 """
 
 import hashlib
@@ -47,7 +47,8 @@ def _wob_octs(c, b):
 
 @traced
 def stage_slice_wob(c, b):
-    """``stage_slice_ar_v2`` with the slice's partial computed here (wo_b of tiles 2 b, 2 b + 1)."""
+    """Slice b: its partial computed here (wo_b of tiles 2 b, 2 b + 1), the push and the ranks' sum of its tile,
+    then the boundary's slice stage on the gathered x."""
     wave = c["wave"]
     cw = c["wob"]
     if const_expr(c["agd"]):

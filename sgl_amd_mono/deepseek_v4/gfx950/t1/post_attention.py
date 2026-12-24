@@ -396,9 +396,9 @@ def b_x_loads_cm(c):
 
 @traced
 def stage_slice_wob(c, b):
-    """``attn_back_mhc.stage_slice_wob`` (``stage_slice_ar_v2`` with the slice's partial from this launch's
-    wo_b of tiles 2 b, 2 b + 1), o's loads with ``c["wob"]["o_cm"]``, the boundary's inputs / outputs with
-    ``c["in_cm"]`` / ``c["out_cm"]`` (``boundary_stages``)."""
+    """``attn_back_mhc.stage_slice_wob`` (the slice's partial from this launch's wo_b of tiles 2 b, 2 b + 1,
+    its sum over the ranks, the boundary's slice stage), o's loads with ``c["wob"]["o_cm"]``, the boundary's
+    inputs / outputs with ``c["in_cm"]`` / ``c["out_cm"]`` (``boundary_stages``)."""
     wave = c["wave"]
     cw = c["wob"]
     if const_expr(c["agd"]):

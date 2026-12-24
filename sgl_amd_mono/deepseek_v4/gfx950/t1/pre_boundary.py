@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """t1 (batch 1) phase groups: the mHC boundary A at the start of a layer -- alone (the stage launch's ``mhc_boundary``,
 ``stages/mhc_boundary_kernel.build_mhc``) or with the previous layer's FFN sum over the 8 ranks in front of it
-(``stages/mhc_boundary_ar.build_mhc_ar``: two-shot sentinel all-reduce + boundary).
+(the down + boundary A group of ``post_ffn.py``: the two-shot sentinel sum of ``stages/allreduce.py``, then the
+boundary's stages).
 
-The stage launch's builds already keep their stages at module level (``stage_slice_v2`` / ``stage_row`` and
-``stage_slice_ar_v2`` / ``stage_row_ar_v2``); the closure part was only the launch shell (``_kmhc_body`` /
-``_kar_body``: the context, the form-C epoch read) and the role dispatch with the epoch's arrival
-(``run_mhc`` / ``run_ar``). Here the dispatch is ``mhc_body(c, u)`` / ``mhc_ar_body(c, u)`` without the arrival
-(a layer launch has one epoch and one arrival of its own), and ``build_single*`` rebuild the stage launch from
-them (dispatch + ``arrive``) so that the machine code can be checked against the stage launch's byte for byte.
+The stage launch's build already keeps its stages at module level (``stage_slice_v2`` / ``stage_row``); the
+closure part was only the launch shell (``_kmhc_body``: the context, the form-C epoch read) and the role
+dispatch with the epoch's arrival (``run_mhc``). Here the dispatch is ``mhc_body(c, u)`` without the arrival (a
+layer launch has one epoch and one arrival of its own), and ``build_single`` rebuilds the stage launch from it
+(dispatch + ``arrive``) so that the machine code can be checked against the stage launch's byte for byte.
 
 Group contract (layer launch):
   - ``n_cta`` = NB + S = 224 + 7; ``resident``: with 7 rows the slices run the two-level reduction (``red2``:

@@ -1,33 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The attention's TP8 all-reduce + mHC boundary B in one launch.
+"""The attention's TP8 all-reduce in front of the mHC boundary B, inside the boundary's launch.
 
 Stock: ``tensor_model_parallel_all_reduce`` (aiter custom all-reduce, 1 launch) then
-``aiter.ops.mhc.mhc_fused_post_pre`` (2 launches). Here, NB + S CTAs (``mhc_boundary_kernel`` v3 layout):
+``aiter.ops.mhc.mhc_fused_post_pre`` (2 launches). Here one launch of NB + S CTAs sums and runs the boundary; its
+callers (the tail launch of ``attn_back_mhc.py``, the layer launches) build it from the functions below:
 
 slice b (columns 32 b .. 32 b + 31)
-    1. pushes this rank's partial of its columns (S rows x 8 quads of 4 bf16) to every rank's peer buffer
-       (one 16 B system-scope store a quad: two words, each with the launch tag; layout
-       ``[source rank][row][word]`` as the one-shot all-reduce of ``stages/allreduce.py``);
-    2. issues the boundary's loads (fn, residual, post, comb), which do not wait on the sum;
-    3. sums its columns over the 8 sources in rank order (f32, one bf16 rounding: every rank gets the same
-       bits) -> attn_out of its columns, in LDS (and to ``attn_out`` for checking);
-    4. runs the boundary's slice stage (``stage_slice_v3``) with that x: residual, partial mixes + Gram, and,
-       after the row CTAs' gates, y + RMSNorm of its columns.
+    pushes this rank's partial of its tile to the tile's owner rank; the owner sums the 8 sources in rank order
+    (f32, one bf16 rounding: every rank gets the same bits) and pushes the sum to every rank; the slice reads its
+    tile back -> attn_out of its columns, in LDS (and to ``attn_out`` for checking), the x of the boundary's
+    slice stage.
 row CTA t
-    ``stage_row_v3``: the row's partials -> gates (pre, rms_y) for the slices, post, Sinkhorn comb.
+    ``stage_row_ar_v2``: the row's inputs, x of its whole row from the summed tiles, the boundary's row stage.
 
-The peer buffer has two parity halves (the launch epoch's parity): a rank is at most one launch ahead.
+``MhcArB`` is one rank's state for such a launch. Its peer buffer has two parity halves (the launch epoch's
+parity): a rank is at most one launch ahead.
 """
 
-import hashlib
-
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import Int32, Int64
+from flydsl.expr import const_expr, range_constexpr, rocdl
 
-from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, bf16_pair, bf_hi, bf_lo, load_ptr64
+from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, bf16_pair, bf_hi, bf_lo
 from sgl_amd_mono.common.plan import kernel_sources
 
 from . import mhc_boundary_kernel as KM
@@ -38,7 +32,7 @@ WORDS = KM.H // 2  # bf16 pairs a row
 
 # ---------------------------------------------------------------- two-shot sentinel all-reduce
 # Borrowed from the FFN sum's ``stages/allreduce.py`` (the same functions:
-# SENT, sent_bytes, s2_word, _unsent, load_oct, push_oct, poll_octs, sum_octs, _owner_base, rs_push_oct,
+# SENT, sent_bytes, s2_word, _unsent, push_oct, poll_octs, sum_octs, _owner_base, rs_push_oct,
 # owner_reduce_oct, gather_oct). Every wait is the guard's (``KM.guarded_spin``), as there (bounded polls before).
 # A sentinel word is SENT (all ones) until pushed; a pushed word never is; the reader re-arms it. 32-column
 # tiles (= this boundary's slices): tile b is owned by rank b // 28. RS: every rank pushes its oct to the
@@ -62,11 +56,6 @@ def s2_word(src, chunk, t, s, o):
 def _unsent(w):
     w = fx.Int32(w)
     return fx.Int32((w == fx.Int32(SENT)).select(fx.Int32(SENT_NAN), w))
-
-
-def load_oct(part, t, tile, o):
-    v = KM.ld_i32(part, t * WORDS + 16 * tile + 4 * o, 4)
-    return [v[e] for e in range(4)]
 
 
 def push_oct(base, word, ws):
@@ -204,25 +193,6 @@ def rearm_other(c, b):
 
 # ---------------------------------------------------------------- the stages of the fused launch
 @traced
-def ar_rows(c, t):
-    """Row CTA t: push row t's octs of every tile to their owners (896 octs), then reduce row t of the 28 tiles
-    this rank owns (112 octs). The row CTAs are idle until the slices publish, and no slice wave waits on a
-    remote store's ack (a wave's vmcnt counts its stores with its loads)."""
-    tid = c["tid"]
-    for k in range_constexpr((STILES * 4 + KM.THREADS - 1) // KM.THREADS):
-        if tid + KM.THREADS * k < STILES * 4:
-            _push_one(c, t, tid + KM.THREADS * k)
-    if tid < SCHUNKS * 4:
-        owner_reduce_oct(c, c["rank"] * SCHUNKS + tid // 4, t, tid % 4)
-
-
-def _push_one(c, t, idx):
-    tile = idx // 4
-    o = idx % 4
-    rs_push_oct(c, tile, t, o, load_oct(c["part"], t, tile, o))
-
-
-@traced
 def ar_gather(c, b):
     """Slice b: its tile's S rows x 4 octs from the all-gather region -> LDS xl (and attn_out)."""
     S, tid = c["S"], c["tid"]
@@ -261,31 +231,11 @@ def x_from_lds(c, b):
     return x_of
 
 
-@traced
-def stage_slice_ar(c, b):
-    pre = KM.slice_loads_v2(c, b, x_later=True)
-    KM.stamp(c, 6)
-    ar_gather(c, b)
-    gpu.barrier()
-    KM.stamp(c, 7)
-    KM.stage_slice_v3(c, b, pre=KM.with_x(pre, x_from_lds(c, b)))
-
-
-# ---------------------------------------------------------------- arw (default): every slice pushes its own tile
+# ---------------------------------------------------------------- arw: every slice pushes its own tile
 # Slice b's wave 7 pushes its tile's 4 S octs to the owner and, on the owner rank, sums them over the 8 sources and
 # all-gathers them; wave 0 (threads < 4 S) reads tile b back from the all-gather region. All of wave 7's loads
-# (the part's octs first, then the boundary's weights / inputs) go out before its remote stores, so a later wait
-# for them never waits on a remote store's ack (vmcnt counts stores with loads, in order).
-def _part_octs(c, b):
-    S, lane = c["S"], c["lane"]
-    out = []
-    for k in range((4 * S + 63) // 64):
-        idx = lane + 64 * k
-        t = fx.min(idx // 4, S - 1)
-        out.append(load_oct(c["part"], t, b, idx % 4))
-    return out
-
-
+# go out before its remote stores, so a later wait for them never waits on a remote store's ack (vmcnt counts
+# stores with loads, in order).
 @traced
 def _push_tile(c, b, octs):
     S, lane = c["S"], c["lane"]
@@ -314,24 +264,6 @@ def _push_owner_split(c, b, octs):
         for k in range_constexpr((4 * S + 63) // 64):
             if (wave == KM.WAVES - 1 - k) & (lane + 64 * k < 4 * S):
                 owner_reduce_oct(c, b, (lane + 64 * k) // 4, (lane + 64 * k) % 4)
-
-
-@traced
-def stage_slice_ar2(c, b):
-    wave = c["wave"]
-    octs = _part_octs(
-        c, b
-    )  # every wave issues them first (cheap); only wave 7 uses them
-    pre = KM.slice_loads_v2(c, b, x_later=True)
-    KM.stamp(c, 6)
-    if wave == KM.WAVES - 1:
-        _push_tile(c, b, octs)
-        if b // SCHUNKS == c["rank"]:
-            _owner_tile(c, b)
-    ar_gather(c, b)
-    gpu.barrier()
-    KM.stamp(c, 7)
-    KM.stage_slice_v3(c, b, pre=KM.with_x(pre, x_from_lds(c, b)))
 
 
 # ---------------------------------------------------------------- v2 form (``v2=1``, default): y in the row CTAs
@@ -374,27 +306,6 @@ def _rearm_xrow(base, words, live):
             KM.st(
                 base, w, fx.Vector.from_elements([fx.Int32(SENT)] * 4, fx.Int32), CM_DEV
             )
-
-
-@traced
-def stage_slice_ar_v2(c, b):
-    wave = c["wave"]
-    if const_expr(c["agd"]):
-        rearm_other(c, b)
-    octs = _part_octs(c, b)
-    pre = KM.slice_loads_v2(c, b, x_later=True)
-    KM.stamp(c, 6)
-    if const_expr(4 * c["S"] > 64):
-        _push_owner_split(c, b, octs)
-    else:
-        if wave == KM.WAVES - 1:
-            _push_tile(c, b, octs)
-            if b // SCHUNKS == c["rank"]:
-                _owner_tile(c, b)
-    ar_gather(c, b)
-    gpu.barrier()
-    KM.stamp(c, 7)
-    KM.stage_slice_v2(c, b, pre=KM.with_x(pre, x_from_lds(c, b)))
 
 
 @traced
@@ -442,30 +353,6 @@ def stage_row_ar_v2(c, t):
     KM.stage_row(c, t, pre=(rr, xv, pv, cv, wv))
 
 
-@traced
-def run_ar(c, bid, ep, ncta):
-    NB = c["NB"]
-    if const_expr(c["v2"]):
-        if bid < NB:
-            stage_slice_ar_v2(c, bid)
-        else:
-            stage_row_ar_v2(c, bid - NB)
-    elif const_expr(c["arw"]):
-        if bid < NB:
-            stage_slice_ar2(c, bid)
-        else:
-            KM.stamp(c, 6)
-            KM.stage_row_v3(c, bid - NB)
-    else:
-        if bid < NB:
-            stage_slice_ar(c, bid)
-        else:
-            ar_rows(c, bid - NB)
-            KM.stamp(c, 6)
-            KM.stage_row_v3(c, bid - NB)
-    KM.arrive(c, ep, ncta)
-
-
 def rd_of(S: int, opts) -> bool:
     """The row CTAs' reduction: rd (each row CTA sums its row's 224 records) from 21 rows, red2 (slice waves sum,
     one more hand-off) up to 14 rows: ar6 (8 GPUs), us 7 / 14 / 21 / 28 rows: red2 12.75 / 14.28 / 16.83 / 19.39,
@@ -477,263 +364,6 @@ def rd_of(S: int, opts) -> bool:
 def ar_half_bytes(smax: int, tp: int) -> int:
     """One parity half of the peer buffer: the sentinel regions, 256 B aligned."""
     return -(-sent_bytes(smax, tp) // 256) * 256
-
-
-def build_mhc_ar(S: int, tp: int, half: int, opts: dict | None = None):
-    """launch(part, sym, peers, rank, res_in, post_in, comb_in, fn, scale, base, norm_w, res_out, x_out,
-    post_out, comb_out, attn_out, mbox, epoch, stamps, xrow)."""
-    opts = dict(opts or {})
-    opts.setdefault("v2", 1)
-    v2 = int(opts["v2"])
-    opts["dist"] = 0 if v2 else 1
-    rd = rd_of(S, opts)
-    opts["rd"] = int(rd)
-    if rd:
-        opts["red2"] = 0  # rd: the row CTAs sum the slices' records themselves
-    lt_flag = bool(int(opts.get("lt", 1)))
-    write_ao = bool(int(opts.get("ao", 1)))
-    NB = KM.slices_of(opts)
-    NT = (S + 15) // 16
-    assert KM.cols_of(opts) == 32 and 1 <= S <= 28
-    grid = NB + S
-    stop = KM.guard_stop()
-    keyed = (
-        S,
-        tp,
-        half,
-        NB,
-        tuple(sorted(opts.items())),
-        KM.SOURCES,
-        _SRC,
-        stop,
-        SOURCES,
-    )
-    name = (
-        f"dsv4_mhc_ar_b_s{S}_g{int(stop)}_"
-        f"{hashlib.sha256(repr(keyed).encode()).hexdigest()[:8]}"
-    )
-
-    @fx.struct
-    class Lds:
-        red: fx.Array[fx.Float32, NT * KM.WAVES * 64 * 4, 16]
-        gsum: fx.Array[fx.Float32, KM.WAVES * 16, 16]
-        msum: fx.Array[fx.Float32, KM.WAVES * 40, 16]
-        misc: fx.Array[fx.Float32, 64, 16]
-        gpart: fx.Array[fx.Float32, NT * 8 * 16 * 12, 16]
-        gl: fx.Array[fx.Float32, 4 * 32 * 5 + 4, 16]
-        xl: fx.Array[fx.Int32, S * 16, 16]
-        ep: fx.Array[fx.Int32, 4, 16]  # the launch epoch thread 0 read
-
-    @flyc.kernel(name=name, known_block_size=[KM.THREADS, 1, 1])
-    def kar(
-        part: Int64,
-        sym: Int64,
-        peers: Int64,
-        rank: Int32,
-        res_in: Int64,
-        post_in: Int64,
-        comb_in: Int64,
-        fn: Int64,
-        scale: Int64,
-        base: Int64,
-        norm_w: Int64,
-        res_out: Int64,
-        x_out: Int64,
-        post_out: Int64,
-        comb_out: Int64,
-        attn_out: Int64,
-        mbox: Int64,
-        epoch: Int64,
-        stamps: Int64,
-        xrow: Int64,
-    ):
-        _ = keyed
-        KM._set_lt(
-            lt_flag,
-            bool(int(opts.get("ipack", 0))),
-            int(opts.get("fr", 0)),
-            int(opts.get("gf", 0)),
-        )
-        # every wait under the guard, the peers' flags at 2 half of the peer buffer (MhcArB zeroes them)
-        with KM._guard.scope(
-            KM._guard.Guard(
-                epoch,
-                own=sym,
-                peers=peers,
-                rank=rank,
-                npes=tp,
-                flags_offset=2 * half,
-                stop=stop,
-            )
-        ):
-            _kar_body(
-                part,
-                sym,
-                peers,
-                rank,
-                res_in,
-                post_in,
-                comb_in,
-                fn,
-                scale,
-                base,
-                norm_w,
-                res_out,
-                x_out,
-                post_out,
-                comb_out,
-                attn_out,
-                mbox,
-                epoch,
-                stamps,
-                xrow,
-            )
-
-    def _kar_body(
-        part,
-        sym,
-        peers,
-        rank,
-        res_in,
-        post_in,
-        comb_in,
-        fn,
-        scale,
-        base,
-        norm_w,
-        res_out,
-        x_out,
-        post_out,
-        comb_out,
-        attn_out,
-        mbox,
-        epoch,
-        stamps,
-        xrow,
-    ):
-        lds = fx.SharedAllocator().allocate(Lds).peek()
-        tid = fx.Int32(fx.thread_idx.x)
-        bid = fx.Int32(fx.block_idx.x)
-        # thread 0 reads the epoch once, every wave takes it from LDS after a CTA barrier
-        ep = KM.XE.read_epoch(
-            lambda: KM.ld_i32(epoch, KM.EPOCH_WORD, 1, CM_DEV), tid, lds.ep.ptr
-        )
-        par = fx.Int64(ep & 1) * fx.Int64(half)
-        peer = [load_ptr64(peers, p) + par for p in range(tp)]
-        c = {
-            "S": S,
-            "NB": NB,
-            "NT": NT,
-            "COLS": 32,
-            "tid": tid,
-            "lane": tid % 64,
-            "wave": tid // 64,
-            "red": lds.red.ptr,
-            "gsum": lds.gsum.ptr,
-            "msum": lds.msum.ptr,
-            "misc": lds.misc.ptr,
-            "gpart": lds.gpart.ptr,
-            "xl": lds.xl.ptr,
-            "W": KM.rec_width(opts),
-            "red2": KM.red2_of(opts),
-            "lg": KM.lg_of(opts),
-            "lgq": int(opts.get("lgq", 1)),
-            "gl": lds.gl.ptr,
-            "pk": 1 if v2 else 0,
-            "es": 0 if rd else (int(opts.get("es", 1)) if v2 else 0),
-            "rd": rd,
-            "ps": int(opts.get("ps", 0)),
-            "v2": v2,
-            "agd": bool(v2 and not int(opts.get("xr", 0))),
-            "xrow": xrow,
-            "own_o": sym + (fx.Int64((ep + 1) & 1) * fx.Int64(half)),
-            "sep": int(opts.get("sep", 0)),
-            "pb": 0,
-            "sb": 0,
-            "lr": int(opts.get("lr", 0)),
-            "arw": int(opts.get("arw", 1)),
-            "tag": (ep << 1) | 1,
-            "ep": ep,
-            "cta": bid,
-            "NCTA_ALL": grid,
-            "prof": int(opts.get("prof", 0)),
-            "stamps": stamps,
-            "mbox": mbox,
-            "epoch": epoch,
-            "part": part,
-            "rank": rank,
-            "tp": tp,
-            "peer": peer,
-            "own": sym + par,
-            "attn_out": attn_out,
-            "write_ao": write_ao,
-            "args": dict(
-                x=0,
-                res_in=res_in,
-                post_in=post_in,
-                comb_in=comb_in,
-                fn=fn,
-                scale=scale,
-                base=base,
-                norm_w=norm_w,
-                res_out=res_out,
-                x_out=x_out,
-                post_out=post_out,
-                comb_out=comb_out,
-            ),
-        }
-        KM.stamp(c, 0)
-        run_ar(c, bid, ep, grid)
-
-    @flyc.jit
-    def launch(
-        part: Int64,
-        sym: Int64,
-        peers: Int64,
-        rank: Int32,
-        res_in: Int64,
-        post_in: Int64,
-        comb_in: Int64,
-        fn: Int64,
-        scale: Int64,
-        base: Int64,
-        norm_w: Int64,
-        res_out: Int64,
-        x_out: Int64,
-        post_out: Int64,
-        comb_out: Int64,
-        attn_out: Int64,
-        mbox: Int64,
-        epoch: Int64,
-        stamps: Int64,
-        xrow: Int64,
-        stream: fx.Stream = fx.Stream(None),
-    ):
-        _ = keyed
-        kar(
-            part,
-            sym,
-            peers,
-            rank,
-            res_in,
-            post_in,
-            comb_in,
-            fn,
-            scale,
-            base,
-            norm_w,
-            res_out,
-            x_out,
-            post_out,
-            comb_out,
-            attn_out,
-            mbox,
-            epoch,
-            stamps,
-            xrow,
-        ).launch(grid=(grid,), block=(KM.THREADS,), stream=stream)
-
-    return launch
 
 
 SOURCES = kernel_sources(__name__)
@@ -793,7 +423,6 @@ class MhcArB:
         self.prof = bool(self.opts.get("prof", 0))
         n_st = KM.NREC * (self.NB + rows) * KM.NSTAMP * 2 if self.prof else 2
         self.stamps = torch.zeros(n_st, dtype=torch.int32, device=self.dev)
-        self._k = None
         self.rearm(barrier=tp > 1)
 
     def rearm(self, barrier: bool = True) -> None:
@@ -812,47 +441,6 @@ class MhcArB:
         torch.cuda.synchronize(self.dev)
         if barrier:
             dist.barrier(group=self.group)
-
-    def kernel(self):
-        if self._k is None:
-            self._k = build_mhc_ar(self.S, self.tp, self.half, self.opts)
-        return self._k
-
-    def precompile(self):
-        from sgl_amd_mono.common.precompile import compile_only
-
-        compile_only(self.kernel())
-
-    def run(self, part, residual, post, comb, w, out):
-        """part: this rank's attention partial [S, 7168] bf16; residual / post / comb: boundary A's outputs;
-        w = (hc_ffn_fn, hc_ffn_scale, hc_ffn_base, post_attention_layernorm.weight);
-        out = (residual', x', post', comb', attn_out)."""
-        fn, sc, ba, nw = w
-        ro, xo, po, co, ao = out
-        self.kernel()(
-            part.data_ptr(),
-            self.peer.local,
-            self.peer.addresses.data_ptr(),
-            self.rank,
-            residual.data_ptr(),
-            post.data_ptr(),
-            comb.data_ptr(),
-            fn.data_ptr(),
-            sc.data_ptr(),
-            ba.data_ptr(),
-            nw.data_ptr(),
-            ro.data_ptr(),
-            xo.data_ptr(),
-            po.data_ptr(),
-            co.data_ptr(),
-            ao.data_ptr(),
-            self.mbox.data_ptr(),
-            self.epoch.data_ptr(),
-            self.stamps.data_ptr(),
-            self.xrow.data_ptr(),
-            stream=torch.cuda.current_stream(),
-        )
-        return out
 
     def phases_us(self, last_n: int):
         """prof=1: median over the last launches of the max over CTAs of each stamp, us after the launch's first
