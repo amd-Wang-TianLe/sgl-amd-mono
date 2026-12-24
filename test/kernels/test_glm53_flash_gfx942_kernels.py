@@ -346,6 +346,18 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         # AITER's per_1x128 on the same rows
         self._widths("--kind", "ffn", "--ep", "--check-act", "--launches", "100")
 
+    def test_routed_experts_match_sglangs_aiter_runner(self):
+        # a row's routed experts, summed, against SGLang's own call for them (its
+        # AITER runner, which calls aiter.fused_moe) on the launch's FFN input rows,
+        # slots and route weights: the row-major and the expert-major stages, and the
+        # expert-major ones on FFN input rows 4 times a norm's as well (the clamp at
+        # the SwiGLU limit is then in what is compared)
+        fused = ("--check-fused-moe", "--launches", "20")
+        major = ("--ep", "--expert-major")
+        self._widths("--kind", "ffn", "--ep", *fused)
+        self._widths("--kind", "ffn", *major, *fused)
+        self._widths("--kind", "ffn", *major, "--act-gain", "4", *fused)
+
     def test_expert_parallel_launches(self):
         for kind in ("ffn", "kda"):
             self._widths("--kind", kind, "--ep", "--pad-rows", "1", "--writes")
