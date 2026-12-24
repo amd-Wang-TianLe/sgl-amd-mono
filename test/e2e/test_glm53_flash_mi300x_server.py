@@ -29,8 +29,8 @@ requests runs SGLang's forward.
 The first server the file starts is stock: on a cold kernel cache SGLang compiles
 its own kernels there, before a launch waits on a rank that still does (README.md).
 
-SGLANG_AMD_MONO_CHECK has no part here: it checks decode steps, and these launches
-serve verify steps only.
+SGLANG_AMD_MONO_CHECK checks these launches on their verify steps, each value against
+its bound in ``spec.NUMERICS`` (``check.py``); no test of this file turns it on.
 
 The CI's nodes are MI355X: the file skips anywhere but on four gfx942 GPUs. Run it by
 hand on MI300X and attach the results to the pull request."""
