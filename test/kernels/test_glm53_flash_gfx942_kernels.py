@@ -36,10 +36,10 @@ launch on routings steered to share experts between rows in every way
 (``--check-major``), on the recorded outputs, and in the row, width, twice and replay
 checks.
 
-The fail-stop: the KDA layer's verify launch as a server builds it, a process a rank;
-a wait stalled on one rank stops the launch on every rank (no rank completes that
-step, every process ends by itself with an error), and the same launches run to
-their end while the stall is not armed.
+The fail-stop: the KDA layer's verify launch, a process a rank; a wait stalled on one
+rank stops the launch on every rank (no rank completes that step, every process ends
+by itself with an error), and the same launches run to their end while the stall is
+not armed.
 
 The CI nodes are MI355X: run by hand on four MI300X and attach the results. gfx942
 has no sparse-attention launch (the step runs SGLang's own layer for those layers), so
@@ -77,13 +77,13 @@ TP = 4
 WIDTHS = (6, 12)
 
 # The fail-stop test. Its worker (``--fail-stop``) runs the KDA layer's verify launch
-# as a server builds it (expert parallel, expert-major, 6 rows a request, one
-# request; a failed wait stops the launch) for STEPS steps, with a deadline of
-# STALL_DEADLINE_S seconds from the second step on. The injection ``rank:site:after``
-# stalls that rank's wait at ``site`` from step ``after`` on; site 1 is the launch's
-# first guarded wait, the attention-side mHC gate's wait for the streams its seam
-# publishes. A rank may take STOP_MARGIN_S (a deadline and a host margin) to end
-# after the stalled rank has; a run that has not ended after HANG_LIMIT_S is killed.
+# (expert parallel, expert-major, 6 rows a request, one request; a failed wait stops
+# the launch) for STEPS steps, with a deadline of STALL_DEADLINE_S seconds from the
+# second step on. The injection ``rank:site:after`` stalls that rank's wait at
+# ``site`` from step ``after`` on; site 1 is the launch's first guarded wait, the
+# attention-side mHC gate's wait for the streams its seam publishes. A rank may take
+# STOP_MARGIN_S (a deadline and a host margin) to end after the stalled rank has; a
+# run that has not ended after HANG_LIMIT_S is killed.
 STEPS = 6
 STALL_DEADLINE_S = 6.0
 STOP_MARGIN_S = STALL_DEADLINE_S + 15.0
@@ -301,6 +301,20 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
                 "--step-rows",
                 str(step),
             )
+        # and on AITER-shuffled dense FP8, the layout a server's dense launches read
+        for rows in WIDTHS:
+            self._run(
+                "--kind",
+                "embed",
+                "--shuffled",
+                "--check-embed",
+                "--verify",
+                "6",
+                "--rows",
+                str(rows),
+                "--step-rows",
+                str(rows),
+            )
 
     def test_a_bf16_state_launch_matches_the_f32_launch(self):
         for kind in ("dense", "embed"):
@@ -364,14 +378,16 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         # reciprocal is below the smallest normal f32. There, and beside it at -87
         # and -89, the KDA conv SiLU, the beta gate, the output gate and both mHC
         # post gates are the bits SGLang's own functions make of the launch's
-        # inputs. The served forms first (the MoE expert-major, whole and with a
-        # head over two CTAs; the dense layers), then the row-major MoE's verify
-        # and decode launches
+        # inputs. First in the layouts a server's launches read (the MoE expert-major,
+        # a head over ``KDA_PARTS`` CTAs, the check's default, and over two; the dense
+        # layers on shuffled FP8), then the dense layers on row-major FP8 and the
+        # row-major MoE's verify and decode launches
         band = ("--verify", "6", "--check-band")
         self._widths("--kind", "kda", "--ep", "--expert-major", *band)
         self._widths(
             "--kind", "kda", "--ep", "--expert-major", "--kda-parts", "2", *band
         )
+        self._widths("--kind", "dense", "--shuffled", *band)
         self._widths("--kind", "dense", *band)
         self._widths("--kind", "kda", "--ep", *band)
         self._widths("--kind", "kda", "--ep", "--check-band")
@@ -387,8 +403,8 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
     def test_verify_steps_after_a_partial_acceptance_equal_a_decode_chain(self):
         # steps in a row, each request committing a random 1 .. 6 of its 6 rows as
         # SGLang's commit does: outputs, scratch cells and the committed state equal
-        # a decode chain of the same tokens after every step. The served forms first
-        # (the MoE expert-major), then the row-major MoE and the dense layers
+        # a decode chain of the same tokens after every step. The KDA layer with the
+        # expert-major MoE first, then with the row-major MoE, then the dense layers
         chain = ("--verify", "6", "--chain", "200")
         self._widths("--kind", "kda", "--ep", "--expert-major", *chain)
         self._widths("--kind", "kda", "--ep", *chain)
