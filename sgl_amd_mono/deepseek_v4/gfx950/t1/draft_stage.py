@@ -171,8 +171,8 @@ def ffn_errors(ffn):
 
 
 class DraftTail:
-    """The tail launch alone (wo_b + TP8 sum + boundary B) for the draft's rows: the
-    second launch of ``attn_back_mhc.AttnBackMhc.run`` fed the draft's wo_a output.
+    """The tail launch alone (wo_b + TP8 sum + boundary B) for the draft's rows, fed
+    the draft's wo_a output.
 
     Made in two steps, as the embedding launch (``deepseek_v4/peer_setup.py``):
     ``__init__`` builds the launch, a rank's own work; ``exchange`` makes its peer

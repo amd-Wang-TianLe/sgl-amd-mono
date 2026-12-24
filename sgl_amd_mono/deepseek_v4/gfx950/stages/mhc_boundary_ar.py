@@ -741,7 +741,7 @@ _SRC = SOURCES
 
 
 class MhcArB:
-    """One rank's fused all-reduce + boundary B: the peer buffer (two parities), epoch, mailbox, outputs.
+    """One rank's fused all-reduce + boundary B: the peer buffer (two parities), epoch, mailbox.
     ``group``: a gloo group of the ``tp`` ranks. The peer buffer is never closed (MI355X hands a freed
     uncached page back with stale data).
 
@@ -822,16 +822,6 @@ class MhcArB:
         from sgl_amd_mono.common.precompile import compile_only
 
         compile_only(self.kernel())
-
-    def alloc(self):
-        S, d = self.S, self.dev
-        return (
-            torch.empty(S, KM.HC, KM.H, dtype=torch.bfloat16, device=d),
-            torch.empty(S, KM.H, dtype=torch.bfloat16, device=d),
-            torch.empty(S, KM.HC, dtype=torch.float32, device=d),
-            torch.empty(S, KM.HC, KM.HC, dtype=torch.float32, device=d),
-            torch.empty(S, KM.H, dtype=torch.bfloat16, device=d),
-        )
 
     def run(self, part, residual, post, comb, w, out):
         """part: this rank's attention partial [S, 7168] bf16; residual / post / comb: boundary A's outputs;

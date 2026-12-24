@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``attn_back`` + the TP8 sum + boundary B: the attention half layer's tail in two launches.
+"""wo_b + the TP8 sum + boundary B in one launch: the attention half layer's tail, after wo_a.
 
-    launch 1 (attn_back's phase A): xq / xs -> wo_a -> o [S, 2048] bf16
-    launch 2 (this file): wo_b of o (attn_back's phase B, per1x128 + FP8 MFMA) on slice CTA b = columns
-             32 b .. 32 b + 31 (= the all-reduce's block b = the boundary's slice b), the block pushed straight from the
-             wave sums in LDS to its owner rank (the two-shot sentinel all-reduce), then the fused boundary B (v2:
-             slice CTAs 0..223 gather their block of attn_out and run the slice stage; row CTAs 224 .. 224 + S - 1
-             run the row stage) -> B.residual, B.x, B.post, B.comb (+ attn_out)
+    in:     o [S, 2048] bf16 (wo_a's output on this rank), boundary A's residual / post / comb; the weights of
+            wo_b and of boundary B
+    launch: wo_b of o (attn_back's phase B, per1x128 + FP8 MFMA) on slice CTA b = columns
+            32 b .. 32 b + 31 (= the all-reduce's block b = the boundary's slice b), the block pushed straight from the
+            wave sums in LDS to its owner rank (the two-shot sentinel all-reduce), then the fused boundary B (v2:
+            slice CTAs 0..223 gather their block of attn_out and run the slice stage; row CTAs 224 .. 224 + S - 1
+            run the row stage) -> B.residual, B.x, B.post, B.comb (+ attn_out)
 
-stock: opus bmm, per1x128, CK wo_b, aiter CustomAllreduce, mhc_post_pre (5 launches).
+``build_wob_mhc`` builds the launch. The draft's tail runs it on the draft's wo_a output (``t1/draft_stage.py``);
+the layer launches run the same stages as groups of their own (``t1/post_attention.py``).
+
+stock: per1x128, CK wo_b, aiter CustomAllreduce, mhc_post_pre (5 launches: mhc_post_pre is two).
 
 ``mhc_boundary_ar.build_mhc_ar`` is the template (its default path: ``v2``, ``agd``, ``arw``): the one change
 is the slice stage, whose partial octs come from this launch's wo_b instead of a ``part`` tensor.
@@ -18,7 +22,6 @@ import hashlib
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import torch
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64
 
@@ -377,115 +380,3 @@ class _LdsView:
 
     def __init__(self, ptr):
         self.red = type("R", (), {"ptr": ptr})()
-
-
-class AttnBackMhc:
-    """One rank's attention tail: attn_back's phase A (launch 1) + wo_b / TP8 sum / boundary B (launch 2).
-    ``back``: an ``attn_back.AttnBack`` (split mode; its ``prepare`` handles the weights); ``group``: a gloo
-    group of the 8 ranks (``MhcArB`` makes the peer buffer, epoch, mailbox the same way)."""
-
-    def __init__(
-        self, back, device, rank: int, tp: int, group, opts=None, deadline_s=None
-    ):
-        if back.mode != "split" or tp != 8 or not 1 <= back.S <= 28:
-            raise ValueError(
-                f"attn_back_mhc: split mode, TP8, S <= 28 (got {back.mode}, tp {tp}, S {back.S})"
-            )
-        self.back = back
-        self.S = back.S
-        # the waits' deadline (the glue's attach, else 60 s)
-        self.mb = MA.MhcArB(
-            device, rank, tp, group, self.S, opts=opts, deadline_s=deadline_s
-        )
-        self.opts = dict(opts or {})
-        self._k = None
-
-    def kernel(self):
-        if self._k is None:
-            self._k = build_wob_mhc(self.S, self.mb.tp, self.mb.half, self.opts)
-        return self._k
-
-    def precompile(self):
-        from sgl_amd_mono.common.precompile import compile_only
-
-        compile_only(self.kernel())
-
-    def alloc(self):
-        return self.mb.alloc()
-
-    def run(self, h, ins, residual, post, comb, w, out):
-        """h: ``back.prepare(state)``; ins: {xq, xs}; residual / post / comb: boundary A's outputs;
-        w = (hc_ffn_fn, hc_ffn_scale, hc_ffn_base, post_attention_layernorm.weight); out = (residual', x', post',
-        comb', attn_out)."""
-        back, mb, S = self.back, self.mb, self.S
-        ks = back.kernels("mx")
-        x, xs = ins["xq"], ins["xs"]
-        if (
-            x.numel() != S * AB.G * AB.D
-            or x.element_size() != 1
-            or not x.is_contiguous()
-        ):
-            raise ValueError(f"attn_back_mhc: xq {tuple(x.shape)} {x.dtype}")
-        if (
-            xs.numel() != S * AB.G * (AB.D // 128)
-            or xs.element_size() != 1
-            or not xs.is_contiguous()
-        ):
-            raise ValueError(f"attn_back_mhc: xs {tuple(xs.shape)} {xs.dtype}")
-        for nm, tt, n, dt in (
-            ("residual", residual, S * 4 * AB.NB, torch.bfloat16),
-            ("post", post, S * 4, torch.float32),
-            ("comb", comb, S * 16, torch.float32),
-        ):
-            if tt.numel() != n or tt.dtype != dt or not tt.is_contiguous():
-                raise ValueError(
-                    f"attn_back_mhc: {nm} {tuple(tt.shape)} {tt.dtype}, want {n} x {dt} contiguous"
-                )
-        b = back.bufs(x.device)
-        t = h.t
-        stream = torch.cuda.current_stream()
-        st = b["stamps"].data_ptr()
-        ks[0](
-            x.data_ptr(),
-            0,
-            xs.data_ptr(),
-            0,
-            0,
-            0,
-            t["woa"].data_ptr(),
-            t["woa_s"].data_ptr(),
-            b["o"].data_ptr(),
-            st,
-            stream=stream,
-        )
-        fn, sc, ba, nw = w
-        ro, xo, po, co, ao = out
-        self.kernel()(
-            b["o"].data_ptr(),
-            t["wob"].data_ptr(),
-            t["wob_s"].data_ptr(),
-            mb.peer.local,
-            mb.peer.addresses.data_ptr(),
-            mb.rank,
-            residual.data_ptr(),
-            post.data_ptr(),
-            comb.data_ptr(),
-            fn.data_ptr(),
-            sc.data_ptr(),
-            ba.data_ptr(),
-            nw.data_ptr(),
-            ro.data_ptr(),
-            xo.data_ptr(),
-            po.data_ptr(),
-            co.data_ptr(),
-            ao.data_ptr(),
-            mb.mbox.data_ptr(),
-            mb.epoch.data_ptr(),
-            mb.stamps.data_ptr(),
-            mb.xrow.data_ptr(),
-            stream=stream,
-        )
-        return out
-
-    def errors(self) -> int:
-        return self.mb.errors()
