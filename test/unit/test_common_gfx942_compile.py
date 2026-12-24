@@ -204,3 +204,17 @@ def test_the_quantization_maximum_is_the_targets(arch, fp8_max, tmp_path):
         timeout=300,
     )
     assert f"FP8_MAX {fp8_max}" in run.stdout.splitlines(), run.stderr[-3000:]
+
+
+def test_fnuz_max_is_the_value_of_fnuzs_largest_byte():
+    # what gfx942's activation scales divide by: torch's own cast of the byte (on the
+    # CPU), and the name the GLM-5.3-Flash layer check reads the same number by
+    import torch
+
+    from sgl_amd_mono.common import ops
+    from sgl_amd_mono.glm53_flash.gfx942 import config
+
+    values = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fnuz).float()
+    assert float(values[~torch.isnan(values)].max()) == ops.FNUZ_MAX
+    assert float(values[0x7F]) == ops.FNUZ_MAX
+    assert config.ACT_MAX == ops.FNUZ_MAX

@@ -123,6 +123,7 @@ from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.arch import ARCH, GFX942
 from sgl_amd_mono.common.epoch import kernel_symbol, spin_until
 from sgl_amd_mono.common.ops import (
+    FNUZ_MAX,
     KernArgs,
     ballot,
     bpermute_i32,
@@ -156,7 +157,6 @@ from sgl_amd_mono.common.stamps import TL_POINTS, stamp
 from .config import (
     ACT_BLOCK,
     ACT_FLOOR,
-    ACT_MAX,
     DIV_BIG,
     DIV_DOWN,
     EPS,
@@ -1377,14 +1377,14 @@ def build_flash_kernel(key: FlashBuild):
         def act_scale(amax):
             """SGLang's scale of an FP8 activation block of absolute maximum ``amax``
             (AITER's ``per_1x128`` quantization on gfx942): max(amax, ACT_FLOOR) x
-            f32(1 / ACT_MAX); and 1 / scale, rounded as IEEE's division."""
-            scale = fx.max(amax, fx.Float32(ACT_FLOOR)) * fx.Float32(1.0 / ACT_MAX)
+            f32(1 / FNUZ_MAX); and 1 / scale, rounded as IEEE's division."""
+            scale = fx.max(amax, fx.Float32(ACT_FLOOR)) * fx.Float32(1.0 / FNUZ_MAX)
             return scale, div(fx.Float32(1.0), scale)
 
         def act_quant(vals, inverse):
             """``vals`` times their block's inverse scale, what ``fp8_pack4`` rounds to
-            FNUZ bytes: the block's maximum lands on ACT_MAX (within an f32 rounding of
-            it, well short of the next value's half-way point)."""
+            FNUZ bytes: the block's maximum lands on FNUZ_MAX (within an f32 rounding
+            of it, well short of the next value's half-way point)."""
             return [v * inverse for v in vals]
 
         def stage_xq(samples, chunk=None):
@@ -3459,10 +3459,10 @@ def build_flash_kernel(key: FlashBuild):
             """A thread's 4 f32 mid values of the shared expert over the scale of
             their 128-value block, as SGLang's fused clamp + SiLU + multiply
             quantizes its f32 product (AITER's ``_fp8_quant_op``): the scale is
-            max(amax, ACT_FLOOR) / ACT_MAX, a rounded division where ``act_scale``
-            multiplies by f32(1 / ACT_MAX); a value x (1 / scale)."""
+            max(amax, ACT_FLOOR) / FNUZ_MAX, a rounded division where ``act_scale``
+            multiplies by f32(1 / FNUZ_MAX); a value x (1 / scale)."""
             amax = fx.max(block_amax(xv), fx.Float32(ACT_FLOOR))
-            scale = div(amax, fx.Float32(ACT_MAX))
+            scale = div(amax, fx.Float32(FNUZ_MAX))
             return act_quant(xv, div(fx.Float32(1.0), scale)), scale
 
         def mid_sh_pair(i):
