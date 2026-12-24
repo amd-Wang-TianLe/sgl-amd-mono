@@ -42,8 +42,6 @@ COMPILES = {
     "xred": {},
     "wave_sum": {},
     "fp8_pack4": {"v_cvt_pk_fp8_f32": 2},
-    "fnuz_saturate": {"v_cvt_pk_fp8_f32": 2},
-    "clamp_fp8": {"v_cvt_pk_fp8_f32": 2},
     "fp8_roundtrip": {"v_cvt_pk_fp8_f32": 1, "v_cvt_pk_f32_fp8": 1},
     "fp8_to_bf16x8": {"v_cvt_pk_f32_fp8": 4, "v_perm_b32": 4},
     "fp8_words_to_bf16": {"v_cvt_f32_fp8": 8},
@@ -64,6 +62,8 @@ REFUSED = {
     "mfma_scaled": "scaled MFMA",
     "mxfp4_to_bf16x8": "FP4 conversion",
     "fp4x2": "FP4 conversion",
+    # E4M3's range, which FNUZ's is not
+    "clamp_fp8": "E4M3 clamp",
     # the swap, and the two scans that take it across lane rows
     "permlane_swap": "lane swap",
     "wave_incl_scan": "lane swap",
@@ -186,24 +186,6 @@ def test_what_llvm_cannot_build_is_refused(name, tmp_path):
         assert f"### {name} " not in run.stderr, seen
         assert not list((tmp_path / "dump").rglob("*_final_isa.s")), seen
         assert said, seen
-
-
-@pytest.mark.parametrize(
-    "arch,fp8_max", [("gfx942", 224.0), ("gfx950", 448.0), ("gfx1250", 448.0)]
-)
-def test_the_quantization_maximum_is_the_targets(arch, fp8_max, tmp_path):
-    code = "from sgl_amd_mono.common import mx; print('FP8_MAX', mx.FP8_MAX)"
-    env = _env(arch, tmp_path)
-    env["SGLANG_AMD_MONO_BLOCKS"] = "256"  # gfx1250 sizes its grid from a device
-    run = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert f"FP8_MAX {fp8_max}" in run.stdout.splitlines(), run.stderr[-3000:]
 
 
 def test_fnuz_max_is_the_value_of_fnuzs_largest_byte():

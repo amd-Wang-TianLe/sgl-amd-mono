@@ -188,13 +188,9 @@ def _held(hold, src, out):
     _st(ops.fp8_pack4(*h), out, 8 * i + 4)
 
 
-def fnuz_saturate(src, out):
-    """``ops.fnuz_saturate``, then ``ops.fp8_pack4`` (layout: ``_held``)."""
-    _held(ops.fnuz_saturate, src, out)
-
-
 def clamp_fp8(src, out):
-    """``mx.clamp_fp8``, then ``ops.fp8_pack4`` (layout: ``_held``)."""
+    """``mx.clamp_fp8`` (E4M3's range, which FNUZ's is not: refused on gfx942), then
+    ``ops.fp8_pack4`` (layout: ``_held``)."""
     _held(mx.clamp_fp8, src, out)
 
 
@@ -287,7 +283,6 @@ KERNELS = {
     "wave_incl_scan": (wave_incl_scan, THREADS, 1),
     "block_excl_scan": (block_excl_scan, THREADS, 1),
     "fp8_pack4": (fp8_pack4, WAVE, None),
-    "fnuz_saturate": (fnuz_saturate, WAVE, None),
     "clamp_fp8": (clamp_fp8, WAVE, None),
     "fp8_roundtrip": (fp8_roundtrip, WAVE, None),
     "fp8_to_bf16x8": (fp8_to_bf16x8, WAVE, None),
