@@ -203,7 +203,6 @@ def test_the_drafts_tail_launch_is_compiled_once(monkeypatch, dispatched):
         mbox=ints(),
         epoch=ints(),
         stamps=ints(),
-        xrow=ints(),
     )
     asked, exchanged = [], []
 
@@ -240,7 +239,7 @@ def test_the_drafts_tail_launch_is_compiled_once(monkeypatch, dispatched):
         state.peer.addresses.data_ptr(),
         5,
         *_pointers(residual, post, comb, *w, *out),
-        *_pointers(state.mbox, state.epoch, state.stamps, state.xrow),
+        *_pointers(state.mbox, state.epoch, state.stamps),
     )
     assert dispatched == [(launcher, (*want, STREAM), False)]
 
