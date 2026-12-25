@@ -771,7 +771,7 @@ route to SGLang's rule in float64 -- every expert's choice is sqrt(softplus(x . 
 gap: the best choice among the routed experts a route leaves out, less the worst among those it takes, at most 0 where
 the picks are the exact best six (`route_gap_rows ours <7 figures> ref <7 figures> bound <7 figures>; route_picks ours
 ok`). `ours` is the launch's picks on the rows its router read (the post launch's `B.x`), `ref` this rank's SGLang
-picks on the rows its gate read, `bound` what the launch's arithmetic can move the two scores at the cut by (half a
+picks on the rows its gate read, `bound` a model of the launch's rounding of the two scores at the cut (half a
 bf16 step of each logit times the rule's slope there, and 1e-4); `route_picks` says whether the launch's picks are
 six different routed experts and then the shared expert's slot. A layer routed by the token id says that it has no
 scores. Over the eight whole runs of the serving test's requests on MI355X, the runs its guards' figures are of (410
@@ -779,9 +779,12 @@ to 427 checked steps a run; 23,780 to 24,766 calls of the layers the gate routes
 every rank), the launch's gap is over 0 on 1.8 to 1.9 % of the rows, 0.0093 at the most and on no row over its bound
 (0.97 of it at the most); a rank's SGLang gap is over 0 on 3.0 to 3.3 % of its rows and 0.0216 at the most. The
 largest gaps of every run are one request's, the fifth of the single requests: 0.0061 to 0.0093 there, where a row's
-own bound reaches 0.0111, and at most 0.0025 to 0.0038 in every other request. Under the hook a call's verdict holds the
-MoE's output row by row (every row at cosine 0.9 or more, at least 4 of the 7 within the bounds); a call outside
-that says `DISAGREES`, logged only.
+own bound reaches 0.0111, and at most 0.0025 to 0.0038 in every other request. The bound is a model of the launch's
+rounding and the test does not hold it (it holds the gap to 0.02): a later run of the same requests printed gaps of
+0.00014 and 0.00015 against a bound of 0.00011, 1.36 of it at the most, on one row of one step in two layers. That
+bound is the 1e-4 and little else, the two experts at the row's cut are close to a tie, and every rank's SGLang
+route has the same gap on that row. Under the hook a call's verdict holds the MoE's output row by row (every row at
+cosine 0.9 or more, at least 4 of the 7 within the bounds); a call outside that says `DISAGREES`, logged only.
 
 **The spec's `layer.x_out` bounds are for a call whose rows the launch's router and every rank's SGLang router route
 alike**, and the comment above the declaration says so. A rank's line counts the rows on which its SGLang router and

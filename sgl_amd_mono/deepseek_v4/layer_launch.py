@@ -1068,7 +1068,7 @@ def route_gaps(x, gate, picks):
              worst among those they take. At most 0 where the picks are the best; a
              router that ranks by scores each within eps of these picks a set whose
              gap is at most 2 eps, and one that drops a row's best expert does not.
-      bound  what the launch's arithmetic can move the two scores at that cut by:
+      bound  a model of the launch's rounding of the two scores at that cut:
              eps(l_p) + eps(l_q) + ROUTE_SLACK, with l the exact logits of the worst
              pick and of the best expert left out, and eps(l) half a bf16 step of l
              times the slope of sqrt(softplus) at l (the launch rounds a logit to bf16
