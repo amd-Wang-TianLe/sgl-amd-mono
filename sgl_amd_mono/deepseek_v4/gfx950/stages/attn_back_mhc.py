@@ -9,8 +9,9 @@
             slice CTAs 0..223 gather their block of attn_out and run the slice stage; row CTAs 224 .. 224 + S - 1
             run the row stage) -> B.residual, B.x, B.post, B.comb (+ attn_out)
 
-``build_wob_mhc`` builds the launch. The draft's tail runs it on the draft's wo_a output (``t1/draft_stage.py``);
-the layer launches run the same stages as groups of their own (``t1/post_attention.py``).
+``build_wob_mhc`` builds the launch. The draft's tail runs it on the draft's wo_a output (``t1/draft_stage.py``,
+``t2/draft_stage.py``); the layer launches run the same stages as groups of their own (``t1/post_attention.py``,
+``t2/post_attention.py``).
 
 stock: per1x128, CK wo_b, aiter CustomAllreduce, mhc_post_pre (5 launches: mhc_post_pre is two).
 
