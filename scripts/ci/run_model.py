@@ -677,7 +677,10 @@ class Run:
         for i, cmd in enumerate(self.m.get("microbench", [])):
             name = f"kernel-speed-{side}-{i}"
             rc = self.sh(cmd, name, cwd=src, timeout=3600)
-            tail = (self.logs / f"{name}.log").read_text(errors="replace")[-4000:]
+            log = (self.logs / f"{name}.log").read_text(errors="replace")
+            # nanobind's leak report at each rank's exit is longer than what is shown
+            leaks = r"(nanobind: (leaked|this is)| - (leaked|\.{3})) .*\n?|See \S+?leaks\.html\n?"
+            tail = re.sub(leaks, "", log)[-4000:]
             self.result["kernel_speed"].setdefault(side, []).append(
                 {"cmd": cmd, "rc": rc, "tail": tail}
             )
