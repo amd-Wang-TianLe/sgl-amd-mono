@@ -416,8 +416,9 @@ def build_glm5_monokernel(
     QS = QK_DIM // 2 + 4
     KS = KV_LORA // 2 + 4
     PS = PE_DIM // 2 + 4
-    # Above 12 rows a launch that runs the indexer is past the 64 KB of LDS as the
-    # narrower ones lay out their arena. Such a launch packs it: the up/gate's first
+    # Above 12 rows the MoE launch that runs the indexer is past the 64 KB of LDS as
+    # the narrower ones lay out their arena; the dense launches there are not. Every
+    # launch there that runs the indexer packs it, the one layout: the up/gate's first
     # picks sit in the reduction region (FIRST_PICK_OFF) and the MoE's route weights
     # in the keys region (DNW_OFF)
     PACKED_ARENA = S > 12 and with_indexer

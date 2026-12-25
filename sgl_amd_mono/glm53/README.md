@@ -132,8 +132,9 @@ MFMAs. At 12 and 16 rows they do not, so there a workgroup stages half of each r
 pair of an expert's up/gate tiles, one each half of K, and the second adds its sums to the first's in the order one
 workgroup adds them at 8 rows (`gfx942/layout.COMPACT_ROWS`); down keeps its products in memory instead of LDS. An
 expert's weights are still read once a step, and a row's sums do not depend on the launch's other rows. At 16 rows a
-launch that runs an indexer packs its arena to fit: the up/gate's first picks share the reduction region, and the
-MoE's route weights the keys region.
+launch that runs an indexer packs its arena: the up/gate's first picks share the reduction region, and the MoE's
+route weights the keys region. The MoE layer's needs that to fit; the dense layers' would fit without and take the
+same layout.
 
 The tail stages 4 rows' normed activations at a time. At 8 rows a workgroup stages half of each row's K and a tile's
 two halves run on two workgroups, so the LM head is read once. At 12 and 16 rows the tail runs its tiles once for

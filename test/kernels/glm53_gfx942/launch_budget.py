@@ -121,8 +121,8 @@ CELLS = [(kind, rows) for kind in KINDS for rows in WIDTHS]
 ON_BF16 = {kind: kind[: -len("_bf16")] for kind in KINDS if kind.endswith("_bf16")}
 # The launches above 8 rows, where the MoE stages half of each row's K in a CTA's LDS
 # and keeps down's products out of it (``layout.COMPACT_ROWS``): every kind at 12 and
-# at 16 rows (at 16 a launch that runs an indexer packs its arena to fit,
-# ``PACKED_ARENA`` in the builder)
+# at 16 rows (at 16 a launch that runs an indexer packs its arena, ``PACKED_ARENA``
+# in the builder: the MoE one to fit, the dense ones for the one layout)
 WIDER = {12: tuple(KINDS), 16: tuple(KINDS)}
 # The LDS such a launch takes at most, in bytes: (one without an indexer, one that
 # runs an indexer). The builder lays a launch's LDS out, so the bytes are the same

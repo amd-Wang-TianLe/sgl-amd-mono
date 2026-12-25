@@ -14,9 +14,9 @@ by side; ``test/kernels/test_glm53_gfx942_compile.py`` compiles every launch and
 minutes.
 
 Above 8 rows a launch's MoE takes another path (``launch_budget.WIDER``): every kind
-at 12 and at 16 rows, where a launch that runs an indexer packs its arena to fit.
-Each kind's launches at both (``TIGHTEST_WIDE``) are compiled here as well, and held
-to the LDS they take (``WIDE_LDS``).
+at 12 and at 16 rows. At 16 a launch that runs an indexer packs its arena, which the
+MoE one needs to fit. Each kind's launches at both (``TIGHTEST_WIDE``) are compiled
+here as well, and held to the LDS they take (``WIDE_LDS``).
 
 A launch keeps nothing on the stack: its code has no instruction that reads or writes
 the private segment, but the tail's past 8 rows, whose instructions on it are held to
