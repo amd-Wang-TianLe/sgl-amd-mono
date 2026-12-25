@@ -623,7 +623,8 @@ def test_every_layer_runs_as_a_launch_from_the_embedding_rows(rows, width):
 
 
 @pytest.mark.parametrize(
-    "before, rows, width", [(7, 5, 8), (8, 5, 8), (12, 9, 12), (15, 13, 16)]
+    "before, rows, width",
+    [(7, 5, 8), (8, 5, 8), (11, 9, 12), (12, 9, 12), (15, 13, 16), (16, 13, 16)],
 )
 def test_layer_0_s_pad_rows_hold_nothing_of_an_earlier_step(before, rows, width):
     # an earlier step of more rows at the same width: where it filled the width the
@@ -699,7 +700,8 @@ def test_every_layer_runs_as_a_launch_from_the_step_s_tokens(rows, width):
 
 
 @pytest.mark.parametrize(
-    "before, rows, width", [(7, 5, 8), (8, 5, 8), (12, 9, 12), (15, 13, 16)]
+    "before, rows, width",
+    [(7, 5, 8), (8, 5, 8), (11, 9, 12), (12, 9, 12), (15, 13, 16), (16, 13, 16)],
 )
 def test_layer_0_s_pad_ids_hold_nothing_of_an_earlier_step(before, rows, width):
     # an earlier step of more rows at the same width: the ids it left in the width's
