@@ -475,8 +475,9 @@ def dense_excess(
     admission sets ``STOCK_OFF_THE_STREAM`` SGLang's is read off that stream too, on
     the launch's FFN input ``a`` (``dense.stock_r_vs_fp32.rel``), and the ratio is
     taken to that (``dense.excess_sym.rel``). The two distances are norms over the
-    step's rows, and their ratio spreads as one over the root of the row count: a step
-    of one row reports it as ``dense.excess_sym_1row.rel``, which has a wider bound."""
+    step's rows, and their ratio spreads as one over the root of the row count where
+    the rows differ (the rows of near-identical requests narrow it less): a step of
+    one row reports it as ``dense.excess_sym_1row.rel``, which has a wider bound."""
     mine = values["dense.x_vs_fp32.rel"]
     if getattr(isa("admission"), "STOCK_OFF_THE_STREAM", False):
         read = _rel(_off_the_stream(a, stock, dtype), f32)
