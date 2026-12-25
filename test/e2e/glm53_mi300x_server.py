@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The GLM-5.3 servers that the monokernel serving test launches on MI300X (gfx942):
 TP8 on the FP8 checkpoint, decode steps, and with ``MTP`` the NextN draft's verify
-steps. The launches take steps of up to 8 rows there.
+steps. The launches take steps of up to 16 rows there.
 
 The command is SemiAnalysis InferenceX's FP8 MTP recipe of the model at TP8 with
 expert parallel off (its MI355X recipe: InferenceX has none of the model for MI300X),
@@ -80,5 +80,5 @@ def mtp(draft_tokens):
 
 
 # SGLang's default is 3 proposal steps and 4 verify rows per request: verify steps of
-# 1 and 2 requests run the launches (4 and 8 rows)
+# 1 to 4 requests run the launches (4, 8, 12 and 16 rows)
 MTP = mtp(4)

@@ -1,36 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 """The GLM-5.3 gfx942 (MI300X) layer launch on random weights in SGLang's layouts,
 under torchrun at TP8 (``glm53_gfx942/check_layer.py`` and the scripts beside it), at
-the widths the spec builds there, 2, 4 and 8 rows. As ``test_glm53_kernels.py`` checks
-gfx950's: each launch kind finishes on every rank with no error word and the same
-output, on the bf16 and the FP8 MLA cache, and writes exactly its live rows' cache
-rows (none of a pad row's), also with the pad row's input zeros, as a served step
-has it; an 8-row step of 2 requests' verify rows equals a 4-row launch of each
-request, and lists every row's keys as its 4-row launch lists them where the level the
-top-k select stops at orders the list (a 2-row launch's select holds fewer candidates,
-and a 4-row step parts from 2-row launches on exactly the rows between the two); a
-graph of the model order's first launches, and of layer 0, the dense
-layers, the first MoE layers and the tail, replays the eager step bitwise, for one
-request a row, for verify rows and beside a pad row fed zeros; every selected token
-of a row past 2048 keys is a pair tagged with its indexer launch's tag that holds
-the slot the launch publishes; a dense layer's MLP and the tail's logits are within
-the spec's bounds against f32 references, and fail them with a scale or the final norm
-off; layer 0 from the token ids, which the build uses where the launch can read
-SGLang's embedding rows in place, equals the dense launch fed the gathered embedding
-rows, which it uses elsewhere; and every indexer row's list is the
-exact top-k of the launch's scores in the selection's order (``check_topk.py``), on
-random, tied, zero and recency-heavy index caches, at about 8K and 300K keys (and for
-layer 0 and a dense layer at 8K and 128K).
+the widths the spec builds there, 2, 4, 8, 12 and 16 rows. As
+``test_glm53_kernels.py`` checks gfx950's: each launch kind finishes on every rank
+with no error word and the same output, on the bf16 and the FP8 MLA cache, and writes
+exactly its live rows' cache rows (none of a pad row's), also with the pad row's input
+zeros, as a served step has it; each 4 rows of an 8-, a 12- and a 16-row step equal a
+4-row launch on them (one request a row, also beside pad rows, and 2, 3 and 4 requests'
+verify rows; the MoE layers and the dense ones), a 12-row step of 2 requests of 6 verify
+rows the 8-row launch of each, and an 8-row step lists every row's keys as its
+4-row launch lists them where the level the top-k select stops at orders the list (a
+2-row launch's select holds fewer candidates, and a 4-row step parts from 2-row
+launches on exactly the rows between the two); a graph of the model order's first
+launches, and of layer 0, the dense layers, the first MoE layers and the tail, replays
+the eager step bitwise, for one request a row, for verify rows and beside a pad row
+fed zeros; every selected token of a row past 2048 keys is a pair tagged with its
+indexer launch's tag that holds the slot the launch publishes; a dense layer's MLP and
+the tail's logits are within the spec's bounds against f32 references, and fail them
+with a scale or the final norm off; layer 0 from the token ids, which the build uses
+where the launch can read SGLang's embedding rows in place, equals the dense launch
+fed the gathered
+embedding rows, which it uses elsewhere; and every indexer row's list is the exact
+top-k of the launch's scores in the selection's order (``check_topk.py``), on random,
+tied, zero and recency-heavy index caches, at about 8K and 300K keys (and for layer 0
+and a dense layer at 8K and 128K).
 
 What gfx942 alone has: a MoE launch's attention and MLP against f32 references, within
 the spec's bounds (``--check-attn``, ``--check-moe``: the FP8 arithmetic there is not
 gfx950's); the index keys a launch caches against SGLang's writer of that cache on
 gfx942, byte for byte and scale for scale (``check_index_key.py``); a row of more than
 64 x 8,192 keys, which selects on more than 64 slices (74 and 128 here); cached
-index keys that hold FNUZ's NaN byte, which score 0; and a MoE launch's routing with
+index keys that hold FNUZ's NaN byte, which score 0; a MoE launch's routing with
 selection biases of a checkpoint's size, where its experts are the top eight of its
 own scores plus the f32 bias, and where handed the biases rounded to bf16 it follows
-those, which are other experts (``--check-route``).
+those, which are other experts (``--check-route``); and a step past 8 rows on index
+scores a part in a thousand apart, where the level a row's top-k select stops at
+orders its list: the rows equal 4-row launches on them there too, a row with a few
+keys more in the select's first bucket than a 4-row launch's select holds among them
+(``--close-scores``).
 
 Needs gfx942 GPUs, and runs on 8 of them: TP8, as served. On a host with 2 to 7 it
 runs on 4 or 2, each rank holding a TP8 shard (``--shard-tp 8``): the launches are the
@@ -94,6 +101,10 @@ CLOSE_POSITIONS_2 = "3855,3856,3857,3858"
 # to theirs score among them. The first request's rows hold no more than the 4,096
 # whichever do, the second's more
 CLOSE_VERIFY_POSITIONS = "4092,4097"
+# the rows of a step past 8 rows: around the 4,096, then up to some hundreds past it
+CLOSE_POSITIONS_WIDE = (
+    "4095,4096,4097,4098,4100,4104,4112,4128,4160,4192,4193,4194,4224,4352,4533,4534"
+)
 
 
 @unittest.skipIf(RANKS < 2, "needs gfx942 GPUs: 8 for TP8, at least 2")
@@ -145,7 +156,8 @@ class TestMonoGlm53Gfx942Kernels(CustomTestCase):
                 )
 
     def test_graph_replays_equal_the_eager_step(self):
-        # 3 shared launches, an indexer launch, 3 shared, an indexer launch
+        # 3 shared launches, an indexer launch, 3 shared, an indexer launch. 200
+        # replays: a hand-off that is a barrier short shows in one of a few hundred
         for kv in MLA_CACHES:
             with self.subTest(kv=kv):
                 self._check(
@@ -154,7 +166,7 @@ class TestMonoGlm53Gfx942Kernels(CustomTestCase):
                     "--launches",
                     "8",
                     "--replays",
-                    "20",
+                    "200",
                     "--rowsets",
                     "p0,v4",
                     "--kv",
@@ -167,7 +179,7 @@ class TestMonoGlm53Gfx942Kernels(CustomTestCase):
             "--launches",
             "8",
             "--replays",
-            "20",
+            "200",
             "--rowsets",
             "p1",
             "--kv",
@@ -186,7 +198,7 @@ class TestMonoGlm53Gfx942Kernels(CustomTestCase):
                     "--launches",
                     "7",
                     "--replays",
-                    "20",
+                    "200",
                     "--rowsets",
                     "p1,v4",
                     "--kv",
@@ -194,8 +206,34 @@ class TestMonoGlm53Gfx942Kernels(CustomTestCase):
                 )
 
     def test_a_wide_step_s_rows_equal_4_row_launches_on_them(self):
-        # each run of 4 rows of the 8-row step against a 4-row launch on them,
-        # bitwise: one request a row and 4 verify rows a request
+        # each run of 4 rows of the 8-, the 12- and the 16-row step against a 4-row
+        # launch on them, bitwise: one request a row, the same with the last row and
+        # with the last three rows pad rows (a decode step of 9 or of 13 requests has
+        # three), and 4 verify rows a request. Above 8 rows the MoE's up/gate tiles
+        # run on a pair of workgroups and its down keeps its products in memory: a
+        # row's sums are those of the 4-row launch. A dense layer's MLP takes the same
+        # tiles there, an expert-shaped slice for an expert
+        for kind, launches in (("model", "4"), ("dense", "3")):
+            for kv in MLA_CACHES:
+                with self.subTest(kind=kind, kv=kv):
+                    self._check(
+                        "--kind",
+                        kind,
+                        "--launches",
+                        launches,
+                        "--rowsets",
+                        "p0,p1,p3,v4",
+                        "--kv",
+                        kv,
+                        "--split-check",
+                        "4",
+                        rows="8,12,16",
+                    )
+
+    def test_two_requests_of_6_verify_rows_equal_an_8_row_launch_of_each(self):
+        # the 12-row step of 2 requests' 6 verify rows against the launch the forward
+        # runs one such request on, its 6 rows and 2 pad rows fed zeros at 8 rows,
+        # bitwise: a request's rows end inside one of the 12-row launch's runs of 4
         for kv in MLA_CACHES:
             with self.subTest(kv=kv):
                 self._check(
@@ -204,12 +242,12 @@ class TestMonoGlm53Gfx942Kernels(CustomTestCase):
                     "--launches",
                     "4",
                     "--rowsets",
-                    "p0,v4",
+                    "v6",
                     "--kv",
                     kv,
                     "--split-check",
-                    "4",
-                    rows="8",
+                    "6",
+                    rows="12",
                 )
 
     def test_an_8_row_step_selects_at_the_level_of_a_4_row_launch(self):
@@ -265,6 +303,30 @@ class TestMonoGlm53Gfx942Kernels(CustomTestCase):
             "--split-check",
             "2",
             rows="4",
+        )
+
+    def test_a_step_past_8_rows_selects_at_the_level_of_a_4_row_launch(self):
+        # past 8 rows a launch stops where a 4-row launch does too (16 rows: the
+        # widest launch, and its region would hold more): the rows' first buckets
+        # hold a few fewer and a few more than a 4-row launch's select holds, and
+        # every row's list is its 4-row launch's entry for entry
+        self._check(
+            "--kind",
+            "index",
+            "--launches",
+            "1",
+            "--steps",
+            "1",
+            "--kv",
+            "fp8",
+            "--rowsets",
+            "p0",
+            "--positions",
+            CLOSE_POSITIONS_WIDE,
+            "--close-scores",
+            "--split-check",
+            "4",
+            rows="12,16",
         )
 
     def test_dense_mlp_within_its_bounds(self):
@@ -354,8 +416,9 @@ class TestMonoGlm53Gfx942Kernels(CustomTestCase):
         )
 
     def test_a_row_past_64_slices_selects_the_exact_top_k(self):
-        # 74 and 128 slices a row: at 2 rows the rows' slices interleave, at 4 and 8
-        # each row takes a run of 128 tasks over two and four rounds of the grid
+        # 74 and 128 slices a row: at 2 rows the rows' slices interleave, at 4, 8, 12
+        # and 16 each row takes a run of 128 tasks over two, four, six and eight rounds
+        # of the grid
         self._check("--pos", "600000,1048000", "--caches", "random,ties", script=TOPK)
 
 

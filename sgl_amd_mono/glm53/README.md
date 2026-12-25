@@ -10,7 +10,7 @@ With HiCache (`--enable-hierarchical-cache`) the launches read and write SGLang'
 each launch takes its layer's caches from the pool's getters, which wait for HiCache's load of that layer. The other
 KV offloads (LMCache, FlexKV, the decode side's offload) keep SGLang's forward.
 
-On MI300X (gfx942) the launches run at TP8 and up to 8 rows: see [gfx942](#gfx942-mi300x).
+On MI300X (gfx942) the launches run at TP8 and up to 16 rows: see [gfx942](#gfx942-mi300x).
 
 ## Files
 
@@ -120,12 +120,25 @@ rank. sgl-project/sglang#50870 (merged) fixes the sparse MLA kernels; ROCm/aiter
 | --- | --- |
 | launches | every layer and the tail: the dense layers 0 to 2 and the 18 MoE layers that run their own indexer (every fourth from 6), and the 57 MoE layers that reuse the previous layer's top-k |
 | SGLang's own ops in a step | none between the step's tokens and the logits: layer 0 starts from the tokens, as on gfx950, and reads SGLang's embedding rows in place. Where its launch cannot read them (`admission.embed_reasons`, logged at startup), the embedding and its all-reduce, and layer 0 is a dense launch on their rows, which gives the same bits |
-| widths | 2, 4, 8: decode steps of 1 to 8 rows, MTP verify steps of 1 and 2 requests (4 draft tokens) |
+| widths | 2, 4, 8, 12, 16: decode steps of 1 to 16 rows, MTP verify steps of 1 to 4 requests (4 draft tokens) |
 | TP size, checkpoint | 8; `zai-org/GLM-5.3` (FP8, FNUZ as SGLang holds it there), bf16 or FP8 MLA cache |
 | NextN draft | SGLang's forward: the launches take the target's decode and verify steps, and the startup log says so (`draft.py`) |
 
 A step is one run of 78 launches and the tail (`mixed.MixedBuilt`), after SGLang's embedding, settled (`fold`),
-where layer 0 does not start from the tokens. A step past 8 rows runs SGLang's forward.
+where layer 0 does not start from the tokens. A step past 16 rows runs SGLang's forward.
+
+A workgroup's 64 KB of LDS hold a launch of up to 8 rows with every row's FP8 activation staged for the MoE's
+MFMAs. At 12 and 16 rows they do not, so there a workgroup stages half of each row's K: a pair of workgroups runs a
+pair of an expert's up/gate tiles, one each half of K, and the second adds its sums to the first's in the order one
+workgroup adds them at 8 rows (`gfx942/layout.COMPACT_ROWS`); down keeps its products in memory instead of LDS. An
+expert's weights are still read once a step, and a row's sums do not depend on the launch's other rows. At 16 rows a
+launch that runs an indexer packs its arena to fit: the up/gate's first picks share the reduction region, and the
+MoE's route weights the keys region.
+
+The tail stages 4 rows' normed activations at a time. At 8 rows a workgroup stages half of each row's K and a tile's
+two halves run on two workgroups, so the LM head is read once. At 12 and 16 rows the tail runs its tiles once for
+each 4 rows, reading the LM head 3 and 4 times, and its code keeps values on the stack: the only launches whose code
+does (`test/kernels/glm53_gfx942/launch_budget.py`, `STACK_USES`).
 
 A launch that runs the indexer shares SGLang's index key cache: the keys SGLang's prefill wrote, and the keys it
 writes for SGLang's later steps. On gfx942 SGLang's indexer caches a key as FNUZ bytes over a power-of-two scale,

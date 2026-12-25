@@ -27,7 +27,7 @@ W_UK and W_UV packed from SGLang's per-tensor FP8 w_kc and w_vc, the router and 
 indexer's weights_proj packed for the MFMA tiles, the indexer's k LayerNorm in f32,
 one bf16 rotary table, and the dense layers' MLPs as expert-shaped slices.
 
-On gfx942 (MI300X) the launches run at TP8 on the FP8 checkpoint and up to 8 rows
+On gfx942 (MI300X) the launches run at TP8 on the FP8 checkpoint and up to 16 rows
 (``gfx942/admission.py``, ``mixed.py``). Every layer is a launch where a launch can
 share SGLang's index key cache: a step is the 78 launches, layer 0 from the step's
 tokens as above, and the tail. Where layer 0's launch cannot read the embedding it

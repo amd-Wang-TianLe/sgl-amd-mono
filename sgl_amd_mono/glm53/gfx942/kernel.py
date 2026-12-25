@@ -94,6 +94,7 @@ from sgl_amd_mono.common.ops import rsrc as _rsrc
 from sgl_amd_mono.common.ops import uniform as _uniform
 from sgl_amd_mono.common.ops import uniform_f32 as _uniform_f32
 from sgl_amd_mono.common.ops import (
+    wait_vmem,
     wave_max,
     wave_umax,
     write_lane_i32,
@@ -415,6 +416,11 @@ def build_glm5_monokernel(
     QS = QK_DIM // 2 + 4
     KS = KV_LORA // 2 + 4
     PS = PE_DIM // 2 + 4
+    # Above 12 rows a launch that runs the indexer is past the 64 KB of LDS as the
+    # narrower ones lay out their arena. Such a launch packs it: the up/gate's first
+    # picks sit in the reduction region (FIRST_PICK_OFF) and the MoE's route weights
+    # in the keys region (DNW_OFF)
+    PACKED_ARENA = S > 12 and with_indexer
     KT_OFF = SPLIT_Q_HEADS * QS
     PT_OFF = KT_OFF + SPLIT_KEYS * KS
     # The input projection stages up to SAMPLE_ROWS samples' normalized activations in
@@ -438,11 +444,32 @@ def build_glm5_monokernel(
     # activations, and sparse attention.  Metadata, reductions, and outputs live
     # after that common X region because they are simultaneously live in GEMVs.
     SPLIT_X_WORDS = PT_OFF + SPLIT_KEYS * PS
-    # a row this launch appends, staged by split as bf16 pairs (latent then k_pe):
-    # above COMPACT_ROWS, after the split tiles; else in the q or reduction region
+    # a row this launch appends, staged by split as bf16 pairs (latent then k_pe): in
+    # the q or reduction region. Above COMPACT_ROWS split stages none: a wave takes
+    # the rows of its own keys from the cache tasks' pairs (``new_row_in``), which it
+    # finds by the slots of the atom KV cache layout
     NEW_ROW_WORDS = QK_DIM // 2
-    NEW_ROWS_PAST_SPLIT = S > COMPACT_ROWS
-    NEW_ROWS_X = (SPLIT_X_WORDS + 3) // 4 * 4
+    assert S <= COMPACT_ROWS or use_atom_kv_cache, (
+        "a launch above COMPACT_ROWS reads the atom KV cache layout"
+    )
+    # Above COMPACT_ROWS every row's FP8 activation (6 KB a row) and the MoE down's
+    # mids and products are past gfx942's LDS. Such a launch still streams each expert
+    # the step uses (a dense MLP: each slice) once, every row that takes it an MFMA
+    # column:
+    # - up/gate stages half of every row's K in a CTA (WIDE_UG). A CTA runs two
+    #   eight-intermediate tiles (the halves of a 16-row weight group) on its half:
+    #   waves 0-3 the first tile, waves 4-7 the second, each wave the units a wave of
+    #   a narrower launch runs. The CTA of the first K half hands each tile's sums to
+    #   the CTA of the second (``ugh`` pairs), which adds its waves' to them: the eight
+    #   waves' sums of a tile are added in wave order, as one CTA of a narrower launch
+    #   adds them.
+    # - the MoE's down (WIDE_MOE) keeps every row's mids and its slots of the expert
+    #   groups in LDS, and its products in this CTA's ``dnp`` words instead of LDS; it
+    #   adds them in the order a narrower launch does. (A dense MLP's down sums in
+    #   registers and holds only the mids.)
+    WIDE_UG = S > COMPACT_ROWS
+    WIDE_MOE = WIDE_UG and not dense_experts
+    XQ_HALF_STRIDE = HIDDEN // 8 + 4
     # Expert jobs (S > 1, X region words): down's FP8 mid, then its products a
     # (row group, row, unit); up/gate writes its expert groups past both and its
     # activations: [0] the group count, [1 + g] group g's expert, then the slots.
@@ -456,7 +483,19 @@ def build_glm5_monokernel(
     DN_PROD_STRIDE = MOE_SLOTS * DN_KU * 16 + 4
     DN_PROD_OFF = S * MOE_SLOTS * MID_STRIDE
     DN_PROD_WORDS = 2 * S * DN_PROD_STRIDE
-    O_STRIPS = 2 if TP2_WIDE and not attention_ptpc else 1
+
+    # q_b and W_o stage every row's input (bf16) for their MFMAs' columns. Above
+    # COMPACT_ROWS, rows whose inputs are past the X region the input projection's
+    # sweep leaves are staged a half of each wave's K at a time, the weights of the
+    # second half issued behind the first's products: the units keep their order, so
+    # the sums are those of one pass
+    def k_strips(k):
+        """The passes over the K of a stage that stages ``k`` elements a row."""
+        wide = S > COMPACT_ROWS and S * k // 2 > SAMPLE_ROWS * HIDDEN // 2
+        return 2 if wide and not attention_ptpc else 1
+
+    QB_STRIPS = k_strips(Q_LORA)
+    O_STRIPS = 2 if TP2_WIDE and not attention_ptpc else k_strips(O_K)
     # Wide TP2 A4W4 accumulates directly, so it only needs space for the packed
     # mids alongside the jobs, not an LDS product tile.
     DEDUP = (
@@ -478,6 +517,13 @@ def build_glm5_monokernel(
             DOWN_X_WORDS if TP2_WIDE_A4W4 else DN_PROD_OFF + DN_PROD_WORDS,
         )
     )
+    # a wide launch's down: its slots a (group, row), past the mids
+    DN_SLOT_OFF = S * MOE_SLOTS * MID_STRIDE
+    if WIDE_UG and not TP2_WIDE_TAIL:
+        assert DEDUP or dense_experts, "a wide launch runs the unpacked expert jobs"
+        JOB_OFF = max(
+            S * XQ_HALF_STRIDE, DN_SLOT_OFF + MOE_GROUPS * S if WIDE_MOE else 0
+        )
     JOB_SLOT_OFF = JOB_OFF + 1 + MOE_GROUPS
     # Wide TP2 packs each expert's slots in 4-bit fields (zero: not picked).
     # Other variants keep one word per (group, row) (-1: not picked).
@@ -485,23 +531,27 @@ def build_glm5_monokernel(
     PACKED_JOB_SLOTS = GROUPED_DOWN
     assert not PACKED_JOB_SLOTS or MOE_SLOTS <= 16
     JOB_SLOT_WORDS = ((S + 7) // 8) * N_EXPERTS if PACKED_JOB_SLOTS else MOE_GROUPS * S
+    if WIDE_UG:  # only the MoE's down reads the slots: it finds them again
+        JOB_SLOT_WORDS = 0
     # above 4 rows, past the slots: each expert's first pick (row-major), while
     # unpacked up/gate finds the step's distinct experts
     FIRST_PICK_OFF = JOB_SLOT_OFF + JOB_SLOT_WORDS
     # the tail's normed bf16 rows a sweep
     HEAD_SWEEP_ROWS = min(S, SAMPLE_ROWS)
     X_STAGES = max(
-        NEW_ROWS_X + S * NEW_ROW_WORDS if NEW_ROWS_PAST_SPLIT else 0,
         FIRST_PICK_OFF if S > COMPACT_ROWS or TP2_WIDE_A4W4 else 0,
         # the expert jobs' slots end inside the region: a dense launch's above 4 rows
         # end past the four staged rows and the split tile
         FIRST_PICK_OFF if S > 1 else 0,
         FIRST_PICK_OFF + N_EXPERTS
-        if S > 4 and not dense_experts and not PACKED_JOB_SLOTS
+        if S > 4 and not dense_experts and not PACKED_JOB_SLOTS and not PACKED_ARENA
         else 0,
         SAMPLE_TILE * HIDDEN // 2,
         S * O_K // (2 * O_STRIPS) if TP2_WIDE and not tail else 0,
-        S * HIDDEN // 4,
+        # above COMPACT_ROWS, every row's q_a and o pairs of a K strip
+        S * Q_LORA // (2 * QB_STRIPS) if S > COMPACT_ROWS and not tail else 0,
+        S * O_K // (2 * O_STRIPS) if S > COMPACT_ROWS and not tail else 0,
+        0 if WIDE_UG else S * HIDDEN // 4,
         SPLIT_X_WORDS,
         0 if index_paged else index_max_seq,
         DOWN_X_WORDS,
@@ -562,7 +612,7 @@ def build_glm5_monokernel(
     ROUTE_WORDS = TOP_K + 64
     STASH_WORDS = 10 * 64
     ROUTE_OFF = X_WORDS - (WAVES * ROUTE_WORDS + S * STASH_WORDS if EARLY_ISSUE else 0)
-    assert ROUTE_OFF >= S * HIDDEN // 4
+    assert WIDE_UG or ROUTE_OFF >= S * HIDDEN // 4
     MISC_OFF = X_WORDS
     MISC_WORDS = max(
         8 + S * (XQ_GROUPS if PER32 else XQ_BLOCKS),
@@ -572,6 +622,15 @@ def build_glm5_monokernel(
     KEYS_OFF = MISC_OFF + MISC_WORDS
     DNW_OFF = KEYS_OFF + LDS_KEYS
     RED_OFF = DNW_OFF + S * MOE_SLOTS
+    if PACKED_ARENA:
+        # the route weights behind the MoE's keys, in the keys region's words only
+        # the indexer's stages use (the selection's counts, read no more by the MoE);
+        # the first picks in the reduction region, which nothing holds from the
+        # router's logits to the first up/gate job's accumulators
+        assert LDS_KEYS >= 2 * S * MOE_SLOTS and RED_WORDS >= N_EXPERTS
+        DNW_OFF = KEYS_OFF + S * MOE_SLOTS
+        RED_OFF = KEYS_OFF + LDS_KEYS
+        FIRST_PICK_OFF = RED_OFF
     OUT_OFF = RED_OFF + RED_WORDS
     # UK writes its 128-row result straight from the reduction tile to q_lat;
     # all remaining stages need at most these compact output tiles.
@@ -579,10 +638,10 @@ def build_glm5_monokernel(
         S * ROW_TILE,
         S * 2 * UG_TILE,
         UV_TILE,
-        # an indexer launch's new rows, staged from the reduction region's first
-        # whole 4 words on
+        # an indexer launch's new rows up to COMPACT_ROWS, staged from the reduction
+        # region's first whole 4 words on
         S * NEW_ROW_WORDS - RED_WORDS + (-RED_OFF % 4)
-        if with_indexer and not NEW_ROWS_PAST_SPLIT
+        if with_indexer and S <= COMPACT_ROWS
         else 0,
     )
     WORK_WORDS = OUT_OFF + OUT_WORDS
@@ -1017,6 +1076,51 @@ def build_glm5_monokernel(
                 return issued.pop() if issued else load_all()
 
             v = spin_until(first_then_all, pending)
+            outs_, e = [], 0
+            for _, _, n in specs:
+                outs_.append([v[e + 2 * q] for q in range(n)])
+                e += 2 * n
+            return outs_
+
+        def poll_under(specs, between):
+            """``poll(specs, between=between)`` of one batch of this GPU's pairs, its
+            first loads checked ahead of the retry loop. A wave's loads come back in
+            the order it issued them and a retry's loads follow those ``between()``
+            issued, so a check at the loop's head waits for all of them. Checked on
+            their own, the first loads wait for none issued behind them: those of
+            ``between()`` stay in flight while the polled words are used."""
+
+            def load_all():
+                words = []
+                for b, i, n in specs:
+                    w = fx.Vector(
+                        bo.buffer_load(
+                            _rsrc(b),
+                            fx.Int32(i) * 2,
+                            vec_width=2 * n,
+                            dtype=T.i32,
+                            cache_modifier=CM_DEV,
+                        )
+                    )
+                    words += [w[e] for e in range(2 * n)]
+                return fx.Vector.from_elements(words, fx.Int32)
+
+            nw = sum(2 * n for _, _, n in specs)
+
+            def pending(v):
+                bad = v[1] != tag
+                for e in range_constexpr(3, nw, 2):
+                    bad = bad | (v[e] != tag)
+                return bad
+
+            v = load_all()
+            between()
+            if pending(v):
+                v = spin_until(load_all, pending)
+                # the retry's loads followed those of ``between()``: all are back
+                # before the two paths join, or the code past the join would wait
+                # on them when it took no retry as well
+                wait_vmem()
             outs_, e = [], 0
             for _, _, n in specs:
                 outs_.append([v[e + 2 * q] for q in range(n)])
@@ -1997,6 +2101,51 @@ def build_glm5_monokernel(
                 bits = bits | lds_ld(misc, w).bitcast(fx.Int32)
             return _uniform(bits)
 
+        def stage_xq_half(kh, between=None):
+            """A wide launch (WIDE_UG): K half ``kh`` (0 or 1, this CTA's) of every row's
+            packed FP8 activation into LDS, a row a XQ_HALF_STRIDE in ``f8_word`` order
+            from the half's first K, and every row's block scales into misc[8:], as
+            ``stage_xq`` leaves them. ``between()``: run after the poll's loads are
+            issued."""
+            half = HIDDEN // 8  # a row's words of a K half
+            n2 = S * half // 2 // THREADS
+            nsc = (S * XQ_BLOCKS + THREADS - 1) // THREADS
+            assert S * half % (2 * THREADS) == 0 and half % 16 == 0
+
+            def src(i):
+                # pair i of this thread, among the staged halves row-major: its row's
+                # pair of the whole activation
+                j = tid + i * THREADS
+                return (j // (half // 2)) * half + kh * (half // 2) + j % (half // 2)
+
+            xq_specs = [(mb("xq"), src(i) * 2, 2) for i in range(n2)] + [
+                (mb("xqs"), fx.min(tid + i * THREADS, S * XQ_BLOCKS - 1), 1)
+                for i in range(nsc)
+            ]
+            if const_expr(between is None or PACKED_ARENA):
+                # a 16-row launch that runs an indexer has no vector register left
+                # for the check ahead of the loop: its poll checks at the loop's head
+                got = poll(xq_specs, batch=n2 + nsc, between=between)
+            else:
+                # the weights ``between()`` issues stay in flight under the check
+                got = poll_under(xq_specs, between)
+            for i in range_constexpr(n2):
+                j = tid + i * THREADS
+                for e in range_constexpr(2):
+                    w = (j % (half // 2)) * 2 + e  # the word within the row's half
+                    lds_st(
+                        xs,
+                        (j // (half // 2)) * XQ_HALF_STRIDE + f8_word(w * 4),
+                        got[i][e].bitcast(fx.Float32),
+                    )
+            for i in range_constexpr(nsc):
+                if tid + i * THREADS < S * XQ_BLOCKS:
+                    lds_st(
+                        misc,
+                        8 + tid + i * THREADS,
+                        got[n2 + i][0].bitcast(fx.Float32),
+                    )
+
         def st_f8(k, q0, q1):
             """LDS FP8 activation bytes k, k + 1 (k even, held by this lane; lane ^ 1 holds
             k ^ 2) in ``f8_word`` order.  Call from the whole wave."""
@@ -2760,6 +2909,12 @@ def build_glm5_monokernel(
             """Loader of input rows sample_base + s, elements k .. k + 3, for (s, k) pairs."""
 
             def f(sks):
+                if const_expr(S > COMPACT_ROWS and with_indexer):
+                    # a launch above 8 rows that runs the indexer: a sweep's row
+                    # addresses are computed where the sweep loads them. Hoisted out of
+                    # the stage, those of every row of the launch stay in registers
+                    # across it
+                    sks = [(s, _fresh(k)) for s, k in sks]
                 if const_expr(x_pushed):  # the rows pushed to every rank
                     got = poll(
                         [
@@ -2839,8 +2994,9 @@ def build_glm5_monokernel(
                     pre = None
                 publish(sample_base, group_count, acc, scales)
 
-        # the K of every row that front_strips stages at a time: four a thread
-        FRONT_STRIP_K = 4 * THREADS
+        # the K of every row that front_strips stages at a time: four a thread or,
+        # where the rows' LDS does not hold as many of every row (above 12 rows), two
+        FRONT_STRIP_K = (4 if 4 * THREADS * S <= SAMPLE_TILE * HIDDEN else 2) * THREADS
 
         def front_put(t, tile, published, acc, sample_base, group_count, boxes):
             """A front tile's row reduction and its rows' partial sums of samples
@@ -2862,48 +3018,46 @@ def build_glm5_monokernel(
                     put(mb(boxes[1]), s * (KV_LORA + PE_DIM) + row - Q_LORA, v)
 
         def front_strips(t, tiles, k0, kn, boxes):
-            """``front_part`` of a launch of more than NORM_ROWS and up to COMPACT_ROWS
-            rows that reads them straight from ``h_in``: every row in one pass of the
-            MFMAs, whose 16 columns hold them, where sweeps of SAMPLE_TILE rows run
-            the tile's MFMAs and its reduction once a sweep and wait a memory round
-            trip for each later sweep's rows with the weights idle in registers.
+            """``front_part`` of a launch of more than NORM_ROWS rows, a strip of
+            which the rows' LDS holds, that reads them straight from ``h_in``: every
+            row in one pass of the MFMAs, whose 16 columns hold them, where sweeps of
+            SAMPLE_TILE rows run the tile's MFMAs and its reduction once a sweep and
+            wait a memory round trip for each later sweep's rows with the weights
+            idle in registers.
 
             The rows' LDS holds SAMPLE_TILE rows of the whole K, so every row of
             FRONT_STRIP_K of it. A longer range goes in strips of each wave's K
             (W_o's O_STRIPS scheme): a strip of every row is staged, every wave runs
             that strip's units, and so a wave's sum keeps its units' order. A thread
-            stages four K a row a strip, of its own wave's K, and every load of the
-            task goes out at its start."""
+            stages FRONT_STRIP_K / THREADS K a row a strip (KT: two pair words in one
+            load, or one), of its own wave's K, and every load of the task goes out
+            at its start."""
             KS = FRONT_STRIP_K
+            KT = KS // THREADS
             STRIPS = kn // KS
             units = kn // 128 // WAVES
             UPS = units // STRIPS  # a wave's units a strip
             assert kn % KS == 0 and units % STRIPS == 0
 
-            def f32x4(w):
+            def pairs(r, word):
+                """This thread's KT // 2 pair words of ``r`` from ``word``."""
+                w = bo.buffer_load(r, word, vec_width=KT // 2, dtype=T.i32)
+                return fx.Vector(w) if const_expr(KT == 4) else fx.Int32(w)
+
+            def f32s(w):
+                """The KT f32 of ``pairs``' words."""
+                if const_expr(KT == 2):
+                    return list(bf2_f32(w))
                 v = w.bitcast(fx.BFloat16).to(fx.Float32)
                 return [v[j] for j in range(4)]
 
             # this thread's K of strip st, a pair word: its wave's K of the strip
             kw = [
-                (k0 + wave * (kn // WAVES) + st * (KS // WAVES)) // 2 + lane * 2
+                (k0 + wave * (kn // WAVES) + st * (KS // WAVES)) // 2 + lane * (KT // 2)
                 for st in range(STRIPS)
             ]
-            xw = [
-                [
-                    fx.Vector(
-                        bo.buffer_load(
-                            r_h, s * (HIDDEN // 2) + k, vec_width=2, dtype=T.i32
-                        )
-                    )
-                    for k in kw
-                ]
-                for s in range(S)
-            ]
-            gw = [
-                fx.Vector(bo.buffer_load(_rsrc(g_in), k, vec_width=2, dtype=T.i32))
-                for k in kw
-            ]
+            xw = [[pairs(r_h, s * (HIDDEN // 2) + k) for k in kw] for s in range(S)]
+            gw = [pairs(_rsrc(g_in), k) for k in kw]
 
             def unit(tile, c):
                 kc = k0 // 64 + (wave * units + c) * 2
@@ -2922,13 +3076,13 @@ def build_glm5_monokernel(
             pre = [[unit(tile, c) for c in range(units)] for tile, _ in tiles]
             accs = [[fx.Float32(0.0) for _ in range(4)] for _ in tiles]
             for st in range_constexpr(STRIPS):
-                g = f32x4(gw[st])
+                g = f32s(gw[st])
                 for s in range_constexpr(S):
-                    a = f32x4(xw[s][st])
-                    for j in range_constexpr(2):
+                    a = f32s(xw[s][st])
+                    for j in range_constexpr(KT // 2):
                         lds_st(
                             xs,
-                            s * (KS // 2) + tid * 2 + j,
+                            s * (KS // 2) + tid * (KT // 2) + j,
                             bf16_pair(a[2 * j] * g[2 * j], a[2 * j + 1] * g[2 * j + 1]),
                         )
                 gpu.barrier()
@@ -2954,7 +3108,7 @@ def build_glm5_monokernel(
             and kv_a mailboxes of this K range). ``tiles``: (tile, published) pairs."""
             if const_expr(
                 not x_pushed
-                and NORM_ROWS < S <= COMPACT_ROWS
+                and NORM_ROWS < S
                 and S * FRONT_STRIP_K <= SAMPLE_TILE * HIDDEN
             ):
                 return front_strips(t, tiles, k0, kn, boxes)
@@ -3319,7 +3473,28 @@ def build_glm5_monokernel(
                     lds_st(plan, 5 + 3 * S + r, p_splits[r][1])
             gpu.barrier()
 
-        if const_expr(PLANNED):
+        # Above 8 rows the layout lies on a CTA's way to its index-query tile or its
+        # q_b tile, which the scoring waits for. There one CTA
+        # lays the plan out and publishes its words (the ``plan`` pairs), and every
+        # other CTA polls them where it first reads the plan, at the scoring. The CTA
+        # is the first past the query tasks': it runs no q_norm, q_b or query task and
+        # no index projection tile, and its index-query tile is not the last
+        PLAN_SHARED = PLANNED and S > COMPACT_ROWS
+        PLAN_USED = 5 + 4 * S
+        if const_expr(PLAN_SHARED):
+            PLAN_CTA = (base["index_qh"] + S * INDEX_HEADS // 8) % G
+            assert (
+                S <= PLAN_CTA < G - N_INDEX_K - N_INDEX_W
+                and (PLAN_CTA - base["q_b"]) % G >= N_QB
+            ), "the plan's CTA runs a tile the scoring waits for"
+            # a uk tile's CTA polls the plan, and so passes a barrier between the
+            # tile's last read of red and its first selection slice's store into it
+            assert (PLAN_CTA - base["uk"]) % G >= N_UK, "the plan's CTA runs a uk tile"
+            if bid == PLAN_CTA:
+                plan_layout()
+                if tid < PLAN_USED:
+                    put(mb("plan"), tid, lds_ld(plan, tid))
+        elif const_expr(PLANNED):
             # on the CTAs that score (past the q_norm ones), once their front tile is
             # done
             if bid >= S:
@@ -3377,19 +3552,80 @@ def build_glm5_monokernel(
                     shuffled=fp8_shuffled,
                 )
 
+            # Where q_b stages the normalized q_lora rows a K strip at a time (QB_STRIPS,
+            # section 4: every row's whole K is past the X region), an index-query tile
+            # takes the same strips: each wave's units keep their order, so the tile's
+            # sums are those of one pass
+            IQ_PER_STRIP = IQ_UNITS // QB_STRIPS
+            IQ_STRIP_K = Q_LORA // QB_STRIPS
+            assert IQ_UNITS % QB_STRIPS == 0
+
+            def u_index_q_strip(iq_t, strip, c):
+                """``u_index_q``'s unit ``strip * IQ_PER_STRIP + c`` of a wave, on the
+                rows' K strip ``strip`` as ``stage_q_an_strip`` leaves it."""
+                kc = (wave * IQ_UNITS + strip * IQ_PER_STRIP + c) * 2
+                return unit_fp8x2(
+                    r_wiq,
+                    r_siq,
+                    iq_t,
+                    kc,
+                    IQ_NKC,
+                    Q_LORA,
+                    (n_sel() * IQ_STRIP_K + (wave * IQ_PER_STRIP + c) * 128) // 2,
+                    shuffled=fp8_shuffled,
+                )
+
+            def stage_q_an_strip(strip):
+                """Every row's part ``strip`` of each wave's K range of the normalized
+                q_lora rows, a row IQ_STRIP_K elements (q_b's strips, section 4)."""
+                wave_k = Q_LORA // WAVES
+                wave_strip = wave_k // QB_STRIPS
+
+                def src(k):
+                    c = k % IQ_STRIP_K
+                    return (
+                        (k // IQ_STRIP_K) * Q_LORA
+                        + (c // wave_strip) * wave_k
+                        + strip * wave_strip
+                        + c % wave_strip
+                    )
+
+                stage_x_pairs("q_an", S * IQ_STRIP_K, src)
+
             def index_q_extra(tt):
                 iq_t = N_QB + tt
                 stamp("index_q", iq_t, 0)
-                pre = [u_index_q(iq_t, IQ_UNITS, c) for c in range(IQ_UNITS)]
+                if const_expr(QB_STRIPS == 1):
+                    pre = [u_index_q(iq_t, IQ_UNITS, c) for c in range(IQ_UNITS)]
+                else:
+                    pre = [u_index_q_strip(iq_t, 0, c) for c in range(IQ_PER_STRIP)]
                 hint_wait(
                     S,
                     lambda s: (mb("q_an"), (s * Q_LORA + Q_LORA - 2) // 2),
                     mark=("index_q", iq_t),
                 )
-                stage_x_pairs("q_an", S * Q_LORA, lambda k: k)
-                stamp("index_q", iq_t, 2)
-                gpu.barrier()
-                iq_acc = mma_units([fx.Float32(0.0) for _ in range(4)], pre)
+                if const_expr(QB_STRIPS == 1):
+                    stage_x_pairs("q_an", S * Q_LORA, lambda k: k)
+                    stamp("index_q", iq_t, 2)
+                    gpu.barrier()
+                    iq_acc = mma_units([fx.Float32(0.0) for _ in range(4)], pre)
+                else:
+                    iq_acc = [fx.Float32(0.0) for _ in range(4)]
+                    for strip in range_constexpr(QB_STRIPS):
+                        stage_q_an_strip(strip)
+                        stamp("index_q", iq_t, 2)
+                        gpu.barrier()
+                        units = (
+                            pre
+                            if const_expr(strip == 0)
+                            else [
+                                u_index_q_strip(iq_t, strip, c)
+                                for c in range(IQ_PER_STRIP)
+                            ]
+                        )
+                        iq_acc = mma_units(iq_acc, units)
+                        if const_expr(strip + 1 < QB_STRIPS):
+                            gpu.barrier()
                 reduce_rows(1, iq_acc, emit_out(INDEX_TILE))
                 stamp("index_q", iq_t, 3)
                 gpu.barrier()
@@ -3403,8 +3639,35 @@ def build_glm5_monokernel(
                     )
                 stamp("index_q", iq_t, 4)
 
+            # Above 8 rows the index projections' CTAs run no index-query tile: their
+            # front tiles end last (a sweep of 4 rows at a time, each normalizing its
+            # rows), and every row's rotation waits for the last index-query tile.
+            # The CTAs before them, which have nothing between their own tile and the
+            # scoring, take those tiles after their own
+            IQ_MOVED = (
+                N_INDEX_K + N_INDEX_W if S > COMPACT_ROWS and N_INDEX_Q_EXTRA > 0 else 0
+            )
+            # the first of the index projections' CTAs as an index-query task
+            IQ_PROJ = (G - N_INDEX_K - N_INDEX_W - base["index_q"]) % G
+            if const_expr(IQ_MOVED):
+                assert IQ_MOVED <= IQ_PROJ and IQ_PROJ + IQ_MOVED <= N_INDEX_Q_EXTRA
+                assert all(
+                    cta >= S
+                    and (cta - base["q_b"]) % G >= N_QB
+                    and (cta - base["uk"]) % G >= N_UK
+                    and (cta - base["index_qh"]) % G >= S * INDEX_HEADS // 8
+                    and not (PLAN_SHARED and cta == PLAN_CTA)
+                    for cta in range(G - 2 * IQ_MOVED, G - IQ_MOVED)
+                ), "a CTA that takes a second index-query tile has other work"
             for tt in range(start("index_q"), N_INDEX_Q_EXTRA, G):
-                index_q_extra(fx.Int32(tt))
+                tt = fx.Int32(tt)
+                if const_expr(IQ_MOVED == 0):
+                    index_q_extra(tt)
+                else:
+                    if (tt < IQ_PROJ) | (tt >= IQ_PROJ + IQ_MOVED):
+                        index_q_extra(tt)
+                    if (tt >= IQ_PROJ - IQ_MOVED) & (tt < IQ_PROJ):
+                        index_q_extra(tt + IQ_MOVED)
 
             # ========= each row's index query, rotated and Hadamard-transformed once:
             # 8 heads a task, a wave a head, lane l holding values 2l and 2l + 1
@@ -3431,9 +3694,13 @@ def build_glm5_monokernel(
                     stamp("index_qh", t, 4)
 
             # At TP4 q_b runs on every CTA and its tasks, later in a CTA's order,
-            # produce every index-query tile, so these tasks run after q_b there
+            # produce every index-query tile, so these tasks run after q_b there.
+            # Above 8 rows they run after uk: a task waits for the index-query tiles
+            # of the index projections' CTAs, the last ones, and a CTA that has a uk
+            # tile too would hold it back that long
             assert N_INDEX_Q_EXTRA >= 0
-            if const_expr(N_INDEX_Q_EXTRA > 0):
+            QH_AFTER_UK = S > COMPACT_ROWS and N_INDEX_Q_EXTRA > 0
+            if const_expr(N_INDEX_Q_EXTRA > 0 and not QH_AFTER_UK):
                 index_qh_tasks()
 
         if const_expr(with_indexer):
@@ -3756,6 +4023,14 @@ def build_glm5_monokernel(
         r_wqb, r_sqb = _rsrc(w_q_b), _rsrc(s_q_b)
         QB_NKC = Q_LORA // 64
         QB_UNITS = QB_NKC // (attention_k_chunks_per_unit * WAVES)
+        # (with the indexer, a strip of q_b's is one of the fused index-query tile's)
+        assert QB_UNITS % QB_STRIPS == 0 and (
+            QB_STRIPS == 1 or not with_indexer or IQ_UNITS == QB_UNITS
+        )
+        QB_PER_STRIP = QB_UNITS // QB_STRIPS
+        QB_STRIP_K = Q_LORA // QB_STRIPS
+        QB_WAVE_K = Q_LORA // WAVES
+        QB_WAVE_STRIP = QB_WAVE_K // QB_STRIPS
         if const_expr(with_indexer):
             r_wiq, r_siq = _rsrc(index_arg(3)), _rsrc(index_arg(4))
 
@@ -3764,8 +4039,16 @@ def build_glm5_monokernel(
             q_lora rows (the indexer launch's tiles 0 .. G - 1)."""
             stamp("q_b", t, 0)
 
-            def u_qb(c):
-                kc = (wave * QB_UNITS + c) * attention_k_chunks_per_unit
+            def u_qb(c, strip=0):
+                if const_expr(QB_STRIPS == 1):
+                    kc = (wave * QB_UNITS + c) * attention_k_chunks_per_unit
+                    x = n_sel() * Q_LORA + kc * 64
+                else:
+                    kc = (
+                        wave * QB_UNITS + strip * QB_PER_STRIP + c
+                    ) * attention_k_chunks_per_unit
+                    xk = (wave * QB_PER_STRIP + c) * attention_k_chunks_per_unit * 64
+                    x = n_sel() * QB_STRIP_K + xk
                 return unit_attention(
                     r_wqb,
                     r_sqb,
@@ -3774,17 +4057,20 @@ def build_glm5_monokernel(
                     QB_NKC,
                     Q_LORA,
                     128,
-                    attention_b_word(n_sel() * Q_LORA + kc * 64),
+                    attention_b_word(x),
                     shuffled=fp8_shuffled,
                     cm=AT_CM,
                 )
 
-            pre = [u_qb(c) for c in range(QB_UNITS)]
+            pre = [u_qb(c) for c in range(QB_PER_STRIP)]
             if const_expr(fuse):
                 # this CTA's index-query tile reuses the normalized q_lora tile: its
                 # weights are issued before the wait too
                 iq_t = t
-                iq_pre = [u_index_q(iq_t, QB_UNITS, c) for c in range(QB_UNITS)]
+                if const_expr(QB_STRIPS == 1):
+                    iq_pre = [u_index_q(iq_t, QB_UNITS, c) for c in range(QB_UNITS)]
+                else:
+                    iq_pre = [u_index_q_strip(iq_t, 0, c) for c in range(QB_PER_STRIP)]
             hint_wait(
                 S,
                 lambda s: (mb("q_an"), (s * Q_LORA + Q_LORA - 2) // 2),
@@ -3792,11 +4078,12 @@ def build_glm5_monokernel(
             )
             if const_expr(attention_ptpc):
                 qb_scales = stage_x_pairs_ptpc("q_an", S, Q_LORA, lambda k: k)
-            else:
+            elif const_expr(QB_STRIPS == 1):
                 stage_x_pairs("q_an", S * Q_LORA, lambda k: k)
-            stamp("q_b", t, 2)
-            gpu.barrier()
-            if const_expr(fuse):
+            if const_expr(QB_STRIPS == 1):
+                stamp("q_b", t, 2)
+                gpu.barrier()
+            if const_expr(fuse and QB_STRIPS == 1):
                 # This CTA's index-query row tile first, on the normalized q_lora tile
                 # (the index chain waits on it, split on the selection after it).
                 # Complementary CTAs compute the remaining half below.
@@ -3814,7 +4101,71 @@ def build_glm5_monokernel(
                         [lds_ld(outs, s * INDEX_TILE + r + j) for j in range(4)],
                     )
                 stamp("index_q", iq_t, 4)
-            acc = run_units(u_qb, QB_UNITS, QB_UNITS, pre)
+            if const_expr(QB_STRIPS == 1):
+                acc = run_units(u_qb, QB_UNITS, QB_UNITS, pre)
+            elif const_expr(fuse):
+                # the rows a K strip at a time, for both tiles: a strip's units of the
+                # index-query tile, then q_b's, the next strip's weights issued behind
+                # them. The index-query tile goes out once its last units are in, ahead
+                # of q_b's (the index chain waits on it)
+                stamp("index_q", iq_t, 0)
+                acc = [fx.Float32(0.0) for _ in range(4)]
+                iq_acc = [fx.Float32(0.0) for _ in range(4)]
+                units, iq_units = pre, iq_pre
+                for strip in range_constexpr(QB_STRIPS):
+                    stage_q_an_strip(strip)
+                    stamp("q_b", t, 2)
+                    gpu.barrier()
+                    iq_acc = mma_units(iq_acc, iq_units)
+                    if const_expr(strip + 1 < QB_STRIPS):
+                        acc = mma_units(acc, units)
+                        iq_units = [
+                            u_index_q_strip(iq_t, strip + 1, c)
+                            for c in range(QB_PER_STRIP)
+                        ]
+                        units = [u_qb(c, strip + 1) for c in range(QB_PER_STRIP)]
+                        gpu.barrier()
+                    else:
+                        reduce_rows(1, iq_acc, emit_out(INDEX_TILE))
+                        stamp("index_q", iq_t, 3)
+                        gpu.barrier()
+                        if tid < S * INDEX_TILE // 4:
+                            s = tid // (INDEX_TILE // 4)
+                            r = (tid % (INDEX_TILE // 4)) * 4
+                            put_bf(
+                                mb("index_q"),
+                                s * INDEX_Q_ROWS + iq_t * INDEX_TILE + r,
+                                [
+                                    lds_ld(outs, s * INDEX_TILE + r + j)
+                                    for j in range(4)
+                                ],
+                            )
+                        stamp("index_q", iq_t, 4)
+                        acc = mma_units(acc, units)
+            else:
+                acc = [fx.Float32(0.0) for _ in range(4)]
+                for strip in range_constexpr(QB_STRIPS):
+                    # every row's part of each wave's K range (W_o's strips, section 7)
+                    def qb_src(k):
+                        c = k % QB_STRIP_K
+                        return (
+                            (k // QB_STRIP_K) * Q_LORA
+                            + (c // QB_WAVE_STRIP) * QB_WAVE_K
+                            + strip * QB_WAVE_STRIP
+                            + c % QB_WAVE_STRIP
+                        )
+
+                    stage_x_pairs("q_an", S * QB_STRIP_K, qb_src)
+                    stamp("q_b", t, 2)
+                    gpu.barrier()
+                    units = (
+                        pre
+                        if const_expr(strip == 0)
+                        else [u_qb(c, strip) for c in range(QB_PER_STRIP)]
+                    )
+                    acc = mma_units(acc, units)
+                    if const_expr(strip + 1 < QB_STRIPS):
+                        gpu.barrier()
             if const_expr(attention_ptpc):
                 reduce_rows(
                     1,
@@ -3961,6 +4312,8 @@ def build_glm5_monokernel(
                     vals,
                 )
             stamp("uk", t, 4)
+        if const_expr(with_indexer and QH_AFTER_UK):
+            index_qh_tasks()
 
         # ====================== 4b. index scores and the exact top-2048 (paged keys)
         reload_args()
@@ -4624,9 +4977,16 @@ def build_glm5_monokernel(
 
             if const_expr(PLANNED):
                 # the scoring layout; the q_norm CTAs plan it now, for their selection
-                # slices (they score nothing)
-                if bid < S:
-                    plan_layout()
+                # slices (they score nothing). Above 8 rows every CTA but the one that
+                # laid the plan out polls its words
+                if const_expr(PLAN_SHARED):
+                    if bid != PLAN_CTA:
+                        if tid < PLAN_USED:
+                            lds_st(plan, tid, get(mb("plan"), tid))
+                        gpu.barrier()
+                else:
+                    if bid < S:
+                        plan_layout()
                 row_leads = _uniform(lds_ld(plan, 0))
                 leads = (fx.Int32(bid) >= S).select(row_leads, fx.Int32(0))
                 sizes = fx.Int64(fx.Uint32(_uniform(lds_ld(plan, 1)))) | (
@@ -5028,10 +5388,12 @@ def build_glm5_monokernel(
                 w = fx.Int32(0)
                 for q in range_constexpr(len(specs)):
                     w = w + mines[q].select(got[q][0], fx.Int32(0))
-                # the store below is into red, where a uk task's threads read their
-                # tile's sums past that task's last barrier: a CTA with a uk tile and
-                # no scoring run meets no other barrier between the two
-                gpu.barrier()
+                if const_expr(not PLAN_SHARED):
+                    # the store below is into red, where a uk task's threads read their
+                    # tile's sums past that task's last barrier: a CTA with a uk tile and
+                    # no scoring run meets no other barrier between the two. (Above
+                    # COMPACT_ROWS it meets the one behind its plan words.)
+                    gpu.barrier()
                 lds_st(red_i, tid, w)
                 if tid < 64:
                     lds_st(stot, tid, fx.Int32(0))
@@ -5301,19 +5663,22 @@ def build_glm5_monokernel(
         r_kv = _rsrc(kv_cache)
         r_pe = _rsrc(pe_cache)
 
-        # the rows this launch appends: with the indexer, before the selection's wait,
-        # in the reduction and output regions (q is staged by then), else in the
-        # (still unused) q region; above 8 rows past the split tiles
-        if const_expr(NEW_ROWS_PAST_SPLIT):
-            NEW_ROWS_OFF = NEW_ROWS_Q = NEW_ROWS_X
-        else:
-            NEW_ROWS_OFF, NEW_ROWS_Q = (RED_OFF + 3) // 4 * 4, 0
+        # the rows a launch of up to COMPACT_ROWS appends are staged: with the indexer,
+        # before the selection's wait, in the reduction and output regions (q is
+        # staged by then), else in the (still unused) q region
+        NEW_ROWS_OFF = (RED_OFF + 3) // 4 * 4
+        if const_expr(S <= COMPACT_ROWS):
             assert S * NEW_ROW_WORDS <= KT_OFF, (
                 "new rows are staged in split's q region"
             )
             assert not with_indexer or (
                 NEW_ROWS_OFF + S * NEW_ROW_WORDS <= OUT_OFF + OUT_WORDS
             ), "new rows are staged in split's reduction region"
+
+        def new_row_word(r):
+            """The word, from the staged rows' LDS base, of the row ``r`` (a row index
+            known at build, or a value) this launch appends."""
+            return r * NEW_ROW_WORDS
 
         def stage_new_rows(base):
             """Every row this launch appends, from the cache tasks' kvnew / penew pairs,
@@ -5335,7 +5700,7 @@ def build_glm5_monokernel(
                 for r in range_constexpr(S):
                     a0 = got[r][0].bitcast(fx.Float32)
                     a1 = got[r][1].bitcast(fx.Float32)
-                    lds_st(base, r * NEW_ROW_WORDS + tid, bf16_pair(a0, a1))
+                    lds_st(base, new_row_word(r) + tid, bf16_pair(a0, a1))
 
         def copy_new_rows(base, news):
             """This wave's keys that are rows this launch appends: their staged rows
@@ -5344,7 +5709,7 @@ def build_glm5_monokernel(
                 j = wave * KPW + jj
                 sn = news[jj]
                 if sn >= 0:
-                    row = base + (sn * NEW_ROW_WORDS + lane * 4)
+                    row = base + (new_row_word(sn) + lane * 4)
                     fx.ptr_store(
                         fx.ptr_load(row, result_type=v4f),
                         ktile + (j * KS + lane * 4),
@@ -5353,12 +5718,69 @@ def build_glm5_monokernel(
                         lds_st(
                             petile,
                             j * PS + lane,
-                            lds_ld(base, sn * NEW_ROW_WORDS + KV_LORA // 2 + lane),
+                            lds_ld(base, new_row_word(sn) + KV_LORA // 2 + lane),
                         )
 
+        def new_row_in(j, r):
+            """This wave's tile row ``j`` := row ``r`` (a value) this launch appends,
+            from the cache tasks' kvnew / penew pairs: the words ``stage_new_rows``
+            and ``copy_new_rows`` leave there, with no row staged and no word of
+            another wave's read."""
+            pe_at = fx.min(lane, PE_DIM // 2 - 1)
+            got = poll(
+                [
+                    (mb("kvnew"), r * KV_LORA + lane * 8 + i * 2, 2)
+                    for i in range(KV_LORA // 2 // 64)
+                ]
+                + [(mb("penew"), r * PE_DIM + pe_at * 2, 2)]
+            )
+            fx.ptr_store(
+                fx.Vector.from_elements(
+                    [
+                        bf16_pair(
+                            got[i][0].bitcast(fx.Float32), got[i][1].bitcast(fx.Float32)
+                        )
+                        for i in range(KV_LORA // 2 // 64)
+                    ],
+                    fx.Float32,
+                ),
+                ktile + (j * KS + lane * 4),
+            )
+            if lane < PE_DIM // 2:
+                lds_st(
+                    petile,
+                    j * PS + lane,
+                    bf16_pair(
+                        got[KV_LORA // 2 // 64][0].bitcast(fx.Float32),
+                        got[KV_LORA // 2 // 64][1].bitcast(fx.Float32),
+                    ),
+                )
+
+        # Above COMPACT_ROWS a task finds its keys among the rows this launch appends
+        # on a wave's lanes, from the rows' slots loaded once a CTA: a narrower launch
+        # loads every row's slot in every task and compares each (key, row). A wave
+        # then takes the rows of its own such keys (``new_row_in``): no wave waits for
+        # another's, and nothing is staged in the q region
+        NEW_ROW_LANES = use_atom_kv_cache and S > COMPACT_ROWS
+        if const_expr(NEW_ROW_LANES):
+            # lane l: the slot of row S - 1 - l (past the rows -1, as of a row that
+            # writes none)
+            split_new_slots = (fx.Int32(lane) < S).select(
+                fx.Int32(
+                    bo.buffer_load(
+                        _rsrc(slot_mapping),
+                        fx.max(fx.Int32(S - 1) - fx.Int32(lane), 0) * 2,
+                        vec_width=1,
+                        dtype=T.i32,
+                    )
+                ),
+                fx.Int32(-1),
+            )
+
         def new_rows():
-            """(writes cache, slot) of every row of this launch, for gather_kv."""
-            if const_expr(use_atom_kv_cache):
+            """(writes cache, slot) of every row of this launch, for gather_kv (which
+            reads ``split_new_slots`` instead above COMPACT_ROWS)."""
+            if const_expr(use_atom_kv_cache and not NEW_ROW_LANES):
                 return [(row_writes_cache(s), row_slot(s)) for s in range(S)]
             return None
 
@@ -5368,11 +5790,24 @@ def build_glm5_monokernel(
             (``early``: (the keys a lane, their rows)), then, if any key is a row this
             launch appends, the CTA polls those rows from the cache tasks' kvnew /
             penew pairs (their loads issued behind the cache rows'; or they were,
-            ``staged``: their LDS base), then the rest is stored."""
+            ``staged``: their LDS base), then the rest is stored. Above COMPACT_ROWS
+            the CTA polls nothing: the rest is stored, then a wave takes the rows of
+            its own such keys (``new_row_in``)."""
             krows = [read_lane_i32(early[0], jj) for jj in range(KPW)]
             raws = early[1]
             news = []
-            if const_expr(use_atom_kv_cache):
+            if const_expr(NEW_ROW_LANES):
+                # each key against every row's slot at once (``split_new_slots``: lane
+                # l holds row S - 1 - l's): the first lane that matches is the last
+                # such row, the one the row-by-row selects below leave
+                live = split_new_slots >= 0
+                for jj in range_constexpr(KPW):
+                    hit = ballot(live & (krows[jj] == split_new_slots))
+                    below = popcount((hit - 1) & (hit ^ fx.Int64(-1)))
+                    news.append(
+                        (hit != 0).select(fx.Int32(S - 1) - below, fx.Int32(-1))
+                    )
+            elif const_expr(use_atom_kv_cache):
                 for jj in range_constexpr(KPW):
                     sn = fx.Int32(-1)
                     for new_s in range_constexpr(S):
@@ -5386,7 +5821,7 @@ def build_glm5_monokernel(
                 ]
             if const_expr(staged is not None):
                 copy_new_rows(staged, news)
-            else:
+            elif const_expr(not NEW_ROW_LANES):
                 # every row this launch appends, if a key of this task is one: polled
                 # once by the whole CTA into the (still unused) q region, then copied
                 # to the keys' tile rows
@@ -5400,9 +5835,9 @@ def build_glm5_monokernel(
                 for w in range_constexpr(1, WAVES):
                     block_new = block_new + lds_ld(misc, w)
                 if block_new > 0.0:
-                    stage_new_rows(xs + NEW_ROWS_Q)
+                    stage_new_rows(xs)
                     gpu.barrier()
-                    copy_new_rows(xs + NEW_ROWS_Q, news)
+                    copy_new_rows(xs, news)
             for jj in range_constexpr(KPW):
                 j = wave * KPW + jj
                 kv, pe = raws[jj]
@@ -5423,6 +5858,11 @@ def build_glm5_monokernel(
                         )
                         if lane < PE_DIM // 2:
                             lds_st(petile, j * PS + lane, pe)
+            if const_expr(NEW_ROW_LANES and staged is None):
+                # behind the cache rows' stores, which wait for no load of these
+                for jj in range_constexpr(KPW):
+                    if news[jj] >= 0:
+                        new_row_in(wave * KPW + jj, news[jj])
 
         N_HEAD_GROUPS = H // SPLIT_HEADS
 
@@ -5457,8 +5897,16 @@ def build_glm5_monokernel(
                 mark=("split", tt),
             )
 
-        def stage_q(s, q_head):
-            """Query latent and RoPE pairs for this split."""
+        def split_tile_done(tt):
+            """A tile of a launch above COMPACT_ROWS is in LDS, ahead of q's stores:
+            ``wait_q``'s mark, without its barrier (a wave takes the rows of its own
+            keys, stores no word q's stores write, and reads none)."""
+            stamp("split", tt, 1)
+
+        def stage_q(s, q_head, between=None, more=()):
+            """Query latent and RoPE pairs for this split (``between``: as ``poll``'s,
+            what runs once their loads are out; ``more``: specs polled with them,
+            whose values it returns)."""
             NQ = SPLIT_Q_HEADS * KV_LORA // 4 // THREADS
             tpe = fx.min(tid, SPLIT_Q_HEADS * PE_DIM // 4 - 1)
             q_row = s * H + q_head
@@ -5468,6 +5916,8 @@ def build_glm5_monokernel(
                     for i in range(NQ)
                 ]
                 + [(mb("q_pe"), (q_row * PE_DIM + tpe * 4) // 2, 2)]
+                + list(more),
+                between=between,
             )
             for i in range_constexpr(NQ):
                 w4 = tid + i * THREADS
@@ -5479,6 +5929,7 @@ def build_glm5_monokernel(
                 qw = hh * QS + KV_LORA // 2 + (tid % (PE_DIM // 4)) * 2
                 lds_st(xs, qw, qv[NQ][0].bitcast(fx.Float32))
                 lds_st(xs, qw + 1, qv[NQ][1].bitcast(fx.Float32))
+            return qv[NQ + 1 :]
 
         def split_wave_keys(t, s):
             """(nkeys, sparse, this wave's keys: lane j < KPW key j) of sample s's
@@ -5492,6 +5943,59 @@ def build_glm5_monokernel(
                 idx = get(mb("indices"), s * topk + idx)
             return nkeys, sparse, idx
 
+        def split_lane_bounds(s):
+            """``split_bounds`` of sample s from ``split_indptr``, with no load."""
+            begin = read_lane_i32(split_indptr, s)
+            end = read_lane_i32(split_indptr, s + 1)
+            return begin, end - begin, end > begin
+
+        def split_keys_spec(tt, q_row):
+            """(the poll spec of this wave's keys of split tile ``tt`` in the selection,
+            whether the tile has them). A tile past the launch's, and one of a row
+            with no selection, has none: its spec is this thread's first q pair of
+            ``q_row``, which the poll that takes the spec waits for anyway."""
+            at = fx.min(tt, N_SPLIT_TILES - 1)
+            n_s = at // (N_HEAD_GROUPS * N_SPLIT)
+            _, n_keys, n_sparse = split_lane_bounds(n_s)
+            has = (tt < N_SPLIT_TILES) & n_sparse
+            n_pos = (at % N_SPLIT) * SPLIT_KEYS + wave * KPW + fx.min(lane, KPW - 1)
+            n_idx = (n_pos < n_keys).select(n_pos, 0)
+            return (
+                has.select(fx.Int64(SC["indices"]), fx.Int64(SC["q_lat"])) + scratch,
+                has.select(
+                    fx.Int32(n_s * topk + n_idx),
+                    fx.Int32((q_row * KV_LORA + tid * 4) // 2),
+                ),
+                1,
+            ), has
+
+        # With the indexer a launch above COMPACT_ROWS runs its tiles as one without
+        # does: a CTA is past its selection tasks when it reaches them, with the
+        # selection out, so it takes a tile's keys and issues its rows a task ahead
+        # (the first tile's here), and no task stages the rows this launch appends:
+        # a wave whose keys hold one takes it (``gather_kv``)
+        SPLIT_AHEAD = with_indexer and S > COMPACT_ROWS
+        if const_expr(SPLIT_AHEAD):
+            # lane l: sparse_kv_indptr[l], every row's selection bounds, so a task
+            # knows whether its next tile has keys before any load of its own returns
+            split_indptr = fx.Int32(
+                bo.buffer_load(
+                    _rsrc(sparse_kv_indptr),
+                    fx.min(fx.Int32(lane), S),
+                    vec_width=1,
+                    dtype=T.i32,
+                )
+            )
+            split_first = fx.Int32(start("split"))
+            stamp("split", split_first, 7)
+            _, _, split_first_keys = split_wave_keys(
+                split_first % N_SPLIT, split_first // (N_HEAD_GROUPS * N_SPLIT)
+            )
+            split_keys_ahead = [split_first_keys]
+            split_rows_ahead = split_kv_loads(
+                [read_lane_i32(split_first_keys, jj) for jj in range(KPW)], r_kv, r_pe
+            )
+
         for tt in range(start("split"), S * N_HEAD_GROUPS * N_SPLIT, G):
             tt = fx.Int32(tt)
             stamp("split", tt, 0)
@@ -5501,7 +6005,28 @@ def build_glm5_monokernel(
             h0 = head_group * SPLIT_HEADS
             q_head = h0 if const_expr(GROUPED_SPLIT) else fx.Int32(0)
             rows = new_rows()
-            if const_expr(with_indexer):
+            if const_expr(SPLIT_AHEAD):
+                # q's loads and the next tile's keys' go out ahead of this tile's
+                # stores, the next tile's rows once its keys are in
+                _, nkeys, sparse = split_lane_bounds(s)
+                gpu.barrier()
+                split_keys_next, split_has_next = split_keys_spec(
+                    tt + G, s * H + q_head
+                )
+
+                def split_tile_in():
+                    gather_kv(rows, (split_keys_ahead[0], split_rows_ahead))
+                    split_tile_done(tt)
+
+                split_q_more = stage_q(
+                    s, q_head, between=split_tile_in, more=[split_keys_next]
+                )
+                split_keys_ahead = [
+                    split_has_next.select(split_q_more[0][0], fx.Int32(0))
+                ]
+                split_rows_ahead = split_tile_rows(split_keys_ahead[0], tt + G)
+                stamp("split", tt, 2)
+            elif const_expr(with_indexer):
                 # q and this launch's rows are staged before the selection's wait;
                 # once a wave's keys land it issues their cache rows
                 wait_q(tt, s, q_head)
@@ -5522,6 +6047,25 @@ def build_glm5_monokernel(
                     ),
                     staged=xs + NEW_ROWS_OFF,
                 )
+            elif const_expr(S > COMPACT_ROWS):
+                # the tile's rows went out ahead of this task. Above COMPACT_ROWS a CTA
+                # runs three or four tiles, the later ones with q out already: q's
+                # loads go out ahead of the tile's stores and the next tile's rows
+                # behind them, so the stores run under q's round trip and q waits for
+                # no row of the next tile
+                _, nkeys, sparse = split_bounds(s)
+                gpu.barrier()
+                split_next = []
+
+                def split_tile_in():
+                    gather_kv(rows, (split_keys_ahead[0], split_rows_ahead))
+                    later = split_keys_ahead[1:] + split_keys_ahead[:1]
+                    split_next.append((later, split_tile_rows(later[0], tt + G)))
+                    split_tile_done(tt)
+
+                stage_q(s, q_head, between=split_tile_in)
+                split_keys_ahead, split_rows_ahead = split_next[0]
+                stamp("split", tt, 2)
             else:
                 # the tile's rows went out ahead of this task
                 _, nkeys, sparse = split_bounds(s)
@@ -6420,6 +6964,195 @@ def build_glm5_monokernel(
                 put(mb("sel"), sn * MOE_SLOTS + sl, e_rec)
                 put(mb("prob"), sn * MOE_SLOTS + sl, w_rec)
 
+        if const_expr(WIDE_UG):
+            # Above COMPACT_ROWS (the MoE's expert jobs, a dense MLP's slices): this
+            # CTA's two tiles (waves 0-3: 2 cp, waves 4-7: 2 cp + 1, the halves of
+            # the gate and the up 16-row weight groups cp) on K half kh: wave w runs
+            # the units wave kh * 4 + w % 4 of a narrower launch runs
+            TPG = expert_inter // UG8  # tiles (jobs) a group
+            assert not PACKED_JOB_SLOTS and TPG % 2 == 0 and S % 4 == 0
+            assert 2 * 16 * S <= THREADS and 2 * 16 * S <= OUT_WORDS
+            HW = WAVES // 2
+            kh = fx.Int32(start("ug")) % 2
+            cp = (fx.Int32(start("ug")) % TPG) // 2
+            wq = wave % HW
+            wt = wave // HW
+            ww_rg = ((lane % 16) // 8) * (expert_inter // 16) + cp
+            ww_ln = (lane & -16) | (wt * 8 + lane % 8)
+
+            def ugw_units(e, live):
+                """This wave's issued units of its tile of expert ``e`` (nothing is
+                loaded unless ``live``): MFMA rows 0-7 its gate rows, 8-15 its up
+                rows, column n row n's staged half."""
+                rw = bo.create_buffer_resource_from_addr(
+                    w_ug + fx.Int64(e) * fx.Int64(UG_W_BYTES),
+                    num_records_bytes=live.select(fx.Int32(UG_W_BYTES), fx.Int32(0)),
+                )
+                sn = n_sel()
+                s_at = s_ug + fx.Int64(e) * fx.Int64(UG_S_BYTES)
+                units = []
+                for cc in range_constexpr(UG8_UNITS):
+                    lk = (wq * UG8_UNITS + cc) * 2  # 64-k chunk of the K half
+                    kc = kh * (UG_NKC // 2) + lk
+                    wv = [
+                        ld_fp8_chunk(
+                            rw,
+                            ww_rg,
+                            kc + j,
+                            UG_NKC,
+                            HIDDEN,
+                            ww_ln,
+                            fp8_shuffled,
+                            UG_CM,
+                        )
+                        for j in range(2)
+                    ]
+                    si = (cp * 16 // SCALE_BM) * (HIDDEN // 128) + kc // 2
+                    sg = sld_f32(s_at + fx.Int64(si) * 4)
+                    su = sld_f32(
+                        s_at
+                        + fx.Int64(si + expert_inter // SCALE_BM * (HIDDEN // 128)) * 4
+                    )
+                    units.append(
+                        (
+                            "f8f8",
+                            wv,
+                            lambda sg=sg, su=su, kc=kc, sn=sn: (
+                                (lane < 32).select(sg, su)
+                                * lds_ld(misc, 8 + sn * XQ_BLOCKS + kc // 2)
+                            ),
+                            sn * XQ_HALF_STRIDE + lk * 16 + (lane // 16) * 4,
+                        )
+                    )
+                return units
+
+            def ugw_sums(g):
+                """Each tile's sums a (row, MFMA row) over this CTA's waves (their
+                accumulators in red), added in wave order: K half 0 from 0 to the
+                ``ugh`` pairs, K half 1 onto them to outs (a tile S * 16 words)."""
+                # (names of their own: a name bound before a traced ``if`` is
+                # carried through it)
+                if tid < 2 * 16 * S:
+                    uw_ti = tid // (16 * S)
+                    uw_n = (tid % (16 * S)) // 16
+                    uw_rl = tid % 16
+                    uw_at = ((g * TPG + cp * 2 + uw_ti) * S + uw_n) * 16 + uw_rl
+                    uw_parts = [
+                        lds_ld(
+                            red,
+                            ((uw_ti * HW + uw_j) * 64 + uw_n + 16 * (uw_rl // 4)) * 4
+                            + uw_rl % 4,
+                        )
+                        for uw_j in range(HW)
+                    ]
+                    if kh == 0:
+                        uw_lo = fx.Float32(0.0)
+                        for uw_a in range_constexpr(HW):
+                            uw_lo = uw_lo + uw_parts[uw_a]
+                        put(mb("ugh"), uw_at, uw_lo)
+                    else:
+                        uw_hi = getf(mb("ugh"), uw_at)
+                        for uw_b in range_constexpr(HW):
+                            uw_hi = uw_hi + uw_parts[uw_b]
+                        lds_st(outs, (uw_ti * S + uw_n) * 16 + uw_rl, uw_hi)
+
+            def ugw_emit(g, e):
+                """job_emit of this CTA's two tiles (outs: a tile S * 16 words)."""
+                if tid < 2 * S * UG8 // 2:
+                    ue_ti = tid // (S * UG8 // 2)
+                    ue_n = (tid % (S * UG8 // 2)) // (UG8 // 2)
+                    ue_r = (tid % (UG8 // 2)) * 2
+                    ue_c = cp * 2 + ue_ti
+                    ue_sl = fx.Int32(0)
+                    for ue_k in range_constexpr(1, MOE_SLOTS):
+                        ue_sl = (lds_ld(keys, ue_n * MOE_SLOTS + ue_k) == e).select(
+                            fx.Int32(ue_k), ue_sl
+                        )
+                    if (g == 0) | (ue_sl != 0):
+                        ue_o = (ue_ti * S + ue_n) * 16
+                        ue_g0 = lds_ld(outs, ue_o + ue_r)
+                        ue_g1 = lds_ld(outs, ue_o + ue_r + 1)
+                        ue_v0 = lds_ld(outs, ue_o + UG8 + ue_r)
+                        ue_v1 = lds_ld(outs, ue_o + UG8 + ue_r + 1)
+                        put2(
+                            mb("mid"),
+                            (ue_n * MOE_SLOTS + ue_sl) * expert_inter
+                            + ue_c * UG8
+                            + ue_r,
+                            ue_g0 * _rcp(1.0 + _exp(-ue_g0)) * ue_v0,
+                            ue_g1 * _rcp(1.0 + _exp(-ue_g1)) * ue_v1,
+                        )
+                        # routing record (debug / tests)
+                        if (ue_c == 0) & (ue_r == 0):
+                            put(mb("sel"), ue_n * MOE_SLOTS + ue_sl, e)
+                            put(
+                                mb("prob"),
+                                ue_n * MOE_SLOTS + ue_sl,
+                                (g == 0).select(
+                                    fx.Float32(1.0),
+                                    lds_ld(dnw, ue_n * MOE_SLOTS + ue_sl),
+                                ),
+                            )
+
+            # The MoE's jobs take ``ugw_sums`` apart: K half 1 hands a job off a round
+            # late (``wide_rounds``), from its waves' sums and the ``ugh`` pair it
+            # loaded ahead of the next job's weights.
+            def ugw_cell():
+                """This thread's (tile, row, MFMA row) of the CTA's two tiles' sums
+                (a thread past them: the last one's)."""
+                uc_t = fx.min(tid, 2 * 16 * S - 1)
+                return uc_t // (16 * S), (uc_t % (16 * S)) // 16, uc_t % 16
+
+            def ugw_parts():
+                """This thread's cell in each of this CTA's waves' accumulators of its
+                tile (in red), in wave order."""
+                up_ti, up_n, up_rl = ugw_cell()
+                return fx.Vector.from_elements(
+                    [
+                        lds_ld(
+                            red,
+                            ((up_ti * HW + up_j) * 64 + up_n + 16 * (up_rl // 4)) * 4
+                            + up_rl % 4,
+                        )
+                        for up_j in range(HW)
+                    ],
+                    fx.Float32,
+                )
+
+            def ugw_pair(g):
+                """The ``ugh`` pair of this thread's cell of group ``g``'s tiles."""
+                ua_ti, ua_n, ua_rl = ugw_cell()
+                return ((g * TPG + cp * 2 + ua_ti) * S + ua_n) * 16 + ua_rl
+
+            def ugw_hand(g):
+                """This thread's ``ugh`` pair of group ``g`` (value, tag): one load."""
+                return fx.Vector(
+                    bo.buffer_load(
+                        _rsrc(mb("ugh")),
+                        ugw_pair(g) * 2,
+                        vec_width=2,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+
+            def ugw_take(hand, g, parts):
+                """K half 1: group ``g``'s tiles' sums over all eight waves into outs,
+                as ``ugw_sums`` leaves them: the first half's from the pair ``hand``
+                (``ugw_hand``, polled again if K half 0 had not published it), this
+                CTA's waves' (``parts``) added onto it in wave order."""
+                ut_ti, ut_n, ut_rl = ugw_cell()
+                ut_v = hand
+                if ut_v[1] != tag:
+                    ut_v = spin_until(lambda: ugw_hand(g), lambda v: v[1] != tag)
+                    # the retry's load followed the next job's weights: all are back
+                    # before the two paths join (``poll_under``)
+                    wait_vmem()
+                ut_hi = ut_v[0].bitcast(fx.Float32)
+                for ut_b in range_constexpr(HW):
+                    ut_hi = ut_hi + parts[ut_b]
+                lds_st(outs, (ut_ti * S + ut_n) * 16 + ut_rl, ut_hi)
+
         if const_expr(S == 1):
             # one task per CTA: task u takes intermediates (u % 32) * 8 of routed slot
             # u // 32 (slot 8 for u < 32, which also take the shared expert's); the 8 gate
@@ -6609,10 +7342,65 @@ def build_glm5_monokernel(
             D_NT = expert_inter // UG8
             dn_route(load_bias())
             gpu.barrier()
-            stage_xq(list(range(S)))
-            gpu.barrier()
+            if const_expr(WIDE_UG):
+                # Above COMPACT_ROWS: a pair of CTAs a pair of a slice's tiles, a K
+                # half each, as the MoE's expert jobs (``ugw_units``, ``ugw_sums``).
+                # CTA u's pair is tiles u % D_NT & -2 of slice u // D_NT
+                assert dense_experts * D_NT <= G and not dense_fp4
+                stage_xq_half(kh)
+                gpu.barrier()
+                dx_u = fx.Int32(start("ug"))
+                dx_live = dx_u < dense_experts * D_NT
+                dx_sl = fx.min(dx_u // D_NT, dense_experts - 1)
+                dx_units = ugw_units(dx_sl, dx_live)
+                if dx_live:
+                    stamp("ug", dx_u, 0)
+                    fx.ptr_store(
+                        fx.Vector.from_elements(
+                            mma_units([fx.Float32(0.0) for _ in range(4)], dx_units),
+                            fx.Float32,
+                        ),
+                        red + (wave * 64 + lane) * 4,
+                    )
+                    gpu.barrier()
+                    ugw_sums(dx_sl)
+                    # every wave has read the tiles' accumulators (and K half 1's
+                    # sums are in outs)
+                    gpu.barrier()
+                    if kh != 0:
+                        if tid < 2 * S * UG8 // 2:
+                            de_ti = tid // (S * UG8 // 2)
+                            de_n = (tid % (S * UG8 // 2)) // (UG8 // 2)
+                            de_r = (tid % (UG8 // 2)) * 2
+                            de_o = (de_ti * S + de_n) * 16
+                            de_at = (cp * 2 + de_ti) * UG8 + de_r
+                            de_g0 = lds_ld(outs, de_o + de_r)
+                            de_g1 = lds_ld(outs, de_o + de_r + 1)
+                            de_v0 = lds_ld(outs, de_o + UG8 + de_r)
+                            de_v1 = lds_ld(outs, de_o + UG8 + de_r + 1)
+                            put2(
+                                mb("mid"),
+                                (de_n * MOE_SLOTS + dx_sl) * expert_inter + de_at,
+                                de_g0 * _rcp(1.0 + _exp(-de_g0)) * de_v0,
+                                de_g1 * _rcp(1.0 + _exp(-de_g1)) * de_v1,
+                            )
+                            if dx_sl == 0:
+                                for de_z in range_constexpr(dense_experts, MOE_SLOTS):
+                                    put2(
+                                        mb("mid"),
+                                        (de_n * MOE_SLOTS + de_z) * expert_inter
+                                        + de_at,
+                                        fx.Float32(0.0),
+                                        fx.Float32(0.0),
+                                    )
+                    stamp("ug", dx_u, 4)
+            else:
+                stage_xq(list(range(S)))
+                gpu.barrier()
             u0 = start("ug")
-            for task_round in range_constexpr((dense_experts * D_NT + G - 1) // G):
+            for task_round in range_constexpr(
+                0 if WIDE_UG else (dense_experts * D_NT + G - 1) // G
+            ):
                 d_u = fx.Int32(u0 + task_round * G)
                 if d_u < dense_experts * D_NT:
                     stamp("ug", d_u, 0)
@@ -6763,6 +7551,10 @@ def build_glm5_monokernel(
                 NPR = (NP + 63) // 64  # a lane's picks
                 P_NONE = 64 * NPR
                 first_pick = fx.recast_iter(fx.Int32, xs + FIRST_PICK_OFF)
+                if const_expr(PACKED_ARENA):
+                    # the first picks sit in red here, where the last router task's
+                    # threads read their tile's sums past that task's last barrier
+                    gpu.barrier()
                 if tid < N_EXPERTS:
                     lds_st(first_pick, tid, fx.Int32(P_NONE))
             dn_route(bs)
@@ -6837,28 +7629,35 @@ def build_glm5_monokernel(
                     before[i] + lanes_below(firsts[i], lane) + 1 for i in range(NPR)
                 ]
                 n_groups = before[NPR - 1] + popcount(firsts[NPR - 1]) + 1
-                # Group metadata consumed by the unpacked down schedule.
+                # Group metadata consumed by the unpacked down schedule (a wide
+                # launch's down finds each row's slots of the groups itself).
                 if wave == 0:
                     for i in range_constexpr(NPR):
                         if p_is_first[i]:
                             lds_st(jobs, 1 + p_group[i], p_e[i])
-                        if p_ok[i]:
-                            pf = p_first[i]
-                            p_grp = lanes_below(firsts[0], fx.min(pf, 63)) + 1
-                            for j in range_constexpr(1, NPR):
-                                p_grp = (pf >= 64 * j).select(
-                                    before[j]
-                                    + lanes_below(firsts[j], fx.min(pf - 64 * j, 63))
-                                    + 1,
-                                    p_grp,
+                        if const_expr(not WIDE_MOE):
+                            if p_ok[i]:
+                                pf = p_first[i]
+                                p_grp = lanes_below(firsts[0], fx.min(pf, 63)) + 1
+                                for j in range_constexpr(1, NPR):
+                                    p_grp = (pf >= 64 * j).select(
+                                        before[j]
+                                        + lanes_below(
+                                            firsts[j], fx.min(pf - 64 * j, 63)
+                                        )
+                                        + 1,
+                                        p_grp,
+                                    )
+                                p = lane + 64 * i
+                                lds_st(
+                                    jobs, SLOT0 + p_grp * S + p // TOP_K, p % TOP_K + 1
                                 )
-                            p = lane + 64 * i
-                            lds_st(jobs, SLOT0 + p_grp * S + p // TOP_K, p % TOP_K + 1)
                     if lane == 0:
                         lds_st(jobs, 0, n_groups)
                         lds_st(jobs, 1, fx.Int32(SHARED))
-                    if lane < S:
-                        lds_st(jobs, SLOT0 + lane, fx.Int32(0))
+                    if const_expr(not WIDE_MOE):
+                        if lane < S:
+                            lds_st(jobs, SLOT0 + lane, fx.Int32(0))
 
             def job(r):
                 """(live, group, expert, issued units) of this CTA's job r."""
@@ -6882,7 +7681,81 @@ def build_glm5_monokernel(
                     e_i = read_lane_i32(p_e[i], at)
                     e = e_i if e is None else (one != 0).select(e_i, e)
                 e = (g == 0).select(fx.Int32(SHARED), e)
+                if const_expr(WIDE_MOE):
+                    return live, g, e, ugw_units(e, live)
                 return live, g, e, ug8_units(tile0, e, None, live)
+
+            def wide_job(r, g, e, pre, held, hand):
+                """Job ``r`` of a launch above COMPACT_ROWS (``wide_rounds``): its
+                tiles' MFMAs; K half 0 publishes their sums, K half 1 finishes the job
+                it held (``held``, ``hand``). Returns this job's waves' sums."""
+                stamp("ug", r * G + u0, 0)
+                fx.ptr_store(
+                    fx.Vector.from_elements(
+                        mma_units([fx.Float32(0.0) for _ in range(4)], pre),
+                        fx.Float32,
+                    ),
+                    red + (wave * 64 + lane) * 4,
+                )
+                gpu.barrier()
+                stamp("ug", r * G + u0, 2)
+                wj_parts = ugw_parts()
+                if tid < 2 * 16 * S:
+                    if kh == 0:
+                        wj_lo = fx.Float32(0.0)
+                        for wj_a in range_constexpr(HW):
+                            wj_lo = wj_lo + wj_parts[wj_a]
+                        put(mb("ugh"), ugw_pair(g), wj_lo)
+                    else:
+                        if const_expr(held is not None):
+                            ugw_take(hand, held[0], held[2])
+                stamp("ug", r * G + u0, 3)
+                # every wave has read the tiles' accumulators, which the waves of
+                # this CTA's next job overwrite (and K half 1's sums of the job it
+                # held are in outs): on both K halves
+                gpu.barrier()
+                if const_expr(held is not None):
+                    if kh != 0:
+                        ugw_emit(held[0], held[1])
+                stamp("ug", r * G + u0, 4)
+                return wj_parts
+
+            def wide_last(r, g, e, parts):
+                """K half 1's last job (group ``g``, expert ``e``, its waves' sums
+                ``parts``): handed off at once, no job's weights being in flight."""
+                if kh != 0:
+                    # the job before it has read outs
+                    gpu.barrier()
+                    if tid < 2 * 16 * S:
+                        ugw_take(ugw_hand(g), g, parts)
+                    gpu.barrier()
+                    ugw_emit(g, e)
+                    stamp("ug", r * G + u0, 4)
+
+            def wide_rounds(r, cur, held):
+                """``ug_rounds`` of a launch above COMPACT_ROWS. K half 1 hands a job
+                off (adds its waves' sums onto K half 0's ``ugh`` pairs and emits the
+                mid) a round late: ``held`` is its previous job (group, expert, its
+                waves' sums). A wave's loads come back in the order it issued them,
+                so the previous job's pairs are loaded here, ahead of the next job's
+                weights, and are back with this job's; polled behind the next job's
+                weights, as a job's own pairs would be, they wait for all of them."""
+                _, g, e, pre = cur
+                hand = None
+                if const_expr(held is not None):
+                    hand = fx.Vector.filled(2, 0, fx.Int32)
+                    if kh != 0:
+                        hand = ugw_hand(held[0])
+                if const_expr(r + 1 < ROUNDS):
+                    nxt = job(r + 1)
+                parts = wide_job(r, g, e, pre, held, hand)
+                if const_expr(r + 1 < ROUNDS):
+                    if fx.Int32((r + 1) * GPR) + fx.Int32(u0) // TPG < n_groups:
+                        wide_rounds(r + 1, nxt, (g, e, parts))
+                    else:
+                        wide_last(r, g, e, parts)
+                else:
+                    wide_last(r, g, e, parts)
 
             def run_job(r, g, e, pre):
                 stamp("ug", r * G + u0, 0)
@@ -6904,7 +7777,10 @@ def build_glm5_monokernel(
                         run_job(fx.Int32(r), g, e, pre)
             else:
                 first_job = []
-                stage_xq(list(range(S)), between=lambda: first_job.append(job(0)))
+                if const_expr(WIDE_MOE):
+                    stage_xq_half(kh, between=lambda: first_job.append(job(0)))
+                else:
+                    stage_xq(list(range(S)), between=lambda: first_job.append(job(0)))
                 gpu.barrier()
 
                 def ug_rounds(r, cur):
@@ -6918,7 +7794,10 @@ def build_glm5_monokernel(
                         if fx.Int32((r + 1) * GPR) + fx.Int32(u0) // TPG < n_groups:
                             ug_rounds(r + 1, nxt)
 
-                ug_rounds(0, first_job[0])
+                if const_expr(WIDE_MOE):
+                    wide_rounds(0, first_job[0], None)
+                else:
+                    ug_rounds(0, first_job[0])
 
         elif const_expr(S > 1):
             # One eight-intermediate tile per CTA and task round. Shared-expert weights
@@ -7303,12 +8182,17 @@ def build_glm5_monokernel(
         # S=8 is evaluated as two four-sample groups so its FP8 mid tile and
         # in-flight weight batches fit comfortably in LDS/VGPRs.
         DN_NKC = expert_inter // 64
-        DN_CM = CM_NT if S != 4 and with_indexer else 0
+        # above COMPACT_ROWS the tiles load nontemporal without the indexer too
+        DN_CM = CM_NT if S != 4 and (with_indexer or S > COMPACT_ROWS) else 0
         DN_R = (
             (DN_TILE + 15) // 16
         )  # 16-row groups touched by a tile (24-row tiles start at row 0 or 8 of one)
         DN_WPR = WAVES // DN_R
         DN_BATCH = down_prefetch_batch(S, native_fp4_mfma)
+        # the units of its second batch that a launch above COMPACT_ROWS issues ahead
+        # of the mid wait, behind the first batch: 6 at 12 rows (the whole batch takes
+        # the last vector registers of a launch with the indexer), none at 16 rows
+        DN_AHEAD = 6 if S == 12 else 0
         DN_SHARED = TP2_WIDE_A4W4 and not dense_experts
         DN_ROUTE_SLOTS = TOP_K if DN_SHARED else MOE_SLOTS
         DN_W_BYTES = HIDDEN * expert_inter // (2 if expert_mxfp4 else 1)
@@ -7325,6 +8209,29 @@ def build_glm5_monokernel(
             gpu.barrier()
             if const_expr(ZERO_ROWS):
                 dn_fed = fed_rows()
+            if const_expr(WIDE_MOE):
+                # each row's slot of every expert group (-1: the row did not pick it),
+                # from the routing and the groups' experts up/gate left, past the mids
+                assert N_DN_TILES == G and DN_SLOT_OFF + MOE_GROUPS * S <= JOB_OFF
+                dn_slots = fx.recast_iter(fx.Int32, xs + DN_SLOT_OFF)
+                dn_groups = _uniform(lds_ld(jobs, 0))
+                for i in range_constexpr((MOE_GROUPS * S + THREADS - 1) // THREADS):
+                    dq = tid + i * THREADS
+                    if dq < MOE_GROUPS * S:
+                        dq_g, dq_n = dq // S, dq % S
+                        dq_e = lds_ld(jobs, 1 + dq_g)
+                        dq_sl = fx.Int32(-1)
+                        for dq_k in range_constexpr(1, MOE_SLOTS):
+                            dq_sl = (
+                                lds_ld(keys, dq_n * MOE_SLOTS + dq_k) == dq_e
+                            ).select(fx.Int32(dq_k), dq_sl)
+                        dq_sl = (dq_g == 0).select(fx.Int32(0), dq_sl)
+                        lds_st(
+                            dn_slots,
+                            dq,
+                            (dq_g < dn_groups).select(dq_sl, fx.Int32(-1)),
+                        )
+                gpu.barrier()
             gu = wave // DN_WPR
             dn_rg = t * DN_TILE // 16
             dn_off = t * DN_TILE % 16
@@ -7564,8 +8471,10 @@ def build_glm5_monokernel(
                 ]
 
             # The unpacked schedule writes each expert's products to LDS, then
-            # sums them in the same order and wave segments as per-row down.
-            SLOT0_DN = JOB_SLOT_OFF - JOB_OFF
+            # sums them in the same order and wave segments as per-row down. A wide
+            # launch (WIDE_MOE) writes them to this task's ``dnp`` pairs instead, and
+            # reads each row's slot of a group past the mids, where it left them.
+            SLOT0_DN = DN_SLOT_OFF - JOB_OFF if WIDE_MOE else JOB_SLOT_OFF - JOB_OFF
 
             def mxfp8_mid(blk):
                 """LDS word of MXFP8 mid block ``blk`` (a (row, slot)'s 128-k step): with
@@ -7660,17 +8569,31 @@ def build_glm5_monokernel(
                         c = mfma_f8f8(wv, bw, c)
                     k = coef()
                     if live & (sl >= 0) & (lane % 16 < S):
-                        fx.ptr_store(
-                            fx.Vector.from_elements(
-                                [c[ee] * k for ee in range(4)], fx.Float32
-                            ),
-                            prod
-                            + (
-                                (gu * S + lane % 16) * DN_PROD_STRIDE
+                        if const_expr(WIDE_MOE):
+                            # plain words, not tagged pairs: only this CTA reads
+                            # them, once its waves' stores are drained
+                            bo.buffer_store(
+                                fx.Vector.from_elements(
+                                    [c[ee] * k for ee in range(4)], fx.Float32
+                                ),
+                                _rsrc(mb("dnp")),
+                                ((t * DN_R + gu) * S + lane % 16) * (ROW_U * 16)
                                 + (sl * DN_KU + h) * 16
-                                + (lane // 16) * 4
-                            ),
-                        )
+                                + (lane // 16) * 4,
+                                cache_modifier=CM_DEV,
+                            )
+                        else:
+                            fx.ptr_store(
+                                fx.Vector.from_elements(
+                                    [c[ee] * k for ee in range(4)], fx.Float32
+                                ),
+                                prod
+                                + (
+                                    (gu * S + lane % 16) * DN_PROD_STRIDE
+                                    + (sl * DN_KU + h) * 16
+                                    + (lane // 16) * 4
+                                ),
+                            )
 
             # FP8 experts: mid block b (a row's slot's 128 intermediates) is quantized
             # once, by wave k of down task t for b = t + k * N_DN_TILES, and every
@@ -7726,8 +8649,19 @@ def build_glm5_monokernel(
             # before the mid wait (above 4 rows only with the expert groups)
             if const_expr(DEDUP):
                 pre = [u_dd(m) for m in range(min(DN_BATCH, DD_UPW))]
-                # the second batch too: its flight runs under the mid wait
-                pre_next = [u_dd(m) for m in range(DN_BATCH, min(2 * DN_BATCH, DD_UPW))]
+                # the second batch too: its flight runs under the mid wait. A wide
+                # launch (WIDE_MOE) issues its first DN_AHEAD units there and the
+                # rest behind the first batch's products
+                pre_next = None
+                if const_expr(not WIDE_MOE):
+                    pre_next = [
+                        u_dd(m) for m in range(DN_BATCH, min(2 * DN_BATCH, DD_UPW))
+                    ]
+                elif const_expr(DN_AHEAD):
+                    pre_next = [
+                        u_dd(m)
+                        for m in range(DN_BATCH, min(DN_BATCH + DN_AHEAD, DD_UPW))
+                    ]
             elif const_expr(DN_SHARED):
                 assert (expert_inter // 128) % DN_WPR == 0
                 pre = [u_dn_shared(c) for c in range((expert_inter // 128) // DN_WPR)]
@@ -7860,13 +8794,20 @@ def build_glm5_monokernel(
                 def dd_batches(b0, now, ahead=None):
                     """Batch b0 (live) and, nested, the live ones after it: past the
                     step's expert groups a wave stops loading. ``ahead``: the batch
-                    after b0, issued already."""
+                    after b0, or its first units, issued already."""
                     nb = b0 + DN_BATCH
                     if const_expr(nb < DD_UPW):
                         nxt = ahead
                         if const_expr(ahead is None):
                             nxt = [
                                 u_dd(m) for m in range(nb, min(nb + DN_BATCH, DD_UPW))
+                            ]
+                        elif const_expr(len(ahead) < min(nb + DN_BATCH, DD_UPW) - nb):
+                            nxt = ahead + [
+                                u_dd(m)
+                                for m in range(
+                                    nb + len(ahead), min(nb + DN_BATCH, DD_UPW)
+                                )
                             ]
                         dd_products(now)
                         if dd_live(nb):
@@ -7876,6 +8817,9 @@ def build_glm5_monokernel(
 
                 if dd_live(0):
                     dd_batches(0, pre, pre_next)
+                if const_expr(WIDE_MOE):
+                    # every wave's product stores land before any thread reads them
+                    wait_vmem()
                 gpu.barrier()
                 # a column's units are a wave's in the one-row-a-wave form when the
                 # wave segment (DN_UPW units) covers a whole row, else halves of it
@@ -7884,6 +8828,32 @@ def build_glm5_monokernel(
                 def dd_sum(t_):
                     rl = t_ % (DN_R * 16)
                     n = t_ // (DN_R * 16)
+                    if const_expr(WIDE_MOE):
+                        # the row's products of this tile's rows, from the pairs
+                        if (rl >= dn_off) & (rl < dn_off + DN_TILE):
+                            dw_at = ((t * DN_R + rl // 16) * S + n) * (
+                                ROW_U * 16
+                            ) + rl % 16
+                            dw_v = [
+                                fx.Float32(
+                                    bo.buffer_load(
+                                        _rsrc(mb("dnp")),
+                                        dw_at + dw_i * 16,
+                                        vec_width=1,
+                                        dtype=T.f32,
+                                        cache_modifier=CM_DEV,
+                                    )
+                                )
+                                for dw_i in range(ROW_U)
+                            ]
+                            dw_tot = fx.Float32(0.0)
+                            for dw_s in range_constexpr(0, ROW_U, SEG):
+                                dw_part = fx.Float32(0.0)
+                                for dw_u in range_constexpr(dw_s, dw_s + SEG):
+                                    dw_part = dw_part + dw_v[dw_u]
+                                dw_tot = dw_tot + dw_part
+                            emit_dn(rl, n, dw_tot)
+                        return
                     at = ((rl // 16) * S + n) * DN_PROD_STRIDE + rl % 16
                     tot = fx.Float32(0.0)
                     for s0 in range_constexpr(0, ROW_U, SEG):

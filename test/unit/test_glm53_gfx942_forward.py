@@ -3,7 +3,7 @@
 stand-in launches and stand-in SGLang layers. Where only the layers that reuse a
 top-k are launches: which layer runs where, what is settled and handed over at each
 change of side, the keys a run of launches attends, what the tail and the logits
-processor get, the width a step of 1 to 8 rows runs at, and what check mode compares:
+processor get, the width a step of 1 to 16 rows runs at, and what check mode compares:
 each launch layer with SGLang's layer on the launch's input rows and the run's top-k,
 no layer SGLang runs. Where every layer is a launch: one run from the step's tokens
 (SGLang's embedding is not run) or, where layer 0 is a dense launch, from SGLang's
@@ -28,7 +28,7 @@ from sgl_amd_mono.glm53 import spec as glm53
 SGLANG = [0, 1, 2] + list(range(6, 78, 4))
 LAUNCHED = [i for i in range(78) if i not in SGLANG]
 # the launch widths gfx942 builds
-WIDTHS = (2, 4, 8)
+WIDTHS = (2, 4, 8, 12, 16)
 
 
 class _Launch:
@@ -281,7 +281,7 @@ def test_one_row_runs_at_width_2_with_a_pad_row():
     assert r["prev_topk_of_1"] is None and r["next_full_of_6"] == 106
     assert r["out"] == [[89.0, 178.0]]
     assert r["hidden_shape"] == [1, r["HIDDEN"]] and r["cleared"]
-    assert r["epochs"] == {"2": 1, "4": 0, "8": 0}
+    assert r["epochs"] == {"2": 1, "4": 0, "8": 0, "12": 0, "16": 0}
 
 
 def test_two_rows_take_the_settled_rows_as_they_are():
@@ -295,11 +295,13 @@ def test_two_rows_take_the_settled_rows_as_they_are():
     assert r["keys_3"] == [2000, 2001, 2002, 2010, 2011, 2012, 2013]
     assert r["same_in_run"]
     assert r["tail_in"] == [11 + 78, 12 + 78]
-    assert r["epochs"] == {"2": 1, "4": 0, "8": 0}
+    assert r["epochs"] == {"2": 1, "4": 0, "8": 0, "12": 0, "16": 0}
 
 
-@pytest.mark.parametrize("rows, width", [(3, 4), (5, 8), (8, 8)])
-def test_a_step_of_up_to_8_rows_runs_at_the_next_width(rows, width):
+@pytest.mark.parametrize(
+    "rows, width", [(3, 4), (5, 8), (8, 8), (9, 12), (12, 12), (13, 16), (16, 16)]
+)
+def test_a_step_of_up_to_16_rows_runs_at_the_next_width(rows, width):
     r = triton_interpreter.run(__file__, "_interpreted_rows", rows)
     assert r["where"] == _expected_where()
     assert r["folds"] == 19 and r["set_written"] == 18
@@ -324,7 +326,8 @@ def test_a_run_s_pad_rows_hold_nothing_of_an_earlier_step():
     # 7 rows, then 5 at the same width: rows 5 and 6 of the width's input held the
     # earlier step's rows, and are zero again in every run of the later one
     r = triton_interpreter.run(__file__, "_interpreted_rows_after", 5, 7)
-    assert r["width_rows"] == 8 and r["epochs"] == {"2": 0, "4": 0, "8": 2}
+    assert r["width_rows"] == 8
+    assert r["epochs"] == {"2": 0, "4": 0, "8": 2, "12": 0, "16": 0}
     assert r["first_launch_in"] == [11 + 3 + s for s in range(5)] + [0] * 3
     assert r["pad_rows_zero"]
     assert r["tail_in"] == [11 + 78 + s for s in range(5)]
@@ -591,7 +594,10 @@ def _keys(layer, rows):
     return [1000 * layer + 10 * r + j for r in range(rows) for j in range(43 + r)]
 
 
-@pytest.mark.parametrize("rows, width", [(1, 2), (2, 2), (3, 4), (8, 8)])
+@pytest.mark.parametrize(
+    "rows, width",
+    [(1, 2), (2, 2), (3, 4), (8, 8), (9, 12), (12, 12), (13, 16), (16, 16)],
+)
 def test_every_layer_runs_as_a_launch_from_the_embedding_rows(rows, width):
     r = triton_interpreter.run(__file__, "_interpreted_full", rows)
     # one run: SGLang's embedding, settled, then the 78 launches and the tail
@@ -614,7 +620,9 @@ def test_every_layer_runs_as_a_launch_from_the_embedding_rows(rows, width):
     assert r["epochs"] == {str(w): int(w == width) for w in WIDTHS}
 
 
-@pytest.mark.parametrize("before, rows, width", [(7, 5, 8), (8, 5, 8)])
+@pytest.mark.parametrize(
+    "before, rows, width", [(7, 5, 8), (8, 5, 8), (12, 9, 12), (15, 13, 16)]
+)
 def test_layer_0_s_pad_rows_hold_nothing_of_an_earlier_step(before, rows, width):
     # an earlier step of more rows at the same width: where it filled the width the
     # launch took the embedding's own rows; where it did not, the rows it left in
@@ -661,7 +669,10 @@ def test_check_mode_references_every_layer_when_every_layer_launches():
 
 
 # ------------------------------------------- layer 0 from the step's tokens
-@pytest.mark.parametrize("rows, width", [(1, 2), (2, 2), (3, 4), (4, 4), (8, 8)])
+@pytest.mark.parametrize(
+    "rows, width",
+    [(1, 2), (2, 2), (3, 4), (4, 4), (8, 8), (9, 12), (12, 12), (13, 16), (16, 16)],
+)
 def test_every_layer_runs_as_a_launch_from_the_step_s_tokens(rows, width):
     r = triton_interpreter.run(__file__, "_interpreted_tokens", rows)
     # one run of the 78 launches and the tail: SGLang's embedding is not run, and
@@ -682,7 +693,9 @@ def test_every_layer_runs_as_a_launch_from_the_step_s_tokens(rows, width):
     assert r["epochs"] == {str(w): int(w == width) for w in WIDTHS}
 
 
-@pytest.mark.parametrize("before, rows, width", [(7, 5, 8), (8, 5, 8)])
+@pytest.mark.parametrize(
+    "before, rows, width", [(7, 5, 8), (8, 5, 8), (12, 9, 12), (15, 13, 16)]
+)
 def test_layer_0_s_pad_ids_hold_nothing_of_an_earlier_step(before, rows, width):
     # an earlier step of more rows at the same width: the ids it left in the width's
     # rows are -1 again

@@ -9,8 +9,9 @@ assembly. Nothing is launched, so this says that the code fits the target, not t
 it computes the layer.
 
 ``test/unit/test_glm53_gfx942_budget.py`` compiles the tightest launch of each kind
-(``TIGHTEST``) in every unit test run, and
-``test/kernels/test_glm53_gfx942_compile.py`` every launch (``CELLS``).
+up to 8 rows (``TIGHTEST``) and every launch above 8 rows (``TIGHTEST_WIDE``) in
+every unit test run, and ``test/kernels/test_glm53_gfx942_compile.py`` every launch
+(``CELLS``).
 """
 
 import json
@@ -29,17 +30,31 @@ REPO = Path(__file__).resolve().parents[3]
 LDS_BYTES = 64 * 1024
 REGISTERS = 256
 # The launches whose code keeps values on the stack (``scratch_load_*`` and
-# ``scratch_store_*`` on the private segment): none.
-STACK_USERS = set()
+# ``scratch_store_*`` on the private segment): the tail past 8 rows, whose sweeps of
+# 4 rows leave values there. No other launch has one.
+STACK_USERS = {("head", 12), ("head", 16)}
+# the most such instructions each of them has, by FlyDSL release; under a release
+# not listed, the most it has under a listed one
+STACK_USES = {
+    "0.5.0": {("head", 12): 4, ("head", 16): 23},
+    "0.5.5": {("head", 12): 16, ("head", 16): 31},
+}
 # The private segment a launch's descriptor reserves, in bytes, by FlyDSL release
 # (its LLVM's choice): 0 where not listed. FlyDSL 0.5.0 reserves 20 bytes for layer
 # 0's launch from the tokens at 2 rows; FlyDSL 0.5.5 for the three dense layers'
-# launch at 2 rows and for layer 0's from the tokens at 8 rows. No instruction of
-# them touches those bytes. A launch on the bf16 MLA cache reserves what it reserves
-# on the FP8 one (``ON_BF16``).
+# launch at 2 rows and for layer 0's from the tokens at 8 and at 16 rows. No
+# instruction of them touches those bytes; the tails past 8 rows use theirs. A
+# launch on the bf16 MLA cache reserves what it reserves on the FP8 one
+# (``ON_BF16``).
 STACK_BYTES = {
-    "0.5.0": {("embed", 2): 20},
-    "0.5.5": {("dense3", 2): 20, ("embed", 8): 20},
+    "0.5.0": {("embed", 2): 20, ("head", 12): 8, ("head", 16): 40},
+    "0.5.5": {
+        ("dense3", 2): 20,
+        ("embed", 8): 20,
+        ("embed", 16): 20,
+        ("head", 12): 20,
+        ("head", 16): 56,
+    },
 }
 # GLM-5.3 (zai-org/GLM-5.3): 57 of the 78 layers reuse the previous layer's top-k; the
 # vocabulary a rank at TP8; the served context
@@ -98,20 +113,32 @@ KINDS.update(
         for kind in ("embed", "dense", "dense3")
     }
 )
-WIDTHS = (2, 4, 8)
+WIDTHS = (2, 4, 8, 12, 16)
 # every launch gfx942 builds: (kind, rows)
 CELLS = [(kind, rows) for kind in KINDS for rows in WIDTHS]
 # the same layers on the bf16 MLA cache: the LDS they take on FP8, and a few vector
 # registers more or fewer, as LLVM allocates them
 ON_BF16 = {kind: kind[: -len("_bf16")] for kind in KINDS if kind.endswith("_bf16")}
-# The launch of each kind with the least room left in a budget, which every unit test
-# run compiles. At 8 rows a launch has 0.8% to 2.3% of the LDS left (8% and more at 4
-# rows).
-# ``test_glm53_gfx942_compile.py`` checks this list against every launch's numbers.
+# The launches above 8 rows, where the MoE stages half of each row's K in a CTA's LDS
+# and keeps down's products out of it (``layout.COMPACT_ROWS``): every kind at 12 and
+# at 16 rows (at 16 a launch that runs an indexer packs its arena to fit,
+# ``PACKED_ARENA`` in the builder)
+WIDER = {12: tuple(KINDS), 16: tuple(KINDS)}
+# The LDS such a launch takes at most, in bytes: (one without an indexer, one that
+# runs an indexer). The builder lays a launch's LDS out, so the bytes are the same
+# under every FlyDSL release; a launch that takes more has given up room
+WIDE_LDS = {12: (62080, 63024), 16: (65448, 64712)}
+# The launch of each kind with the least room left in a budget up to 8 rows, which
+# every unit test run compiles: at 8 rows a launch has 0.8% to 2.3% of the LDS left
+# (8% and more at 4 rows). The tail is listed at 12 rows too, where it takes every
+# register. Above 8 rows every launch is compiled (``TIGHTEST_WIDE``) and held to
+# ``WIDE_LDS``.
+# ``test_glm53_gfx942_compile.py`` checks the two lists against every launch's numbers.
 TIGHTEST = [
     ("shared", 8),
     ("shared_bf16", 8),
     ("head", 8),
+    ("head", 12),
     ("index", 8),
     ("index_bf16", 8),
     ("embed", 8),
@@ -120,6 +147,14 @@ TIGHTEST = [
     ("embed_bf16", 8),
     ("dense_bf16", 8),
     ("dense3_bf16", 8),
+]
+# every other launch above 8 rows, which every unit test run compiles too: each kind
+# at 12 and at 16 rows
+TIGHTEST_WIDE = [
+    (kind, rows)
+    for rows, kinds in WIDER.items()
+    for kind in kinds
+    if (kind, rows) not in TIGHTEST
 ]
 
 _COMPILE = r"""
@@ -270,6 +305,12 @@ def assert_fits(kind: str, rows: int, result, flydsl_version: str) -> None:
     assert 'amdgcn_target "amdgcn-amd-amdhsa-unknown-gfx942"' in isa
     lds, total = taken(isa)
     assert lds <= LDS_BYTES, f"{kind} at {rows} rows: {lds} bytes of LDS"
+    if rows in WIDE_LDS:
+        most = WIDE_LDS[rows][bool(KINDS[kind].get("with_indexer"))]
+        assert lds <= most, (
+            f"{kind} at {rows} rows: {lds} bytes of LDS, more than the {most} such "
+            "a launch takes (WIDE_LDS)"
+        )
     vector, accumulators = _named(isa, "v"), _named(isa, "a")
     assert total <= REGISTERS, (
         f"{kind} at {rows} rows: {vector} vector registers and {accumulators} "
@@ -277,17 +318,27 @@ def assert_fits(kind: str, rows: int, result, flydsl_version: str) -> None:
     )
     # the stack: what the code does with it, then what the descriptor reserves
     stack, uses = _field(isa, "private_segment_fixed_size"), _stack_uses(isa)
+    release = flydsl_release(flydsl_version)
     if (kind, rows) in STACK_USERS:
         assert uses and stack, (
             f"{kind} at {rows} rows is listed as keeping values on the stack: "
             f"{uses} instructions use it, {stack} bytes are reserved"
+        )
+        listed = {
+            name: most[kind, rows]
+            for name, most in STACK_USES.items()
+            if (kind, rows) in most
+        }
+        most = listed.get(release, max(listed.values()))
+        assert uses <= most, (
+            f"{kind} at {rows} rows: {uses} instructions read or write the stack "
+            f"under FlyDSL {release}, more than the {most} of STACK_USES"
         )
     else:
         assert not uses, (
             f"{kind} at {rows} rows: {uses} instructions read or write the stack "
             f"(spills; {stack} bytes reserved)"
         )
-    release = flydsl_release(flydsl_version)
     if release in STACK_BYTES:
         on_fp8 = (ON_BF16.get(kind, kind), rows)
         assert stack == STACK_BYTES[release].get(on_fp8, 0), (

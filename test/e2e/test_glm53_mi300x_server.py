@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.3 with --enable-amd-monokernel on MI300X (gfx942), TP8 on the FP8 checkpoint
-(``glm53_mi300x_server.py``), across the switch points: decode steps of 1 to 8 rows
+(``glm53_mi300x_server.py``), across the switch points: decode steps of 1 to 16 rows
 run the kernels, wider ones the normal path, and requests join and leave a running
-batch that steps past 8 rows and back (a short GSM8K run, for gross failures); the
+batch that steps past 16 rows and back (a short GSM8K run, for gross failures); the
 tokens of covered steps scored again by the normal prefill path (KL consistency);
-with MTP, verify steps of 1 and 2 requests (4 and 8 rows) on the kernels and the NextN
-draft on SGLang's path (GSM8K and the draft's accept length); each covered layer
-against the normal one, in decode and verify steps, in verify steps of 6 rows a
-request (between the kernel widths, run at width 8), and in verify steps on the bf16
-MLA cache, the dense layers' MLPs and the tail's logits included; the hidden states a
-covered step returns; and a fault on one rank that stops the server before any token
-of the failed step is sent.
+with MTP, verify steps of 1 to 4 requests (4, 8, 12 and 16 rows) on the kernels and
+the NextN draft on SGLang's path (GSM8K and the draft's accept length); each covered
+layer against the normal one, in decode and verify steps, in verify steps of 6 rows a
+request (one request between the kernel widths, run at width 8; two requests at width
+12), and in verify steps on the bf16 MLA cache, the dense layers' MLPs and the tail's
+logits included; the hidden states a covered step returns; and a fault on one rank
+that stops the server before any token of the failed step is sent.
 
 As ``test_glm53_server.py`` is for gfx950, with gfx942's rows. Needs 8 gfx942 GPUs and
 the checkpoint ``GLM_53_MODEL_PATH`` names. The CI's nodes are gfx950, where every
@@ -118,18 +118,18 @@ class TestMonokernelDecode(CustomTestCase):
             terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k_past_the_largest_width(self):
-        # 20 requests at a time: the batch steps past 8 rows as it fills, and back
+        # 20 requests at a time: the batch steps past 16 rows as it fills, and back
         # as it drains
         metrics = _gsm8k()
         print(f"{metrics=}")
         self.assertGreater(metrics["score"], GSM8K_BOUND)
 
     def test_covered_steps_match_prefill(self):
-        # one graph per batch (ignore_eos keeps its rows): 2, 3, 7 and 8 rows (widths
-        # 2, 4, 8 and 8, pad rows at 3 and 7). Each graph reads its own page table;
-        # with the cache flushed, a graph replayed first on another's reads none of
-        # this batch's pages
-        for rows in (2, 3, 7, 8):
+        # one graph per batch (ignore_eos keeps its rows): 2, 3, 7, 8, 9, 12, 13 and
+        # 16 rows (widths 2, 4, 8, 8, 12, 12, 16 and 16, pad rows at 3, 7, 9 and 13).
+        # Each graph reads its own page table; with the cache flushed, a graph
+        # replayed first on another's reads none of this batch's pages
+        for rows in (2, 3, 7, 8, 9, 12, 13, 16):
             requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache").raise_for_status()
             assert_logprobs_match(
                 DEFAULT_URL_FOR_TEST,
@@ -160,7 +160,7 @@ class TestMonokernelMtp(CustomTestCase):
         cls.err.close()
 
     def test_gsm8k_and_accept_length_past_the_largest_width(self):
-        # 20 requests at a time: verify steps of 1 and 2 requests run the kernels,
+        # 20 requests at a time: verify steps of 1 to 4 requests run the kernels,
         # wider ones the normal path. A verify row that attends the wrong keys of
         # its draft chain lowers the accept length before the score
         metrics = _gsm8k()
@@ -186,63 +186,67 @@ class TestMonokernelCheck(CustomTestCase):
     recipe = ARGS
 
     def test_each_covered_layer_within_its_numerics(self):
-        # 1, 3 and 8 rows run at widths 2, 4 and 8 (pad rows on the first two), and
-        # the long prompts' positions pass 2048, where the indexer selects keys: one
-        # request and a decode step of 8
+        # 1, 3, 8, 9, 12, 13 and 16 rows run at widths 2, 4, 8, 12, 12, 16 and 16
+        # (pad rows at 1, 3, 9 and 13), and the long prompts' positions pass 2048,
+        # where the indexer selects keys: one request and decode steps of 8, 9, 12, 13
+        # and 16 (at 9 and at 13 the rows that select sit beside three pad rows)
+        short = tuple((n, 2) for n in (1, 3, 8, 9, 12, 13, 16))
+        long = tuple((n, 200) for n in (1, 8, 9, 12, 13, 16))
         self._check_layers(
             [],
-            ((1, 2), (3, 2), (8, 2), (1, 200), (8, 200)),
+            (*short, *long),
             new_tokens=4,
-            rows=(1, 3, 8),
-            past_rows=(1, 8),
+            rows=(1, 3, 8, 9, 12, 13, 16),
+            past_rows=(1, 8, 9, 12, 13, 16),
         )
 
     def test_each_covered_verify_layer_within_its_numerics(self):
-        # MTP verify steps of 1 and 2 requests (4 and 8 rows) past 2048 keys, on the
-        # recipe's FP8 MLA cache. The check poisons the cached scales of this step's
-        # keys, so a launch that reads a row's earlier drafts from the cache scores
-        # them at the poison's magnitude, selected or not (layer.topk_own)
+        # MTP verify steps of 1 to 4 requests (4, 8, 12 and 16 rows) past 2048 keys,
+        # on the recipe's FP8 MLA cache. The check poisons the cached scales of this
+        # step's keys, so a launch that reads a row's earlier drafts from the cache
+        # scores them at the poison's magnitude, selected or not (layer.topk_own)
         self._check_layers(
             MTP,
-            ((1, 200), (2, 200)),
+            ((1, 200), (2, 200), (3, 200), (4, 200)),
             new_tokens=16,
-            rows=(4, 8),
+            rows=(4, 8, 12, 16),
         )
 
     def test_each_covered_verify_layer_within_its_numerics_with_bf16_kv(self):
         # the same on a bf16 MLA cache, which must be asked for
         self._check_layers(
             [*MTP, "--kv-cache-dtype", "bf16"],
-            ((1, 200), (2, 200)),
+            ((1, 200), (2, 200), (3, 200), (4, 200)),
             new_tokens=16,
-            rows=(4, 8),
+            rows=(4, 8, 12, 16),
             kv="bfloat16",
         )
 
     def test_each_covered_layer_past_the_parallel_top_k(self):
-        # rows of about 108k keys at widths 2 and 4 and of about 36k keys at width 8:
-        # past 98304 keys a row's top-k runs on every slice of a round of the grid
-        # (a row past 64 x 8,192 keys, which takes more slices, is the kernel
-        # tests': test_glm53_gfx942_kernels.py)
+        # rows of about 108k keys at widths 2 and 4, of about 36k keys at width 8, of
+        # about 24k keys at width 12 and of about 18k keys at width 16: past 98304
+        # keys a row's top-k runs on every slice of a round of the grid (a row past
+        # 64 x 8,192 keys, which takes more slices, is the kernel tests':
+        # test_glm53_gfx942_kernels.py)
         past = 98304
         self.assertGreaterEqual(
             past, layout.INDEX_ROUND_SLICES * layout.INDEX_SEL_SLICE_KEYS
         )
         self._check_layers(
             [],
-            ((1, 9000), (3, 9000), (8, 3000)),
+            ((1, 9000), (3, 9000), (8, 3000), (12, 2000), (16, 1500)),
             new_tokens=4,
-            rows=(1, 3, 8),
+            rows=(1, 3, 8, 12, 16),
             past=past,
         )
 
     def test_each_covered_verify_layer_between_kernel_widths(self):
-        # 5 draft tokens: a verify step has 6 rows a request, which run at width 8 with
-        # 2 pad rows
+        # 5 draft tokens: a verify step has 6 rows a request. One request runs at
+        # width 8 with 2 pad rows, two at width 12 with none
         mtp = [*MTP]
         mtp[mtp.index("--speculative-num-steps") + 1] = "5"
         mtp[mtp.index("--speculative-num-draft-tokens") + 1] = "6"
-        self._check_layers(mtp, ((1, 200),), new_tokens=16, rows=(6,))
+        self._check_layers(mtp, ((1, 200), (2, 200)), new_tokens=16, rows=(6, 12))
 
     def _check_layers(
         self,

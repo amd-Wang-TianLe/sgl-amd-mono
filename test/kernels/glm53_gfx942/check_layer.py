@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The gfx942 (MI300X) copy of ``glm53/check_layer.py``: the launches of
 ``sgl_amd_mono.glm53.gfx942`` and FP8 as FNUZ (``config.FP8_DTYPE``), otherwise as the
-gfx950 file. gfx942 builds every kind at 2, 4 and 8 rows at TP8 (a rank's 8 heads);
-its builder refuses a wider launch. ``--shard-tp 8`` runs a rank's TP8 work on fewer
-GPUs: each holds a TP8 shard, the TP sums run over the ranks there are, and layer 0's
-token ids are drawn among the vocabulary rows those ranks hold.
+gfx950 file. gfx942's builder fits every kind at 2, 4, 8, 12 and 16 rows at TP8 (a
+rank's 8 heads); it builds no wider launch. ``--shard-tp 8`` runs a rank's TP8 work
+on fewer GPUs: each holds a TP8 shard, the TP sums run over the ranks there are, and
+layer 0's token ids are drawn among the vocabulary rows those ranks hold.
 
 Run the GLM-5.3 layer launch on random weights in SGLang's layouts under torchrun
 (TP 8, or fewer GPUs with ``--shard-tp 8``): ``torchrun --nproc-per-node 8
@@ -731,10 +731,11 @@ def _select_list(bits: torch.Tensor, room: int) -> torch.Tensor:
 
 
 def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
-    """Each launch of a step against ``rows``-row launches on runs of its rows (whole
+    """Each launch of a step against launches on runs of ``rows`` of its rows (whole
     requests) from the same caches, top-k and that launch's inputs: a row's update
     (output - input) within ``SPLIT_DELTA_REL`` of the wide launch's, relative per
-    row.
+    row. A run that is no width of the spec runs as the forward runs a step of that
+    many rows: at the next width, pad rows fed zeros after it.
 
     With ``--close-scores`` (one indexer launch a step) every row's list is also
     compared with its ``rows``-row launch's, entry for entry. They are the same list
@@ -744,6 +745,7 @@ def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
     level: first buckets within ``SELECT_NEAR`` keys of the ``rows``-row launches'
     room on each side, those past it listed otherwise at the first level."""
     from sgl_amd_mono.glm53 import check
+    from sgl_amd_mono.glm53.gfx942.admission import WIDTHS
     from sgl_amd_mono.glm53.gfx942.runner import Glm53Caches
 
     if model.head is not None:
@@ -794,8 +796,10 @@ def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
         sel = list(range(r0, min(r0 + rows, W)))
         if r0 and positions[r0] is not None and requests[r0] == requests[r0 - 1]:
             raise ValueError(f"row {r0} splits a request")
-        pos = [positions[s] for s in sel]
-        req = [requests[s] for s in sel]
+        n = len(sel)
+        pad = next((w for w in WIDTHS if w >= n), n) - n
+        pos = [positions[s] for s in sel] + [None] * pad
+        req = [requests[s] for s in sel] + [0] * pad
         sub = Model(
             model.kinds,
             pos,
@@ -821,13 +825,14 @@ def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
         sub.topk0 = topk0
         sst = sub.step_tables
         sst.topk.copy_(topk0)
-        live = torch.tensor([p is not None for p in pos], device=device)
+        live = torch.tensor([p is not None for p in pos[:n]], device=device)
         # the rows whose update is compared: not those listed at another level
         same = live & torch.tensor([s not in parts for s in sel], device=device)
         worst = 0.0
         for i, op in enumerate(sub.ops):
             x = ins[i][sel]
-            got = op.launch(x.clone(), sub.caches[i], sub.cos, sub.sin, sst)
+            padded = torch.cat([x, x.new_zeros(pad, x.shape[1])]) if pad else x.clone()
+            got = op.launch(padded, sub.caches[i], sub.cos, sub.sin, sst)[:n]
             d_got = got.float() - x.float()
             d_ref = ins[i + 1][sel].float() - x.float()
             rel = (d_got - d_ref).norm(dim=1) / d_ref.norm(dim=1).clamp_min(1e-30)
@@ -844,8 +849,9 @@ def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
                 c = int(sst.indptr[j])
                 if not torch.equal(lists[a:b], sst.topk[c : c + b - a]):
                     parted.add(s)
+        on = f" on a launch of {n + pad} rows" if pad else ""
         print(
-            f"rows {sel[0]}-{sel[-1]}: update against the {W}-row launch's, "
+            f"rows {sel[0]}-{sel[-1]}{on}: update against the {W}-row launch's, "
             f"max rel {worst:.3g}",
             flush=True,
         )
@@ -1590,7 +1596,7 @@ def main() -> int:
         type=int,
         default=0,
         metavar="ROWS",
-        help="a wider step equals ROWS-row launches on runs of its rows",
+        help="a wider step equals launches on runs of ROWS of its rows",
     )
     ap.add_argument("--check-dense", action="store_true")
     ap.add_argument(

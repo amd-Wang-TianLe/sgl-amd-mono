@@ -358,7 +358,7 @@ MODELS = {
         "gate_concurrency": [1, 4],
     },
     # The same package's gfx942 launches: MI300X at TP8, the FP8 checkpoint, decode
-    # and MTP verify steps of up to 8 rows.
+    # and MTP verify steps of up to 16 rows.
     "glm53_mi300x": {
         "name": "GLM-5.3 (MI300X)",
         # the weekly run (Saturdays): its unit tests and, of its kernel tests, the

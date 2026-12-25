@@ -28,10 +28,12 @@ KEYS = L.INDEX_SEL_SLICE_KEYS
 CHUNK = THREADS * L.INDEX_SEL_ITEMS
 BLOCK = 64
 TOPK = 2048
-# the X regions the other stages leave the selection at 2, 4 and 8 rows (words): the
-# split tile, the four staged rows, and at 8 rows the wide launch's expert jobs (a
-# dense layer's slots; an MoE layer's and, past them, each expert's first pick)
-ROOMS = {2: (11808,), 4: (12288,), 8: (12906, 13162)}
+# the X regions the other stages leave the selection at 2, 4, 8, 12 and 16 rows
+# (words): the split tile, the four staged rows, at 8 rows the wide launch's expert
+# jobs (a dense layer's slots; an MoE layer's and, past them, each expert's first
+# pick), at 12 rows the four staged rows again (its expert jobs follow half of each
+# row's K), and at 16 rows those jobs: half of each row's K, then the expert groups
+ROOMS = {2: (11808,), 4: (12288,), 8: (12906, 13162), 12: (12288,), 16: (12482,)}
 CASES = [(rows, room) for rows in WIDTHS for room in ROOMS[rows]]
 BOUNDS = [1, 2, 2047, 2048, 2049, KEYS, KEYS + 1, 65535, 65536, 65537, 100003, 131072,
           262144, 262145, 524288, 524289, 786433, MAX_SEQ - 1, MAX_SEQ]  # fmt: skip

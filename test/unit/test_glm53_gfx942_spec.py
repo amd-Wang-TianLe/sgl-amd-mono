@@ -55,7 +55,7 @@ def _layers():
 
 
 def test_what_gfx942_launches():
-    assert A.WIDTHS == (2, 4, 8) and A.ROWS == tuple(range(1, 9))
+    assert A.WIDTHS == (2, 4, 8, 12, 16) and A.ROWS == tuple(range(1, 17))
     assert A.TP_SIZES == (8,)
     covered = A.kernel_layers(_layers())
     assert len(covered) == 57

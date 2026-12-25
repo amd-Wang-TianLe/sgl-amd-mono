@@ -44,7 +44,9 @@ SPARSE_KEYS_PER_TASK = 32
 # widths (their new rows in the q or reduction region, no expert-slot region, a 3-bit
 # row index), so a change for the wider launches cannot grow theirs. gfx942's LDS a
 # workgroup is 64 KB at every width (``common.arch.LDS_BYTES``): the builder refuses a
-# launch whose arena is larger
+# launch whose arena is larger. A wider launch's MoE stages half of each row's K in a
+# CTA's LDS (two CTAs a pair of up/gate tiles, ``ugh``) and keeps down's products out
+# of it (``dnp``)
 COMPACT_ROWS = 8
 
 INDEX_Q_ROWS = INDEX_HEADS * INDEX_DIM
@@ -425,10 +427,28 @@ def layout(
             # bins each, two a pair)
             ("score_hist", samples * BLOCKS * 64 * pair_bytes),
         ]
+    if samples > COMPACT_ROWS:
+        items += [
+            # up/gate above COMPACT_ROWS: per expert group and eight-intermediate
+            # tile, each row's 16 sums (8 gate, 8 up) over the first half of K, which
+            # the CTA of the second half adds its own to
+            (
+                "ugh",
+                (samples * TOP_K + 1) * (inter // 8) * samples * 16 * pair_bytes,
+            ),
+            # down above COMPACT_ROWS: per CTA, 16-row group and row, the products
+            # of the row's (slot, 128-k unit)s, 16 f32 a unit (plain words: only the
+            # CTA that wrote them reads them)
+            ("dnp", BLOCKS * 2 * samples * MOE_SLOTS * (inter // 128) * 16 * 4),
+        ]
 
     # each head's merged latent (bf16 pairs), which the head's uv tasks trade a
-    # quarter each; past every other region, whose offsets it leaves as they were
+    # quarter each; past the regions above, whose offsets it leaves as they were
     items += [("uv_lat", samples * heads * KV_LORA // 2 * pair_bytes)]
+    if samples > COMPACT_ROWS and with_indexer:
+        # above 8 rows one CTA lays the scoring plan out for the grid: its words (a
+        # header of 5, then four a row)
+        items += [("plan", (5 + 4 * samples) * pair_bytes)]
 
     offset, scratch = 0, {}
     for name, size in items:

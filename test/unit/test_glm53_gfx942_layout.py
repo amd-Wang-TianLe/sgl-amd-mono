@@ -86,3 +86,52 @@ def test_the_traded_latent_is_the_last_scratch_region(rows, indexer, tokens):
     assert scratch["_bytes"] - scratch["uv_lat"] >= rows * heads * (KV_LORA // 2) * 8
     starts = sorted(regions.values())
     assert len(set(starts)) == len(starts) and all(at % 256 == 0 for at in starts)
+
+
+@pytest.mark.parametrize("rows", [12, 16])
+@pytest.mark.parametrize(
+    "indexer,tokens", [(False, False), (True, False), (True, True)]
+)
+def test_the_regions_of_a_launch_above_8_rows_hold_every_cell_it_writes(
+    rows, indexer, tokens
+):
+    """Above ``COMPACT_ROWS`` the MoE keeps three more regions, each as large as the
+    cells the launch indexes: ``ugh`` a tagged pair for every (expert group,
+    eight-intermediate tile, row, sum of 16), ``dnp`` 16 f32 for every (CTA, 16-row
+    group of its tile, row, slot, 128-k unit), and with an indexer ``plan``, the
+    scoring plan's words (a header of 5, four a row). The plan alone follows
+    ``uv_lat``."""
+    # the layout reads the guard's flag bytes, and the guard imports FlyDSL and AITER
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    from sgl_amd_mono.glm53.gfx942.config import MOE_SLOTS, TOP_K
+
+    heads, inter = 8, 256
+    scratch, _ = L.layout(
+        rows,
+        heads,
+        8,
+        2048,
+        indexer,
+        1 << 20 if indexer else 4096,
+        inter=inter,
+        output_heads=heads,
+        tokens=tokens,
+    )
+    regions = sorted(
+        (at, name) for name, at in scratch.items() if not name.startswith("_")
+    )
+    ends = [at for at, _ in regions[1:]] + [scratch["_bytes"]]
+    size = {name: end - at for (at, name), end in zip(regions, ends)}
+    # the launch's expert groups: each row's routed experts, and the shared one
+    groups = rows * TOP_K + 1
+    assert size["ugh"] >= groups * (inter // 8) * rows * 16 * 8
+    # a down tile of 24 rows touches two 16-row groups
+    assert size["dnp"] >= L.BLOCKS * 2 * rows * MOE_SLOTS * (inter // 128) * 16 * 4
+    assert ("plan" in size) == indexer
+    if indexer:
+        assert size["plan"] >= (5 + 4 * rows) * 8
+    assert [name for _, name in regions][-1] == ("plan" if indexer else "uv_lat")
+    # a launch of up to COMPACT_ROWS has none of the three
+    narrow, _ = L.layout(L.COMPACT_ROWS, heads, 8, 2048, indexer, 1 << 20, inter=inter)
+    assert L.COMPACT_ROWS < rows and not {"ugh", "dnp", "plan"} & set(narrow)

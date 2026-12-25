@@ -2,9 +2,10 @@
 """What the gfx942 (MI300X, MI325X) launches of GLM-5.3 serve, and why a setup is
 refused.
 
-gfx942 has 64 KB of LDS a workgroup, which every launch of a layer fits at 2, 4 and
-8 rows (``test/kernels/test_glm53_gfx942_compile.py``) for a served context of up to
-1,048,576 tokens; a longer one is refused (``context_reason``). The 57 MoE layers
+gfx942 has 64 KB of LDS a workgroup, which every launch of a layer fits at 2, 4, 8,
+12 and 16 rows (``test/kernels/test_glm53_gfx942_compile.py``) for a served context
+of up to 1,048,576 tokens; a longer one is refused (``context_reason``). A step past
+16 rows runs SGLang's forward. The 57 MoE layers
 that reuse the previous layer's top-k and the tail run as launches. The layers that
 run their own indexer (the dense layers 0 to 2 and every fourth layer from 6) do too
 when a launch can read their tensors in place and share SGLang's index key cache
@@ -48,8 +49,10 @@ SGLANG_READS = {
     "srt/layers/layernorm.py": ("LayerNorm",),
 }
 
-# the launch widths; a step of fewer rows runs at the next one, the rest pad rows
-WIDTHS = (2, 4, 8)
+# the launch widths; a step of fewer rows runs at the next one, the rest pad rows.
+# 12 and 16 rows are an MTP verify step of 3 and of 4 requests; above 8 rows a
+# launch's MoE stages half of each row's K in a CTA (``layout.COMPACT_ROWS``)
+WIDTHS = (2, 4, 8, 12, 16)
 # the rows of a step the launches take: a wider step runs SGLang's forward
 ROWS = tuple(range(1, max(WIDTHS) + 1))
 # the FP8 checkpoint is 704 GiB: 88 GiB a card at TP8, more than a card holds at TP4,

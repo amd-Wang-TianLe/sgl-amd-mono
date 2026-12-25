@@ -3,13 +3,15 @@
 (a layer that reuses the previous top-k, a layer that runs its indexer, the dense
 layers 1 and 2, layer 0 from the step's tokens, and the three dense layers where
 layer 0 starts from SGLang's embedding rows, each on the FP8 and on the bf16 MLA
-cache; the tail) at 2, 4 and 8 rows, TP8, a 1M-key context, within a workgroup's 64 KB
-of LDS and the 256 vector registers, with nothing on the stack but where listed.
+cache; the tail) at 2, 4, 8, 12 and 16 rows, TP8, a 1M-key context, within a
+workgroup's 64 KB of LDS and the 256 vector registers, with nothing on the stack but
+where listed.
 
 Compile only (``glm53_gfx942/launch_budget.py``): FlyDSL builds each launch for gfx942
 in a process of its own and LLVM writes its assembly. No GPU is needed, on any host
-with FlyDSL and AITER; the 33 launches compile a few side by side, in minutes. The
-unit tests compile the tightest launch of each kind in every run
+with FlyDSL and AITER; the 55 launches compile a few side by side, in minutes. The
+unit tests compile the tightest launch of each kind up to 8 rows and every launch
+above them in every run
 (``test/unit/test_glm53_gfx942_budget.py``); this is the whole sweep, to run with a
 change to the gfx942 kernel or its layout, to ``common/ops.py``, or to the FlyDSL
 release:
@@ -66,8 +68,11 @@ def test_the_unit_tests_compile_the_tightest_launch_of_each_kind(compiled):
             )
             for rows in B.WIDTHS
         }
+        # up to 8 rows the unit tests compile the tightest launch; above, every one
+        narrow = {rows: left for rows, left in room.items() if rows not in B.WIDER}
+        assert (kind, min(narrow, key=narrow.get)) in B.TIGHTEST, (kind, room)
         tightest = min(room, key=room.get)
-        assert (kind, tightest) in B.TIGHTEST, (kind, room)
+        assert (kind, tightest) in B.TIGHTEST + B.TIGHTEST_WIDE, (kind, room)
 
 
 @pytest.mark.parametrize("bf16, fp8", sorted(B.ON_BF16.items()))

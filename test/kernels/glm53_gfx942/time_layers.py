@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The gfx942 (MI300X) copy of ``glm53/time_layers.py``: it times the launches of
-``sgl_amd_mono.glm53.gfx942`` through this directory's ``check_layer.py``. gfx942
-builds every kind at 2, 4 and 8 rows (TP8, or ``--shard-tp 8`` on fewer GPUs).
+``sgl_amd_mono.glm53.gfx942`` through this directory's ``check_layer.py``. gfx942's
+builder fits every kind at 2, 4, 8, 12 and 16 rows (TP8, or ``--shard-tp 8`` on fewer
+GPUs).
 
 Kernel-only time of the GLM-5.3 layer launch, under torchrun (TP 8, or fewer GPUs
 with ``--shard-tp 8``):

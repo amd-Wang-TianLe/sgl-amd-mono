@@ -2,8 +2,8 @@
 """GLM-5.3's routed step on gfx942: the layers as launches from the step's tokens
 or from SGLang's embedding rows, or only the layers that reuse a top-k.
 
-On gfx942 every layer's launch fits a workgroup's LDS at 2, 4 and 8 rows. Where a
-launch can share SGLang's index key cache (``gfx942/admission.indexer_reasons``)
+On gfx942 every layer's launch fits a workgroup's LDS at 2, 4, 8, 12 and 16 rows. Where
+a launch can share SGLang's index key cache (``gfx942/admission.indexer_reasons``)
 every layer is a launch: a step is one run of 78 launches (the dense layers 0 to 2
 and every fourth layer from 6 run their own indexer) and the tail. Layer 0 starts
 from the step's tokens, as on gfx950, where its launch can read this rank's rows of

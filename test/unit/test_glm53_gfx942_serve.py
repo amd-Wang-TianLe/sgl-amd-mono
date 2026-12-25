@@ -76,14 +76,14 @@ def _registered():
     return out
 
 
-def test_gfx942_serves_up_to_8_rows_at_tp8(monkeypatch):
+def test_gfx942_serves_up_to_16_rows_at_tp8(monkeypatch):
     r = _on_gfx942(monkeypatch, "_registered")
     assert r["isa"] == "gfx942"
-    # the launch widths, and the width a step of 1 to 8 rows runs at
-    assert r["widths"] == [2, 4, 8] == r["tp8_widths"]
-    assert r["rows"] == list(range(1, 9))
-    assert r["next_width"] == [2, 2, 4, 4, 8, 8, 8, 8]
-    limits = {"gfx942": [list(range(1, 9)), [8], 256]}
+    # the launch widths, and the width a step of 1 to 16 rows runs at
+    assert r["widths"] == [2, 4, 8, 12, 16] == r["tp8_widths"]
+    assert r["rows"] == list(range(1, 17))
+    assert r["next_width"] == [2, 2, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12, 16, 16, 16, 16]
+    limits = {"gfx942": [list(range(1, 17)), [8], 256]}
     for arch, name in ((TARGET, "glm53_hip"), (DRAFT, "glm53_nextn_hip")):
         spec = r[arch]
         assert spec["name"] == name and spec["found"], arch
@@ -404,7 +404,7 @@ def _built_on_gfx942(
         ):
             stack.enter_context(p)
         built = glm53._build(model, SimpleNamespace(num_hidden_layers=78), ctx)
-    past = registry.ShapeKey(forward_mode="decode", batch_size=9, tokens_per_request=1)
+    past = registry.ShapeKey(forward_mode="decode", batch_size=17, tokens_per_request=1)
     kind_of = {
         i: kind
         for kind, ids in admission.launch_kinds(
@@ -453,7 +453,7 @@ def _built_on_gfx942(
         },
         "tails": all(built.heads[w] is built.runtimes[w, "head"] for w in built.widths),
         "xin": {str(w): list(t.shape) for w, t in built.xin.items()},
-        "past_8_rows": built.forward(registry.Plan(key=past), "ids", "pos", "batch"),
+        "past_16_rows": built.forward(registry.Plan(key=past), "ids", "pos", "batch"),
     }
 
 
@@ -462,11 +462,11 @@ WHY = ("layer 6: its indexer caches MXFP4 keys",)
 
 
 def _decode_build():
-    return _built_on_gfx942(range(1, 9))
+    return _built_on_gfx942(range(1, 17))
 
 
 def _decode_build_without_the_indexer_layers():
-    return _built_on_gfx942(range(1, 9), why=WHY)
+    return _built_on_gfx942(range(1, 17), why=WHY)
 
 
 # what keeps layer 0 a dense launch on SGLang's embedding rows
@@ -474,17 +474,19 @@ EMBED_WHY = ("the input embedding: needs an unquantized input embedding, got X",
 
 
 def _decode_build_on_the_embedding_rows():
-    return _built_on_gfx942(range(1, 9), embed_why=EMBED_WHY)
+    return _built_on_gfx942(range(1, 17), embed_why=EMBED_WHY)
 
 
 def _mtp_build():
-    # MTP verify steps of 1 and 2 requests x 4 draft tokens, the bf16 MLA cache, the
+    # MTP verify steps of 1 to 4 requests x 4 draft tokens, the bf16 MLA cache, the
     # fault test's watchdog
-    return _built_on_gfx942((4, 8), kv_cache_dtype="auto", watchdog=20.0)
+    return _built_on_gfx942((4, 8, 12, 16), kv_cache_dtype="auto", watchdog=20.0)
 
 
 def _mtp_build_without_the_indexer_layers():
-    return _built_on_gfx942((4, 8), kv_cache_dtype="auto", watchdog=20.0, why=WHY)
+    return _built_on_gfx942(
+        (4, 8, 12, 16), kv_cache_dtype="auto", watchdog=20.0, why=WHY
+    )
 
 
 def _two_row_build():
@@ -512,7 +514,7 @@ SHARED_KEY = {
 
 def test_the_gfx942_build_launches_every_layer_and_the_tail(monkeypatch):
     r = _on_gfx942(monkeypatch, "_decode_build")
-    assert r["mixed"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
+    assert r["mixed"] and r["widths"] == [2, 4, 8, 12, 16] and r["max_rows"] == 16
     assert r["launched"] == list(range(78))
     # every layer's weights are read and copied; one rotary table for them
     assert r["read"] == list(range(78)) and r["tables"] == [78] and r["copies"] == 78
@@ -529,12 +531,12 @@ def test_the_gfx942_build_launches_every_layer_and_the_tail(monkeypatch):
     assert r["layer_0_reads_embedding"] and r["routers"] == ["None"]
     # per width: a runtime a kind and the tail's; layer 0 has its own
     assert r["kinds"] == ["dense", "embed", "index", "shared"]
-    assert r["runtimes"] == [
+    assert r["runtimes"] == sorted(
         f"{w} {k}"
-        for w in (2, 4, 8)
+        for w in (2, 4, 8, 12, 16)
         for k in ("dense", "embed", "head", "index", "shared")
-    ]
-    for w in (2, 4, 8):
+    )
+    for w in (2, 4, 8, 12, 16):
         shared = {"rows": w, **SHARED_KEY}
         assert r["keys"][f"{w} shared"] == shared
         # the layers that run their indexer score the served context's keys
@@ -578,14 +580,14 @@ def test_the_gfx942_build_launches_every_layer_and_the_tail(monkeypatch):
         for kind in ("dense", "index", "shared", "head"):
             assert r["deadlines"][f"{w} {kind}"] == 60.0
     assert r["tails"] and r["compiled"] == [1]
-    assert r["past_8_rows"] == "the model's forward"
+    assert r["past_16_rows"] == "the model's forward"
 
 
 def test_the_gfx942_build_keeps_layer_0_on_the_embedding_rows_when_it_cannot_read_them(
     monkeypatch,
 ):
     r = _on_gfx942(monkeypatch, "_decode_build_on_the_embedding_rows")
-    assert r["mixed"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
+    assert r["mixed"] and r["widths"] == [2, 4, 8, 12, 16] and r["max_rows"] == 16
     assert r["launched"] == list(range(78))
     assert r["read"] == list(range(78)) and r["tables"] == [78] and r["copies"] == 78
     # the reason is logged, not a refusal: layer 0 is a dense launch on SGLang's
@@ -603,10 +605,12 @@ def test_the_gfx942_build_keeps_layer_0_on_the_embedding_rows_when_it_cannot_rea
     assert not r["layer_0_reads_embedding"]
     # per width: a runtime a kind and the tail's; no layer starts from the tokens
     assert r["kinds"] == ["dense", "index", "shared"]
-    assert r["runtimes"] == [
-        f"{w} {k}" for w in (2, 4, 8) for k in ("dense", "head", "index", "shared")
-    ]
-    for w in (2, 4, 8):
+    assert r["runtimes"] == sorted(
+        f"{w} {k}"
+        for w in (2, 4, 8, 12, 16)
+        for k in ("dense", "head", "index", "shared")
+    )
+    for w in (2, 4, 8, 12, 16):
         shared = {"rows": w, **SHARED_KEY}
         assert r["keys"][f"{w} shared"] == shared
         assert r["keys"][f"{w} dense"] == {
@@ -627,14 +631,14 @@ def test_the_gfx942_build_keeps_layer_0_on_the_embedding_rows_when_it_cannot_rea
         for kind in ("index", "shared", "head"):
             assert r["deadlines"][f"{w} {kind}"] == 60.0
     assert r["tails"] and r["compiled"] == [1]
-    assert r["past_8_rows"] == "the model's forward"
+    assert r["past_16_rows"] == "the model's forward"
 
 
 def test_the_gfx942_build_keeps_the_indexer_layers_on_sglang_when_they_cannot_launch(
     monkeypatch,
 ):
     r = _on_gfx942(monkeypatch, "_decode_build_without_the_indexer_layers")
-    assert r["mixed"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
+    assert r["mixed"] and r["widths"] == [2, 4, 8, 12, 16] and r["max_rows"] == 16
     assert r["launched"] == LAUNCHED and len(LAUNCHED) == 57
     # the reasons are logged, not a refusal
     assert r["warned"] == [
@@ -653,8 +657,10 @@ def test_the_gfx942_build_keeps_the_indexer_layers_on_sglang_when_they_cannot_la
     assert not r["layer_0_reads_embedding"]
     # per width: one runtime for the 57 layers and the tail's; no kind with an indexer
     assert r["kinds"] == ["shared"]
-    assert r["runtimes"] == [f"{w} {k}" for w in (2, 4, 8) for k in ("head", "shared")]
-    for w in (2, 4, 8):
+    assert r["runtimes"] == sorted(
+        f"{w} {k}" for w in (2, 4, 8, 12, 16) for k in ("head", "shared")
+    )
+    for w in (2, 4, 8, 12, 16):
         assert r["keys"][f"{w} shared"] == {"rows": w, **SHARED_KEY}
         assert r["keys"][f"{w} head"] == {
             **r["keys"][f"{w} shared"],
@@ -670,19 +676,21 @@ def test_the_gfx942_build_keeps_the_indexer_layers_on_sglang_when_they_cannot_la
         assert r["deadlines"][f"{w} shared"] == 150.0
         assert r["deadlines"][f"{w} head"] == 60.0
     assert r["tails"] and r["compiled"] == [1]
-    assert r["past_8_rows"] == "the model's forward"
+    assert r["past_16_rows"] == "the model's forward"
 
 
 def test_the_gfx942_build_takes_the_widths_the_server_routes(monkeypatch):
     r = _on_gfx942(monkeypatch, "_mtp_build")
-    assert r["widths"] == [4, 8] and r["launched"] == list(range(78))
-    for kind in ("dense", "index", "shared"):
-        assert r["keys"][f"4 {kind}"]["kv_fp8"] is False
+    assert r["widths"] == [4, 8, 12, 16] and r["launched"] == list(range(78))
+    for width in (4, 8, 12, 16):
+        for kind in ("dense", "index", "shared"):
+            assert r["keys"][f"{width} {kind}"]["kv_fp8"] is False
     # the fault test's 20 s watchdog: half of it is the framework's deadline already
     assert set(r["deadlines"].values()) == {10.0}
     r = _on_gfx942(monkeypatch, "_mtp_build_without_the_indexer_layers")
-    assert r["widths"] == [4, 8] and r["launched"] == LAUNCHED
-    assert r["keys"]["4 shared"]["kv_fp8"] is False
+    assert r["widths"] == [4, 8, 12, 16] and r["launched"] == LAUNCHED
+    for width in (4, 8, 12, 16):
+        assert r["keys"][f"{width} shared"]["kv_fp8"] is False
     assert set(r["deadlines"].values()) == {10.0}
     r = _on_gfx942(monkeypatch, "_two_row_build")
     assert r["widths"] == [2] and r["max_rows"] == 2
