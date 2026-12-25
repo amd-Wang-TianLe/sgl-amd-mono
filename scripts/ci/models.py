@@ -397,6 +397,10 @@ MODELS = {
         # and are run by hand on MI300X)
         "weekly": True,
         "packages": ["glm53_flash"],
+        "archs": [
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        ],
         "tp": 4,
         # the launches cover MI300X only; the CI nodes are MI355X
         "gpus": ["mi300x"],
