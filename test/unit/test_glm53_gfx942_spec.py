@@ -472,3 +472,53 @@ def test_the_dense_check_keeps_sglangs_own_output_where_the_isa_does_not_ask(
     assert values["dense.excess.rel"] == pytest.approx(
         values["dense.x_vs_fp32.rel"] / values["dense.stock_vs_fp32.rel"] - 1
     )
+
+
+def _dense_excess_at(monkeypatch, caplog, rows: int, excess: float):
+    """``check.dense_excess`` on the first ``rows`` of ``_dense_rows()``, for a launch
+    whose distance to the f32 MLP is ``1 + excess`` times SGLang's read off the stream:
+    the values it leaves, and the violations ``check._bounds`` logs for them."""
+    import logging
+
+    from sgl_amd_mono.glm53 import check, isa
+
+    monkeypatch.setattr(isa("admission"), "STOCK_OFF_THE_STREAM", True, raising=False)
+    a, stock, f32 = (t[:rows] for t in _dense_rows()[:3])
+    read = check._rel(check._off_the_stream(a, stock, torch.bfloat16), f32)
+    values = {
+        "dense.x_vs_fp32.rel": (1 + excess) * read,
+        "dense.stock_vs_fp32.rel": check._rel(stock, f32),
+    }
+    check.dense_excess(values, a, stock, f32, torch.bfloat16)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=check.__name__):
+        check._bounds("layer 0", values)
+    return values, [m for m in caplog.messages if "violation" in m]
+
+
+def test_a_step_of_one_row_has_a_bound_of_its_own_on_that_ratio(monkeypatch, caplog):
+    # the ratio is taken over the step's rows and spreads as one over their root, so a
+    # step of one row reports it under a name and a bound of its own
+    from sgl_amd_mono.glm53 import check
+    from sgl_amd_mono.glm53.spec import NUMERICS
+
+    assert "excess_sym_1row" in check.REPORTED["dense"]
+    bounds = NUMERICS.bounds
+    # 0.113 is the largest a healthy one-row step read on 8 x MI300X; the dense
+    # layers' FP8 activations a mantissa bit short read 0.77 on one row
+    assert bounds["dense.excess_sym.rel"] < 0.113
+    assert 0.113 < bounds["dense.excess_sym_1row.rel"] < 0.77
+    values, violations = _dense_excess_at(monkeypatch, caplog, 1, 0.2)
+    assert "dense.excess_sym.rel" not in values
+    assert values["dense.excess_sym_1row.rel"] == pytest.approx(0.2)
+    assert violations == []
+    values, violations = _dense_excess_at(monkeypatch, caplog, 1, 0.25)
+    (violation,) = violations
+    assert "layer 0 dense.excess_sym_1row.rel = " in violation
+    assert "bound 0.22" in violation
+    # steps of more rows keep the name and the bound they had
+    values, violations = _dense_excess_at(monkeypatch, caplog, 2, 0.12)
+    assert "dense.excess_sym_1row.rel" not in values
+    assert values["dense.excess_sym.rel"] == pytest.approx(0.12)
+    (violation,) = violations
+    assert "layer 0 dense.excess_sym.rel = " in violation and "bound 0.11" in violation
