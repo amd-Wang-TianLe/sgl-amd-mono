@@ -469,7 +469,7 @@ def _full_step(rows, checking=False, before=0, tokens=False):
     def compare(L, ref, streams, positions, fb, S, *, step, scores):
         events.append(("compare", L.i, streams.float().clone(), scores))
 
-    def dense(L, op, ref, out, S):
+    def dense(L, op, ref, out, positions):
         events.append(("dense", L.i, None))
 
     def tail(lm, x, logits, normed):
