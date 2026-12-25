@@ -262,6 +262,14 @@ NUMERICS = Numerics(
         # reads the launch's (gfx942, ``admission.STOCK_OFF_THE_STREAM``), held to
         # ``dense.excess.rel``'s bound
         "dense.excess_sym.rel": 0.11,
+        # The same on a step of one row, where the ratio is taken over that row alone.
+        # Its deviation follows one over the root of the rows (layer 0 on 8 x MI300X:
+        # 0.031 on one row, 0.019 on two, 0.016 on four, 0.011 on eight), so this is as
+        # many deviations on one row as 0.11 is on four. Healthy one-row steps reach
+        # 0.113 (2,781 checks; 0.042 in 1,053 of two to eight rows). On one row the
+        # dense layers' FP8 activations a mantissa bit short read 0.77, and a down or
+        # gate | up scale x2 on one rank 10 and 38.
+        "dense.excess_sym_1row.rel": 0.22,
         # The tail's logits against SGLang's final norm, LM head and all-gather on the
         # same rows (serving max 5.6e-4), and against an f32 tail (serving max 2.5e-3,
         # SGLang's own distance alike); 3x those. The final norm x1.01 gives 9.2e-3.

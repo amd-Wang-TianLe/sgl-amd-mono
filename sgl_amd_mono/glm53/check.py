@@ -13,7 +13,8 @@ read off the stream its residual add rounds and SGLang's is its MLP's own:
 ``dense.excess``, the launch's distance over SGLang's less one, carries that rounding
 on the launch's side alone. Where the ISA's admission sets ``STOCK_OFF_THE_STREAM``
 (gfx942) SGLang's output is read off that stream too, and the ratio to it is
-``dense.excess_sym`` instead.
+``dense.excess_sym`` instead: ``dense.excess_sym_1row`` on a step of one row, where
+it is taken over that row alone and has a bound of its own.
 
 On an indexer layer the index keys the step writes stay in the cache as SGLang
 writes them, with their scales set to POISON_SCALE. A launch must score those keys
@@ -403,6 +404,7 @@ REPORTED = {
         "excess",
         "stock_r_vs_fp32",
         "excess_sym",
+        "excess_sym_1row",
     ),
     "head": ("logits", "logits_vs_fp32", "stock_vs_fp32", "normed", "top1"),
     # the MTP draft's NextN layer (as ``layer``) and its entry, seed and tokens
@@ -472,12 +474,15 @@ def dense_excess(
     own, which no residual add has rounded (``dense.excess.rel``). Where the ISA's
     admission sets ``STOCK_OFF_THE_STREAM`` SGLang's is read off that stream too, on
     the launch's FFN input ``a`` (``dense.stock_r_vs_fp32.rel``), and the ratio is
-    taken to that (``dense.excess_sym.rel``)."""
+    taken to that (``dense.excess_sym.rel``). The two distances are norms over the
+    step's rows, and their ratio spreads as one over the root of the row count: a step
+    of one row reports it as ``dense.excess_sym_1row.rel``, which has a wider bound."""
     mine = values["dense.x_vs_fp32.rel"]
     if getattr(isa("admission"), "STOCK_OFF_THE_STREAM", False):
         read = _rel(_off_the_stream(a, stock, dtype), f32)
         values["dense.stock_r_vs_fp32.rel"] = read
-        values["dense.excess_sym.rel"] = mine / max(read, 1e-30) - 1
+        name = "excess_sym_1row" if len(a) == 1 else "excess_sym"
+        values[f"dense.{name}.rel"] = mine / max(read, 1e-30) - 1
     else:
         values["dense.excess.rel"] = (
             mine / max(values["dense.stock_vs_fp32.rel"], 1e-30) - 1
