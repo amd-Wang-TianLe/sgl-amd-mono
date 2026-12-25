@@ -254,8 +254,10 @@ def test_a_rank_that_made_other_launches_fails(old, new, said):
 # the judgement reads of a server whose verify steps of one request and of two run the
 # launches (the same recipe, MI355X, TP8, cut from the server's log as the other
 # file's lines are). That server ran on 2026-12-18, an earlier revision of the
-# two-request launches: the file is to be taken again from a server of this revision
-# when the GPU tests are rerun on it. The judgement's own default asks for both widths.
+# two-request launches. A server of this revision prints the same lines: cut the same
+# way from its log they are these 257, each once, with every line's date, time and
+# process id set aside; only the order in which the ranks' lines interleave differs.
+# The judgement's own default asks for both widths.
 # ---------------------------------------------------------------------------------
 TWO = (DATA / "deepseek_v4_startup_log_two_requests.txt").read_text()
 MARKOV_OF_TWO = (
