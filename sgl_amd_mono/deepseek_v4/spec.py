@@ -494,7 +494,9 @@ def _build(model, hf_config, ctx):
         # DSpark verify steps of 7 rows a request: each layer in two span launches
         return layer_launch.build(model, hf_config, ctx)
     if _tokens_per_request() > 1:
-        log.info(
+        # a condition that could not be read is how a change in SGLang shows
+        log.log(
+            logging.WARNING if layer_launch.unread(why) else logging.INFO,
             "DeepSeek-V4 monokernels: the verify steps run the one-launch layer (%s)",
             "; ".join(why),
         )

@@ -556,6 +556,15 @@ def _why_not(model, hf_config) -> list[str]:
         return [text[:300]]
 
 
+def unread(why) -> bool:
+    """Whether a rank's reasons hold a condition that could not be read: SGLang did
+    not answer what was asked of it -- an accessor that raised (``_why_not``,
+    ``draft.serves``) or that is not there (``server_blockers``,
+    ``layer_state.blockers``). A change in SGLang shows as such a reason, so a
+    build that declines for one says so at WARNING, and for any other at INFO."""
+    return any("cannot be read" in reason for reason in why)
+
+
 def serves(model, hf_config) -> tuple[bool, list[str]]:
     """Decide whether this server's verify steps run the span launches: (the ranks'
     answer, this rank's reasons why not), kept for this process (``serving``,

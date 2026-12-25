@@ -533,8 +533,11 @@ def _build(model, hf_config, ctx) -> _Draft:
         _log_stages(model)
     ok, why = decided(model, hf_config)
     if not ok:
-        _LOGGER.info(
-            "monokernel %s: the draft's own forward (%s)", SPEC.name, "; ".join(why)
+        _LOGGER.log(
+            logging.WARNING if layer_launch.unread(why) else logging.INFO,
+            "monokernel %s: the draft's own forward (%s)",
+            SPEC.name,
+            "; ".join(why),
         )
         return _Draft(model, model.forward, {}, ctx.isa)
     tokens = _tokens_per_request(model)

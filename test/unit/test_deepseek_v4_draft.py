@@ -376,11 +376,42 @@ def test_on_another_server_the_draft_builds_nothing(
         draft = ds._build(model, NS(), ctx)
     assert draft.hosts == {} and not hosts and meta.drafts == []
     assert f"the draft's own forward ({ds.BESIDE})" in caplog.text
+    (line,) = caplog.records  # a reason that was read: INFO
+    assert line.levelname == "INFO"
     for batch, tokens in ((1, 6), (1, 7), (1, 8)):
         out = draft.forward(NS(key=Key(batch, tokens)), "ids", "pos", "fb", None)
         assert out == "sglang"
     assert calls == [(("ids", "pos", "fb", None), {})] * 3
     assert ds._model_disable_reasons(model, NS(), {}) == []
+
+
+def test_a_draft_condition_that_cannot_be_read_is_said_at_warning(
+    hosts, meta, monkeypatch, caplog
+):
+    """Beside the target's span launches a condition of the draft that raises does not
+    pass and is no failed start: no host, the draft's own forward -- and the build's
+    line is a WARNING, as for any condition that could not be read."""
+    _server(monkeypatch, graphs=True)
+    monkeypatch.setattr(ds, "decided", DECIDED)  # the spec's own, not the fixture's
+    monkeypatch.setattr(ds.layer_launch, "_DECIDED", True)
+
+    def raises(model, hf_config):
+        raise KeyError("stages")
+
+    monkeypatch.setattr(ds, "model_blockers", raises)
+    model = NS(forward=lambda *a, **k: "sglang")
+    ctx = NS(widths=(6,), isa="gfx950", copies={}, deadline_s=1.0)
+    with caplog.at_level(logging.INFO):
+        draft = ds._build(model, NS(), ctx)
+    assert draft.hosts == {} and not hosts and meta.drafts == []
+    (line,) = caplog.records
+    assert line.levelname == "WARNING"
+    assert line.getMessage() == (
+        "monokernel deepseek_v4_dspark_draft_hip: the draft's own forward (the "
+        "draft's conditions cannot be read: KeyError: 'stages')"
+    )
+    out = draft.forward(NS(key=Key(1, 6)), "ids", "pos", "fb", None)
+    assert out == "sglang"
 
 
 def test_the_drafts_own_forward_gets_the_call_as_sglang_made_it(monkeypatch):

@@ -20,6 +20,7 @@ span launches, which that tree builds as any other (``SPANS``). Run on a tree be
 the two-request step, every assertion holds but those of that step.
 """
 
+import logging
 import sys
 import types
 from dataclasses import dataclass
@@ -897,6 +898,26 @@ def test_a_server_condition_that_cannot_be_read_does_not_pass(server, monkeypatc
 
 
 @pytest.mark.skipif(ll is None, reason="a tree before the span launches")
+def test_a_reason_that_could_not_be_read_is_told_from_one_that_was_read():
+    """``layer_launch.unread`` picks the reasons of a condition SGLang did not answer
+    -- each text the decisions give for one -- and no reason that was read."""
+    for reason in (
+        "the attention DP size cannot be read",
+        "the MoE all-to-all backend cannot be read",
+        "the experts' placement cannot be read",
+        "layers 0-60: the compress state ring's write pad cannot be read",
+        "the server's configuration cannot be read: KeyError: 'wq_b'",
+        "the model's conditions cannot be read: KeyError: 'wq_b'",
+        "the draft's conditions cannot be read: KeyError: 'stages'",
+    ):
+        assert ll.unread([reason]) and ll.unread([LOCATION, reason])
+    for reason in (LOCATION, DISPATCH.format("static"), REDUNDANT.format(2)):
+        assert not ll.unread([reason])
+    assert not ll.unread([])
+    assert not ll.unread(["another rank does not take the span launches"])
+
+
+@pytest.mark.skipif(ll is None, reason="a tree before the span launches")
 @pytest.mark.parametrize(
     "broken, said",
     [
@@ -908,11 +929,12 @@ def test_a_server_condition_that_cannot_be_read_does_not_pass(server, monkeypatc
     ],
 )
 def test_a_condition_that_raises_is_a_reason_not_a_failed_start(
-    server, monkeypatch, broken, said
+    server, monkeypatch, caplog, broken, said
 ):
     """A condition of the server or of the model that raises does not pass and does
     not end the build: the rank votes no and builds the one-launch layer, as on a
-    server the span launches do not take."""
+    server the span launches do not take -- and says so at WARNING, where a
+    condition that was read is said at INFO."""
     (case,) = SPANS
     server(case)
     votes = []
@@ -925,11 +947,15 @@ def test_a_condition_that_raises_is_a_reason_not_a_failed_start(
     monkeypatch.setattr(ll, broken, raises)
     model = _model(case)
     ctx = NS(widths=(7,), copies={}, deadline_s=60.0, isa="gfx950")
-    built = dsv4._build(model, PRO, ctx)
+    with caplog.at_level(logging.INFO):
+        built = dsv4._build(model, PRO, ctx)
     (runner,) = Runner.made
     assert type(built) is dsv4._Built and built.runner is runner
     assert votes == [False] and ll.serving() is False
     assert ll.serves(model, PRO) == (False, [said])
+    # the kind of reason a change in SGLang gives: the build's line is a WARNING
+    (line,) = [r for r in caplog.records if "one-launch layer" in r.getMessage()]
+    assert line.levelname == "WARNING" and said in line.getMessage()
 
 
 @pytest.mark.skipif(ll is None, reason="a tree before the span launches")
@@ -971,7 +997,9 @@ def test_the_servers_step_is_read_as_the_spec_reads_it(server, monkeypatch):
     getattr(ls, "layout_blockers", None) is None,
     reason="a tree before the layout of the launches' tensors",
 )
-def test_a_model_loaded_another_way_keeps_the_one_launch_layer(server, monkeypatch):
+def test_a_model_loaded_another_way_keeps_the_one_launch_layer(
+    server, monkeypatch, caplog
+):
     """The one server's model in another layout, or on another code path of SGLang's
     layer, is not the model the launches were built on."""
     (case,) = SPANS
@@ -984,13 +1012,18 @@ def test_a_model_loaded_another_way_keeps_the_one_launch_layer(server, monkeypat
         model = _model(case)
         change(model.model.layers)
         ok, why = ll.serves(model, PRO)
-        built = dsv4._build(model, PRO, ctx)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            built = dsv4._build(model, PRO, ctx)
         assert (
             ok is False
             and spans == []
             and Runner.made.pop().kw["tokens_per_request"] == 7
         )
         assert built is not None
+        # a condition that was read: the build says why at INFO
+        (line,) = [r for r in caplog.records if "one-launch layer" in r.getMessage()]
+        assert line.levelname == "INFO" and "; ".join(why) in line.getMessage()
         return why
 
     # one layer's wq_b in its rows' order, where the launch reads aiter's shuffle

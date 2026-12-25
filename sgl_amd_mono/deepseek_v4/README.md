@@ -103,11 +103,15 @@ with the widths it was handed (one request's step alone).
 | every tensor a launch reads in place | the layout that server loads it in: shape, dtype and the loader's marks -- aiter's preshuffled FP8 weights, the format of a scale (`layer_state.TENSORS`, `layer_state.layout_blockers`) |
 | SGLang's cache pools | each one contiguous buffer a layer, read and written in place at base + row x row width: the unified KV pool and its rope pool, the compressors' state rings, a CSA layer's index-K buffers. Which rows is the step's metadata's to say (the request's slot, the tokens' slots); the launches keep no state of a request. They do not ask whether `--enable-unified-memory` is set, which would replace these pools with one buffer split dynamically: SGLang refuses that flag for DeepSeek-V4 at startup |
 
-A DSpark server that is not this one builds the one-launch layer and says why at INFO (`the verify steps run the
-one-launch layer (...)`: the condition, and for a model's the layers it holds for). What the launcher and the load
-refuse is the spec's, the same for both forwards. Four conditions are read through an accessor of SGLang's, and
-where the accessor does not answer the condition does not pass: the attention DP size, the MoE all-to-all backend,
-the experts' placement, a layer's compress state ring's write pad. Such a server keeps the one-launch layer. The
+A DSpark server that is not this one builds the one-launch layer and says why (`the verify steps run the one-launch
+layer (...)`: the condition, and for a model's the layers it holds for): at INFO for a condition that was read, at
+WARNING for one that could not be read (`layer_launch.unread`), the kind of reason a change in SGLang gives. SGLang's
+default log format prints no level, so the two read alike in a default log; the level keeps the line in a log of
+`--log-level warning` and marks it under a logging configuration that prints levels (`SGLANG_LOGGING_CONFIG_PATH`).
+What the launcher and the load refuse is the spec's, the same for both forwards. Four conditions are read through
+an accessor of SGLang's, and where the accessor does not answer the condition does not pass: the attention DP size,
+the MoE all-to-all backend, the experts' placement, a layer's compress state ring's write pad. A condition that
+raises does not pass either. Such a server keeps the one-launch layer. The
 other conditions read attributes of SGLang's modules; an attribute a module does not have is read as that option
 being absent, and `test/unit/test_contract.py` holds SGLang's source to each name.
 
@@ -360,7 +364,8 @@ for (`layer_launch.serving`), not the target model itself.
 | the draft's attention backend | `dsv4`, whose unified KV the launches read: the server's, unless `--speculative-draft-attention-backend` names another, which keeps the draft on its own forward. The draft runner's backend is read again at the first routed step; another one there keeps the draft's own forward for the life of the process (WARNING `the draft's stages stay SGLang's at batch 1 (...)`). The draft's spec asks no backend of the launcher or of SGLang's binding, so no server is refused for it |
 
 On any other server, and for any other draft, the spec builds no kernel and every draft step is the draft's own
-forward; each rank logs `the draft's own forward (<the reasons, a stage's with its stages>)`.
+forward; each rank logs `the draft's own forward (<the reasons, a stage's with its stages>)`, at WARNING where a
+condition of the draft could not be read and at INFO otherwise.
 
 The table of a stage's layouts states what the draft's launches read; unlike the target's, it has not been held
 against a served draft's recorded state yet. Under `SGLANG_AMD_MONO_CHECK=1` the build logs each stage as SGLang
