@@ -467,7 +467,7 @@ def _full_step(rows, checking=False, before=0, tokens=False):
         events.append(("compare", L.i, streams.float().clone(), scores))
 
     def dense(L, op, ref, out, positions):
-        events.append(("dense", L.i, None))
+        events.append(("dense", L.i, (len(out), len(positions))))
 
     def tail(lm, x, logits, normed):
         events.append(("tail", None, x.float().clone()))
@@ -553,6 +553,8 @@ def _full_step(rows, checking=False, before=0, tokens=False):
         "compared_out": all(
             torch.equal(compared[i][2], rows_in[i][:S] + 1) for i in compared
         ),
+        # each dense check's rows: of the launch's output, of the positions
+        "dense_rows": [list(e[2]) for e in events if e[0] == "dense"],
         "out": out.tolist(),
         "hidden_shape": list(lm.logits_processor.hidden.shape),
         "cleared": built._logits is None and boundary == ["start", "clear"],
@@ -637,6 +639,9 @@ def test_check_mode_references_every_layer_when_every_layer_launches():
             want.append(["dense", i])
     assert r["checked"] == want + [["head", None], ["tail", None]]
     assert r["reference_in"] and r["compared_out"]
+    # a dense check gets the step's rows, not the width's (here 3 of 4): what it
+    # reports of a step of one row has a bound of its own
+    assert r["dense_rows"] == [[rows, rows]] * 3
     # SGLang's layer that runs its indexer selects its own keys; one that reuses a
     # top-k gets the one SGLang's indexer layer before it selected
     assert r["reference_topk"] == {
@@ -706,6 +711,7 @@ def test_check_mode_references_layer_0_on_the_embedding_of_its_tokens():
     # tokens, which check mode alone runs; every other layer's is on its input rows
     assert r["embedded"] == [[11 + s for s in range(rows)]]
     assert r["reference_in"] and r["compared_out"]
+    assert r["dense_rows"] == [[rows, rows]] * 3
     assert r["reference_topk"]["0"] is None
     assert r["reference_topk"]["3"] == "sglang's top-k of 2"
     assert r["scores"]["0"] == "scores of 3 rows"
