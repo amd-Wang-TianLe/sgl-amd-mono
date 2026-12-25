@@ -409,6 +409,7 @@ MODELS = {
         # and are run by hand on MI300X)
         "weekly": True,
         "packages": ["glm53"],
+        "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
         "tp": 8,
         # the launches cover MI300X only; the CI nodes are MI355X
         "gpus": ["mi300x"],
