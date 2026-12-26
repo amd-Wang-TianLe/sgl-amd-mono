@@ -3,10 +3,23 @@
 (``gfx942/layout.py``), on Python ints: every row has one rank and one place among that
 rank's rows; a request's verify rows fall to different ranks; a rank has its share of
 the rows at the most, at TP8 one row up to 8 rows and two at 12 and at 16; and a launch
-below ``INDEX_RANK_ROWS`` rows, or one without peers, keeps every row on every rank."""
+below ``INDEX_RANK_ROWS`` rows, or one without peers, keeps every row on every rank.
+
+Then what a launch that splits its rows has for it: the slice tasks of a rank's rows
+(at TP8 one round of the grid at every length of a row), a task that hands each of
+them over and one that takes each row of the launch in, between the selection and
+split; the ``lists`` region the lists cross in, past the other peer regions, whose
+offsets stay; and a workgroup of its own to take each row's list, among split's first.
+A launch that does not split has the tasks and the regions it had. And the kernel's
+source: every masked store or load is on a resource made with its size, which a peer's
+buffer (where a row's list goes) is not."""
+
+import ast
+from pathlib import Path
 
 import pytest
 
+from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53.gfx942 import layout as L
 from sgl_amd_mono.glm53.gfx942.admission import TP_SIZES, WIDTHS
 
@@ -14,6 +27,21 @@ from sgl_amd_mono.glm53.gfx942.admission import TP_SIZES, WIDTHS
 # GPUs a TP8 shard
 RANKS = sorted({2, 4, *TP_SIZES})
 SPLIT = [rows for rows in WIDTHS if rows >= L.INDEX_RANK_ROWS]
+MAX_SEQ = 1 << 20
+TOPK = 2048
+
+
+def _layout(*args, **kwargs):
+    # the layout reads the guard's flag bytes, and the guard imports FlyDSL and AITER
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    return L.layout(*args, **kwargs)
+
+
+def _stages(rows, npes=1):
+    return L.stage_tasks(
+        rows, 8, TOPK, with_indexer=True, index_max_seq=MAX_SEQ, npes=npes
+    )
 
 
 @pytest.mark.parametrize("npes", RANKS)
@@ -73,3 +101,109 @@ def test_a_launch_below_the_split_or_without_peers_keeps_every_row():
         assert L.index_rank_rows(2, npes) == 2
     for rows in WIDTHS:
         assert L.index_rank_rows(rows, 1) == rows
+
+
+@pytest.mark.parametrize("npes", RANKS)
+@pytest.mark.parametrize("rows", WIDTHS)
+def test_a_split_launch_selects_its_ranks_rows_and_trades_the_lists(rows, npes):
+    stages = _stages(rows, npes)
+    tasks = dict(stages)
+    mine = L.index_rank_rows(rows, npes)
+    assert tasks["index_slice"] == mine * L.INDEX_SEL_SLICES
+    if mine == rows:
+        # every rank selects every row: the tasks of a launch without peers
+        assert stages == _stages(rows)
+        assert "index_push" not in tasks and "index_pull" not in tasks
+        return
+    # a list out a row of the rank's, a list in a row of the launch
+    assert (tasks["index_push"], tasks["index_pull"]) == (mine, rows)
+    order = [name for name, _ in stages]
+    at = order.index("index_slice")
+    assert order[at : at + 4] == ["index_slice", "index_push", "index_pull", "split"]
+    # and nothing else differs from the launch without peers
+    plain = [(n, c) for n, c in _stages(rows) if n != "index_slice"]
+    kept = ("index_slice", "index_push", "index_pull")
+    assert [(n, c) for n, c in stages if n not in kept] == plain
+    # a row's list goes out from the workgroup of its first slice, and comes in on
+    # a workgroup of its own among split's first, ahead of that workgroup's split tasks
+    bases = L.stage_bases(rows, 8, TOPK, True, MAX_SEQ)
+    assert bases["index_push"] == bases["index_slice"]
+    assert bases["index_pull"] == bases["split"] and rows <= BLOCKS
+    assert order.index("index_pull") < order.index("split")
+
+
+def test_at_tp8_a_ranks_slices_are_one_round_of_the_grid():
+    # two rows of 128 slices at the most: no row waits a round of the grid for its
+    # slices, as the third pair of rows of a 12-row launch that selects every row does
+    (npes,) = TP_SIZES
+    for rows in SPLIT:
+        assert L.index_rank_rows(rows, npes) * L.INDEX_SEL_SLICES <= BLOCKS
+    assert 12 * L.INDEX_SEL_SLICES == 6 * BLOCKS
+
+
+@pytest.mark.parametrize("tokens", [False, True])
+@pytest.mark.parametrize("npes", RANKS)
+@pytest.mark.parametrize("rows", WIDTHS)
+def test_a_split_launch_has_the_lists_past_the_other_peer_regions(rows, npes, tokens):
+    _, plain = _layout(rows, 8, npes, TOPK, tokens=tokens)
+    scratch, peer = _layout(rows, 8, npes, TOPK, True, MAX_SEQ, tokens=tokens)
+    if L.index_rank_rows(rows, npes) == rows:
+        assert peer == plain
+        return
+    # a (cache slot, tag) pair a place of a row's list, as the selection's pairs
+    lists = rows * TOPK * 8
+    assert lists == scratch["sel_hist"] - scratch["indices"]
+    assert peer["lists"] == plain["_bytes"] and peer["_lists_stride"] == lists
+    # two slots, by launch parity
+    assert peer["_bytes"] == plain["_bytes"] + 2 * lists
+    there = {k: v for k, v in peer.items() if k in plain and k != "_bytes"}
+    assert there == {k: v for k, v in plain.items() if k != "_bytes"}
+    assert "lists" not in scratch
+
+
+def _masked_accesses(source: str):
+    """(line, the resource's name or None, whether the name is only ever made with a
+    size) of every ``bo.buffer_store`` / ``bo.buffer_load`` of ``source`` that takes a
+    ``mask``."""
+    tree = ast.parse(source)
+    sized, plain = set(), set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)):
+            continue
+        if getattr(node.value.func, "id", None) != "_rsrc":
+            continue
+        names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+        given = len(node.value.args) + len(node.value.keywords)
+        (sized if given >= 2 else plain).update(names)
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not any(k.arg == "mask" for k in node.keywords):
+            continue
+        attr = getattr(node.func, "attr", None)
+        assert attr in ("buffer_store", "buffer_load"), (node.lineno, attr)
+        resource = node.args[1 if attr == "buffer_store" else 0]
+        name = resource.id if isinstance(resource, ast.Name) else None
+        found.append((node.lineno, name, name in sized and name not in plain))
+    return found
+
+
+def test_a_masked_access_of_the_kernel_is_on_a_resource_with_a_size():
+    # aiter's buffer_store(mask=m) and buffer_load(mask=m) move a masked lane's byte
+    # offset to 0x7FFFFFFF and leave it to the hardware's range check. A resource
+    # made without a size (num_records 0xFFFFFFFF) passes that offset: the lane then
+    # really reads or writes its base + 2 GB. So a masked access takes a resource
+    # made with its size, as the index scores' store does, and a store that has none
+    # (a row's list into a peer's buffer) runs in a branch of its own instead. The
+    # gfx950 kernels of this repository keep to the same rule
+    source = (Path(L.__file__).parent / "kernel.py").read_text()
+    masked = _masked_accesses(source)
+    assert masked, "the index scores' store is masked"
+    for line, name, has_size in masked:
+        assert has_size, f"kernel.py:{line}: a masked access on {name or 'a resource'}"
+    # the check finds one: the same store on a resource made without a size
+    unsized = "r = _rsrc(a)\nbo.buffer_store(v, r, i, mask=m)\n"
+    assert [has for _, _, has in _masked_accesses(unsized)] == [False]
+    inline = "bo.buffer_store(v, _rsrc(a, n), i, mask=m)\n"
+    assert [(n, has) for _, n, has in _masked_accesses(inline)] == [(None, False)]

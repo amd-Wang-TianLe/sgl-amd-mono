@@ -772,8 +772,12 @@ def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
     def after(i, out):
         ins.append(out.clone())
         if close and has_index(model.kinds[i]):
-            bits = check.launch_scores(model.ops[i].rt, W)
-            for s, p in enumerate(positions):
+            rt = model.ops[i].rt
+            bits = check.launch_scores(rt, W)
+            # the rows whose scores this rank holds: its own of a launch that splits
+            # its rows among the ranks
+            for s in check.scored_rows(rt, W):
+                p = positions[s]
                 if p is None or p < TOPK:
                     continue
                 row = bits[s, : p + 1].clone()
@@ -788,6 +792,11 @@ def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
 
     model.step(after=after)
     torch.cuda.synchronize()
+    if close:
+        # each row's, from the rank that holds its scores
+        every = [None] * tp
+        dist.all_gather_object(every, told, group=group)
+        told = {s: v for part in every for s, v in part.items()}
     lists = st.topk.clone()
     parts = {s for s, (_, _, other) in told.items() if other}
     parted = set()

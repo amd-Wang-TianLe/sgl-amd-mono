@@ -42,19 +42,12 @@ STACK_USES = {
 # The private segment a launch's descriptor reserves, in bytes, by FlyDSL release
 # (its LLVM's choice): 0 where not listed. FlyDSL 0.5.0 reserves 20 bytes for layer
 # 0's launch from the tokens at 2 rows; FlyDSL 0.5.5 for the three dense layers'
-# launch at 2 rows and for layer 0's from the tokens at 8 and at 16 rows. No
-# instruction of them touches those bytes; the tails past 8 rows use theirs. A
-# launch on the bf16 MLA cache reserves what it reserves on the FP8 one
-# (``ON_BF16``).
+# launch at 2 rows. No instruction of them touches those bytes; the tails past 8
+# rows use theirs. A launch on the bf16 MLA cache reserves what it reserves on the
+# FP8 one (``ON_BF16``).
 STACK_BYTES = {
     "0.5.0": {("embed", 2): 20, ("head", 12): 8, ("head", 16): 40},
-    "0.5.5": {
-        ("dense3", 2): 20,
-        ("embed", 8): 20,
-        ("embed", 16): 20,
-        ("head", 12): 20,
-        ("head", 16): 56,
-    },
+    "0.5.5": {("dense3", 2): 20, ("head", 12): 20, ("head", 16): 56},
 }
 # GLM-5.3 (zai-org/GLM-5.3): 57 of the 78 layers reuse the previous layer's top-k; the
 # vocabulary a rank at TP8; the served context

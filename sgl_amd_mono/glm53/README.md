@@ -148,6 +148,16 @@ Hadamard-transformed, in 64-token pages of 16 x 16 tiles; the launch writes the 
 of up to 1M keys selects its top-k on up to 128 workgroups, 8,192 keys each (gfx950: 64 of 16,384), which is what
 fits the LDS.
 
+From 4 rows such a launch splits its rows among the ranks (`gfx942/layout.index_row_rank`): row `s` is scored and its
+top-k selected on rank `s % 8` alone, where every rank used to score and select every row to the same bits. A rank
+has one row of a step of up to 8 rows and two of a 12- or 16-row step, and a request's consecutive verify rows fall
+to different ranks. Every rank still writes every row's index key to its own cache, and scores the keys a step
+writes from its own copies of them. The row's rank pushes the row's list to the other ranks (the peer buffer's
+`lists`), which copy it into their own selection and the step's top-k, so split attention and the layers that reuse
+the top-k read every row on every rank where they read it before, and the lists are the bits they were. A 2-row
+launch keeps every row on every rank: a rank would still read a row's keys, and a lone row would only wait for its
+list.
+
 Where a launch cannot share that cache or read an indexer layer's tensors in place (`admission.indexer_reasons`: the
 reasons are logged at startup), only the 57 layers that reuse a top-k and the tail are launches, and the other 21
 layers run SGLang's own layer forward: 19 runs of three launches. Before a run, SGLang's layer has left its MoE output
@@ -178,7 +188,7 @@ indexer on gfx942 is not the gfx950 fused one. What each bound stands on there:
 
 | bound | value | on gfx942 | kernel checks on MI300X (random weights, 2 GPUs, a TP8 shard each) | serving check on 8 x MI300X |
 | --- | --- | --- | --- | --- |
-| `layer.topk_exact` | 0 | taken over: the keys of the exact top-k of the launch's own scores that a row's list lacks are counted, on either ISA | a row's list is the exact top-k of the launch's own scores (`check_topk.py`) | 0 |
+| `layer.topk_exact` | 0 | taken over: the keys of the exact top-k of the launch's own scores that a row's list lacks are counted, on either ISA. Where a launch splits its rows among the ranks a row's scores are its rank's: every rank counts its rows and rank 0 reports the most (`check.scored_rows`), as for `layer.topk_own` | a row's list is the exact top-k of the launch's own scores (`check_topk.py`) | 0 |
 | `layer.topk_own` | 0 | gfx942's own count, on the launch's own scores: the check poisons the cached scales of the keys a step writes, and a key of its step a row scored through one counts, whether the row selects it or not (a key whose sum is 0 or NaN does not show). The count gfx950 keeps, the keys of the step SGLang selects that a row lacks, named keys here that the launch had scored from its row: at 108K keys they sat at the threshold of the two selections, in 16 of 4,351 checks on 8 x MI300X. gfx950's count is not changed here and was not measured again | a launch scores its step's keys from its rows while their cached scales are poisoned, against an f64 reference (`check_topk.py`) | not run with this count |
 | `layer.index.cosine` | 0.999 | needs gfx942's own measurement: other bytes and scales than gfx950's keys | a cached key against the f32 key: cosine 0.99949 and up; against AITER's writer on the same bf16 key: the same bytes and scales (`check_index_key.py`) | 0.99976 |
 | `layer.kv.cosine` | 0.995 | needs gfx942's own measurement: the FNUZ cast and the K-split products | none against SGLang's layer; the cast alone is SGLang's writer's byte for every bf16 value (`test_glm53_gfx942_isa.py`) | 0.99909 |

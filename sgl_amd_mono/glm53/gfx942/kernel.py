@@ -169,6 +169,9 @@ from .layout import (
     down_x_words,
     fp8_kv_upper_pair_lane,
     fp8_pe_upper_pair_lane,
+    index_rank_rows,
+    index_row_place,
+    index_row_rank,
     layout,
     paged_select_lds,
     peer_two_shot,
@@ -654,6 +657,14 @@ def build_glm5_monokernel(
     PLANNED = index_paged and S >= 4
     assert not PLANNED or use_atom_kv_cache
     PLAN_WORDS = (5 + 4 * S + 3) // 4 * 4 if PLANNED else 0
+    # The rows of a launch that runs the indexer are split among the ranks from
+    # INDEX_RANK_ROWS rows: a rank scores and selects RANK_ROWS of them, hands each
+    # one's list to the other ranks and takes the other rows' lists from theirs
+    RANK_ROWS = index_rank_rows(S, W) if with_indexer else S
+    RANK_SPLIT = RANK_ROWS < S
+    # the places of a list a lane pushes a pass
+    LIST_ITEMS = 8
+    assert not RANK_SPLIT or (PLANNED and W <= WAVES and topk % THREADS == 0)
     # a launch past the target's LDS is refused here, by its bytes: LLVM only prints
     # "local memory exceeds limit" for one, and may still write its code
     check_lds((WORK_WORDS + PLAN_WORDS) * 4)
@@ -669,6 +680,7 @@ def build_glm5_monokernel(
         inter=expert_inter,
         tokens=tokens,
         head_rows=vocab_rows if tail else 0,
+        npes=W,
     ):
         first[name] = acc
         acc += n
@@ -3402,7 +3414,8 @@ def build_glm5_monokernel(
             writes (a page being written is its request's alone); ``page_of(r, key)``:
             the block of row r's page table holding key ``key``. From 4 rows a row
             joins only at the next position, so a run spans at most two of each row's
-            slices."""
+            slices. Where the rows are split among the ranks (RANK_SPLIT) only this
+            rank's rows lead, each a group of one."""
             same = [fx.Int32(0)]
             for r in range_constexpr(1, S):
                 prev = fx.max(bounds[r - 1] - 1, fx.Int32(0))
@@ -3417,21 +3430,32 @@ def build_glm5_monokernel(
             for r in range_constexpr(S):
                 live = bounds[r] > 0
                 first = (live & (same[r] != 0)).select(first, fx.Int32(r))
-                joins = live & (same[r] != 0) & (run > 0) & (run < SCORE_ROWS)
-                if const_expr(S >= 4 and r > 0):
-                    joins = joins & (bounds[r] == bounds[r - 1] + 1)
-                starts = live & (joins.select(fx.Int32(1), fx.Int32(0)) == 0)
-                leads = leads | starts.select(fx.Int32(1 << r), fx.Int32(0))
-                firsts = firsts | starts.select(
-                    fx.Int64(first) << (FIRST_BITS * r), fx.Int64(0)
-                )
-                lead = starts.select(fx.Int32(r), lead)
-                run = live.select(joins.select(run + 1, fx.Int32(1)), fx.Int32(0))
-                shift = fx.Int64(lead) * 3
-                sizes = live.select(
-                    (sizes & ~(fx.Int64(7) << shift)) | (fx.Int64(run) << shift),
-                    sizes,
-                )
+                if const_expr(RANK_SPLIT):
+                    # a row is scored alone, on its rank only: a request's rows are
+                    # consecutive and fall to different ranks. Its request's first
+                    # row is still the launch's, whose rows' new keys it scores
+                    starts = live & (rank == index_row_rank(r, W))
+                    leads = leads | starts.select(fx.Int32(1 << r), fx.Int32(0))
+                    firsts = firsts | starts.select(
+                        fx.Int64(first) << (FIRST_BITS * r), fx.Int64(0)
+                    )
+                    sizes = sizes | starts.select(fx.Int64(1) << (3 * r), fx.Int64(0))
+                else:
+                    joins = live & (same[r] != 0) & (run > 0) & (run < SCORE_ROWS)
+                    if const_expr(S >= 4 and r > 0):
+                        joins = joins & (bounds[r] == bounds[r - 1] + 1)
+                    starts = live & (joins.select(fx.Int32(1), fx.Int32(0)) == 0)
+                    leads = leads | starts.select(fx.Int32(1 << r), fx.Int32(0))
+                    firsts = firsts | starts.select(
+                        fx.Int64(first) << (FIRST_BITS * r), fx.Int64(0)
+                    )
+                    lead = starts.select(fx.Int32(r), lead)
+                    run = live.select(joins.select(run + 1, fx.Int32(1)), fx.Int32(0))
+                    shift = fx.Int64(lead) * 3
+                    sizes = live.select(
+                        (sizes & ~(fx.Int64(7) << shift)) | (fx.Int64(run) << shift),
+                        sizes,
+                    )
             return _uniform(leads), sizes, firsts
 
         def plan_layout():
@@ -5470,19 +5494,37 @@ def build_glm5_monokernel(
             # range of CTAs; else each row's take a run of tasks (INDEX_ROUND_SLICES, or
             # SEL_SLICES when a row has more slices), whole rows a round of the grid, so
             # a row never waits on a slice queued behind another row's.
+            # Where the rows are split among the ranks the rows are this rank's
+            # RANK_ROWS: its k-th is row rank + k * W of the launch (``index_row_rank``,
+            # ``index_row_place``), past the launch's rows a row it does not have.
+            def slice_row(k):
+                """The row whose slices are numbered as row ``k``'s."""
+                if const_expr(RANK_SPLIT):
+                    return rank + k * W
+                return k
+
             max_slices = fx.Int32(0)
-            for r in range_constexpr(S):
+            for r in range_constexpr(RANK_ROWS):
+                if const_expr(RANK_SPLIT):
+                    row_k = slice_row(r)
+                    bound_k = (row_k < S).select(
+                        plan_bound(fx.min(row_k, fx.Int32(S - 1))), fx.Int32(0)
+                    )
+                else:
+                    bound_k = plan_bound(r)
                 max_slices = fx.max(
                     max_slices,
-                    select_slices(plan_bound(r), S, SEL_SLICE_KEYS, fx.min, fx.max)[0],
+                    select_slices(bound_k, S, SEL_SLICE_KEYS, fx.min, fx.max)[0],
                 )
             max_slices = _uniform(max_slices)
-            interleave = max_slices * S <= G
+            interleave = max_slices * RANK_ROWS <= G
             run_shift = slice_run_shift(max_slices, fx.min, fx.max)
-            for t in range(start("index_slice"), S * SEL_SLICES, G):
+            for t in range(start("index_slice"), RANK_ROWS * SEL_SLICES, G):
                 t = fx.Int32(t)
-                s = interleave.select(t % S, t >> run_shift)
-                c = interleave.select(t // S, t & ((fx.Int32(1) << run_shift) - 1))
+                s = slice_row(interleave.select(t % RANK_ROWS, t >> run_shift))
+                c = interleave.select(
+                    t // RANK_ROWS, t & ((fx.Int32(1) << run_shift) - 1)
+                )
                 # runs of fewer tasks than SEL_SLICES leave the last tasks without a row
                 has_row = s < S
                 s = fx.min(s, fx.Int32(S - 1))
@@ -5490,6 +5532,8 @@ def build_glm5_monokernel(
                 n_sl, per = select_slices(bound, S, SEL_SLICE_KEYS, fx.min, fx.max)
                 # the timeline's task: the row's slice, whatever the CTA
                 t = s * SEL_SLICES + c
+                if const_expr(RANK_SPLIT):
+                    t = index_row_place(s, W) * SEL_SLICES + c
                 if has_row & (bound > 0) & (c < n_sl):
                     stamp("index_slice", t, 0)
                     # the selection's and split's code, while the scores are pending
@@ -5658,6 +5702,89 @@ def build_glm5_monokernel(
                             resolve(s, req, out_begin, count, 8, prefix, remain, in_all)
                     gpu.barrier()
                     stamp("index_slice", t, 4)
+
+            # The lists between the ranks, where the rows are split among them. A row's
+            # rank pushes its list, once the selection's pairs hold every place of it,
+            # into every other rank's ``lists`` (the pairs as ``indices`` holds them,
+            # two slots by launch parity as the other peer regions): a wave a rank, as
+            # the partials of a reduce go. Each other rank takes the row's list from
+            # its own ``lists`` into its ``indices`` pairs and the step's top-k, as the
+            # selection publishes a row of its own, so split and the layers that reuse
+            # the top-k read every row where they read it before. A CTA pushes before
+            # it takes: no rank's push waits behind a list of another rank's.
+            if const_expr(RANK_SPLIT):
+                reload_args()
+                lists_base = fx.Int64(SY["lists"]) + fx.Int64(peer_slot) * fx.Int64(
+                    SY["_lists_stride"]
+                )
+                # on the CTA of the row's first slice, which resolves its candidates
+                # and so publishes its last places
+                for k_own in range(start("index_push"), RANK_ROWS, G):
+                    k_own = fx.Int32(k_own)
+                    s_own = rank + k_own * W
+                    has_own = s_own < S
+                    s_own = fx.min(s_own, fx.Int32(S - 1))
+                    n_own = fx.min(fx.Int32(topk), _uniform(plan_bound(s_own)))
+                    if has_own & (n_own > 0):
+                        stamp("index_push", k_own, 0)
+                        if (wave < W) & (wave != rank):
+                            for p_out in range(
+                                fx.Int32(0), n_own, fx.Int32(64 * LIST_ITEMS)
+                            ):
+                                ps_out = [
+                                    fx.Int32(p_out) + fx.Int32(lane) * LIST_ITEMS + j
+                                    for j in range(LIST_ITEMS)
+                                ]
+                                list_out = poll(
+                                    [
+                                        (
+                                            mb("indices"),
+                                            s_own * topk + fx.min(p, n_own - 1),
+                                            1,
+                                        )
+                                        for p in ps_out
+                                    ],
+                                    batch=LIST_ITEMS,
+                                )
+                                # a store a place, in a branch of its own as the
+                                # partials' (push_partials): the peer's buffer has
+                                # no bound that would drop a masked store
+                                for j in range_constexpr(LIST_ITEMS):
+                                    if ps_out[j] < n_own:
+                                        put(
+                                            peer_dst + lists_base,
+                                            s_own * topk + ps_out[j],
+                                            list_out[j][0],
+                                            CM_SYS,
+                                        )
+                        stamp("index_push", k_own, 4)
+                # a row a CTA, on split's first CTAs, ahead of their split tasks
+                for s_in in range(start("index_pull"), S, G):
+                    s_in = fx.Int32(s_in)
+                    n_in = fx.min(fx.Int32(topk), _uniform(plan_bound(s_in)))
+                    if (rank != index_row_rank(s_in, W)) & (n_in > 0):
+                        stamp("index_pull", s_in, 0)
+                        in_begin, _ = row_index_bounds(s_in)
+                        ps_in = [
+                            fx.Int32(tid) + q * THREADS for q in range(topk // THREADS)
+                        ]
+                        list_in = poll(
+                            [
+                                (
+                                    sym + lists_base,
+                                    s_in * topk + fx.min(p, n_in - 1),
+                                    1,
+                                )
+                                for p in ps_in
+                            ],
+                            "one-as",
+                            batch=len(ps_in),
+                        )
+                        stamp("index_pull", s_in, 2)
+                        for q in range_constexpr(len(ps_in)):
+                            if ps_in[q] < n_in:
+                                publish_slot(s_in, in_begin, ps_in[q], list_in[q][0])
+                        stamp("index_pull", s_in, 4)
 
         # ================================== 5. sparse MLA split
         reload_args()

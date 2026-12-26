@@ -376,7 +376,11 @@ def layout(
     buffers instead, the gathered bf16 logits of a ``head_vocab`` vocabulary (two
     slots) and, from SAMPLE_ROWS + 1 to twice SAMPLE_ROWS rows, where a tile's two K
     halves run on two CTAs, the first half's sums of every (LM-head row of this
-    rank, step row) (``hdq``)."""
+    rank, step row) (``hdq``).
+
+    A launch that runs the indexer and splits its rows among the ranks
+    (``index_rank_rows``) also has the rows' top-k lists as their ranks hand them
+    over (``lists``, two slots by launch parity)."""
     from sgl_amd_mono.common.guard import FLAG_BYTES
 
     if head_vocab:
@@ -505,6 +509,13 @@ def layout(
         symmetric["xin"] = symmetric["_bytes"]
         symmetric["_xin_stride"] = samples * HIDDEN * 4
         symmetric["_bytes"] += 2 * samples * HIDDEN * 4
+    if with_indexer and index_rank_rows(samples, npes) < samples:
+        # each row's list as the ``indices`` pairs hold it, which the row's rank
+        # pushes to the others; past the regions above, whose offsets it leaves
+        lists = samples * sparse_attention_topk * pair_bytes
+        symmetric["lists"] = symmetric["_bytes"]
+        symmetric["_lists_stride"] = lists
+        symmetric["_bytes"] += 2 * lists
     return scratch, symmetric
 
 
@@ -518,10 +529,12 @@ def stage_tasks(
     inter: int = INTER,
     tokens: bool = False,
     head_rows: int = 0,
+    npes: int = 1,
 ):
     """Return ``(stage name, task count)`` pairs in execution order; with ``tokens``
     led by the embedding rows' push. With ``head_rows`` (this rank's LM-head rows)
-    the tail's instead."""
+    the tail's instead. ``npes``: the ranks an indexer launch's rows are split among
+    (``index_rank_rows``; 1: the launch selects every row)."""
 
     if head_rows:
         return [("lmhead", head_rows // HEAD_TILE), ("gather", BLOCKS)]
@@ -546,11 +559,17 @@ def stage_tasks(
         ]
     tasks += [("uk", heads * KV_LORA // UK_TILE)]
     if with_indexer:
+        rank_rows = index_rank_rows(samples, npes)
         tasks += [
             # one task a CTA: its runs of the requests' keys
             ("index_score", BLOCKS),
-            ("index_slice", samples * INDEX_SEL_SLICES),
+            # the slices of the rows this rank selects
+            ("index_slice", rank_rows * INDEX_SEL_SLICES),
         ]
+        if rank_rows < samples:
+            # each of this rank's rows' lists out to the other ranks, then each of
+            # theirs in
+            tasks += [("index_push", rank_rows), ("index_pull", samples)]
     tasks += [
         (
             "split",
@@ -642,4 +661,8 @@ def stage_bases(
         base["index_score"] = 0
         # the selection's slices past uk's CTAs
         base["index_slice"] = (base["uk"] + tasks["uk"]) % BLOCKS
+        # a row's list goes out from the CTA of its first slice, and comes in on a
+        # CTA of its own among split's first, ahead of that CTA's split tasks
+        base["index_push"] = base["index_slice"]
+        base["index_pull"] = base["split"]
     return base
