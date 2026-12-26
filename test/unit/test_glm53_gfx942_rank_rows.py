@@ -199,10 +199,38 @@ def test_tp8_keeps_an_eighth_of_the_widest_launches_scores():
     assert sum(map(scores, whole.values())) == 42 * (8 << 20)
 
 
+# aiter's masked buffer accesses move a masked lane's byte offset here, and take the
+# mask by name or by place: a store's fourth argument, a load's fifth
+MASKED_OFFSET = 0x7FFFFFFF
+MASK_AT = {"buffer_store": 3, "buffer_load": 4}
+
+
+def _number(node):
+    """The value of an int written out (ints joined by ``+ - * << |``), else None."""
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.BinOp):
+        left, right = _number(node.left), _number(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.LShift):
+            return left << right
+        if isinstance(node.op, ast.BitOr):
+            return left | right
+    return None
+
+
 def _masked_accesses(source: str):
     """(line, the resource's name or None, whether the name is only ever made with a
     size) of every ``bo.buffer_store`` / ``bo.buffer_load`` of ``source`` that takes a
-    ``mask``."""
+    mask, by name or by place. A size written out as a number past MASKED_OFFSET
+    bounds no masked lane and does not count."""
     tree = ast.parse(source)
     sized, plain = set(), set()
     for node in ast.walk(tree):
@@ -211,16 +239,22 @@ def _masked_accesses(source: str):
         if getattr(node.value.func, "id", None) != "_rsrc":
             continue
         names = {t.id for t in node.targets if isinstance(t, ast.Name)}
-        given = len(node.value.args) + len(node.value.keywords)
-        (sized if given >= 2 else plain).update(names)
+        given = [*node.value.args, *(k.value for k in node.value.keywords)]
+        size = _number(given[1]) if len(given) >= 2 else None
+        bounds = len(given) >= 2 and (size is None or size <= MASKED_OFFSET)
+        (sized if bounds else plain).update(names)
     found = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        if not any(k.arg == "mask" for k in node.keywords):
-            continue
         attr = getattr(node.func, "attr", None)
-        assert attr in ("buffer_store", "buffer_load"), (node.lineno, attr)
+        by_name = [k.value for k in node.keywords if k.arg == "mask"]
+        if attr not in MASK_AT:
+            assert not by_name, (node.lineno, attr)
+            continue
+        mask = (by_name or node.args[MASK_AT[attr] :][:1] or [None])[0]
+        if mask is None or (isinstance(mask, ast.Constant) and mask.value is None):
+            continue
         resource = node.args[1 if attr == "buffer_store" else 0]
         name = resource.id if isinstance(resource, ast.Name) else None
         found.append((node.lineno, name, name in sized and name not in plain))
@@ -233,15 +267,35 @@ def test_a_masked_access_of_the_kernel_is_on_a_resource_with_a_size():
     # made without a size (num_records 0xFFFFFFFF) passes that offset: the lane then
     # really reads or writes its base + 2 GB. So a masked access takes a resource
     # made with its size, as the index scores' store does, and a store that has none
-    # (a row's list into a peer's buffer) runs in a branch of its own instead. The
-    # gfx950 kernels of this repository keep to the same rule
+    # (a row's list into a peer's buffer) runs in a branch of its own instead
     source = (Path(L.__file__).parent / "kernel.py").read_text()
     masked = _masked_accesses(source)
     assert masked, "the index scores' store is masked"
     for line, name, has_size in masked:
         assert has_size, f"kernel.py:{line}: a masked access on {name or 'a resource'}"
-    # the check finds one: the same store on a resource made without a size
-    unsized = "r = _rsrc(a)\nbo.buffer_store(v, r, i, mask=m)\n"
-    assert [has for _, _, has in _masked_accesses(unsized)] == [False]
+    # the scores' resource is RANK_ROWS x index_max_seq pairs of 8 bytes: below the
+    # masked offset at every width, up to the longest context a launch serves
+    for rows in WIDTHS:
+        for npes in (1, *RANKS):
+            pairs = L.index_rank_rows(rows, npes) * L.INDEX_MAX_KEYS
+            assert pairs * 8 <= MASKED_OFFSET
+    # the check finds one: the same store on a resource made without a size, or
+    # with one that bounds nothing; by name and by place; a load as a store
+    made = ["r = _rsrc(a)\n", "r = _rsrc(a, 0xFFFFFFFF)\n"]
+    took = [
+        "bo.buffer_store(v, r, i, mask=m)\n",
+        "bo.buffer_store(v, r, i, m, CM_SYS)\n",
+        "bo.buffer_load(r, i, 1, T.i32, m)\n",
+    ]
+    for resource in made:
+        for access in took:
+            masked = _masked_accesses(resource + access)
+            assert [has for _, _, has in masked] == [False], resource + access
+    # and passes the store on a resource with a size below the masked offset
+    bounded = "r = _rsrc(a, 0x7FFFFFF0)\n" + took[1]
+    assert [has for _, _, has in _masked_accesses(bounded)] == [True]
+    # an access without a mask is none of its business
+    plain = "r = _rsrc(a)\nbo.buffer_store(v, r, i, None, CM)\nbo.buffer_load(r, i)\n"
+    assert _masked_accesses(plain) == []
     inline = "bo.buffer_store(v, _rsrc(a, n), i, mask=m)\n"
     assert [(n, has) for _, n, has in _masked_accesses(inline)] == [(None, False)]
