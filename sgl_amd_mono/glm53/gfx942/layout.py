@@ -179,6 +179,34 @@ def slice_score_runs(rows: int, score_ctas: int, block_size: int) -> int:
     return max(short_row, full_round) + 2
 
 
+# The split of a launch's rows among the ranks for index scoring and the top-k: a
+# row's keys are scored and its top-k selected on one rank (``index_row_rank``), which
+# hands the row's list to the others. From this many rows; below it every rank keeps
+# every row, since two rows on two ranks leave each rank a row's keys to read and one
+# row would only wait for its list
+INDEX_RANK_ROWS = 4
+
+
+def index_row_rank(row, npes: int):
+    """The rank of ``npes`` that scores row ``row``. The rows go round the ranks, so a
+    request's verify rows, which are consecutive and share the request's keys, fall to
+    different ranks. On traced Int32 or on ints."""
+    return row % npes
+
+
+def index_row_place(row, npes: int):
+    """Row ``row``'s place among the rows its rank scores (``index_row_rank``)."""
+    return row // npes
+
+
+def index_rank_rows(samples: int, npes: int) -> int:
+    """The rows of a ``samples``-row launch one rank scores at the most: its share of
+    them from INDEX_RANK_ROWS rows on, every row below it or without peers."""
+    if npes == 1 or samples < INDEX_RANK_ROWS:
+        return samples
+    return -(-samples // npes)
+
+
 DCP_SUMMARY_PAIRS = KV_LORA // 2 + 2
 
 
