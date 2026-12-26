@@ -666,8 +666,8 @@ def build_glm5_monokernel(
     def score_place(s):
         """Row ``s``'s place in the scores and in the selection's counts and
         candidates, which hold RANK_ROWS rows: among this rank's rows where the rows
-        are split (on a row of another rank, whose stores are masked, a place of this
-        rank's or one past the region)."""
+        are split (there it is asked of this rank's rows alone: a wave scores one row,
+        its own)."""
         return index_row_place(s, W) if RANK_SPLIT else s
 
     # the places of a list a lane pushes a pass
@@ -3324,8 +3324,9 @@ def build_glm5_monokernel(
 
         # ===================== 2. one q_a RMSNorm CTA per sample, shared downstream
         reload_args()
-        # a request's consecutive rows (up to SCORE_ROWS) score its keys together
-        SCORE_ROWS = 1 if S == 1 else 2 if S == 2 else 4
+        # a request's consecutive rows (up to SCORE_ROWS) score its keys together;
+        # where the rows are split among the ranks a row is scored alone
+        SCORE_ROWS = 1 if S == 1 or RANK_SPLIT else 2 if S == 2 else 4
         # bits a row of score_groups' first rows: a row index
         FIRST_BITS = (max(S, COMPACT_ROWS) - 1).bit_length()
         assert FIRST_BITS * S <= 64
@@ -4386,9 +4387,10 @@ def build_glm5_monokernel(
             # (their queries staged in MFMA operand order), long rows' runs split
             # evenly; a set of rows takes SET_WAVES waves, which split the run's 16-key
             # groups, each wave's groups loaded straight into its registers and its
-            # scores stored from them
+            # scores stored from them. A row scored alone (the rows split among the
+            # ranks) takes every wave of its CTAs, a wave that row
             PAIRED = S >= 4
-            WAVE_ROWS = 2 if PAIRED else 1
+            WAVE_ROWS = 2 if PAIRED and SCORE_ROWS > 1 else 1
             ROW_WAVES = WAVES // SCORE_ROWS
             SET_WAVES = WAVES * WAVE_ROWS // SCORE_ROWS
             BATCH_LOADS = (BATCH_WORDS + 4 * THREADS - 1) // (4 * THREADS)
@@ -4404,7 +4406,7 @@ def build_glm5_monokernel(
             # slice segment); a run spans at most two of a row's slices
             SH_OFF = BT_OFF + MAX_RUN_PAGES
             SH_WORDS = SCORE_ROWS * 2 * 64
-            assert not PAIRED or (SH_OFF + SH_WORDS <= X_WORDS and SH_WORDS == THREADS)
+            assert not PAIRED or (SH_OFF + SH_WORDS <= X_WORDS and SH_WORDS <= THREADS)
             assert PAIRED or BT_OFF + MAX_RUN_PAGES <= X_WORDS
             GROUP_PAGE = index_block_size // 16  # 16-key groups a page
             GROUP_SHIFT = GROUP_PAGE.bit_length() - 1
@@ -4603,6 +4605,7 @@ def build_glm5_monokernel(
                         parts.append(partial * k_scale)
                     halves.append(parts)
                 # lanes 0-15 hold the first row's scores, lanes 32-47 the second's
+                # (of a wave's one row: the first's again, which lanes 0-15 store)
                 score = _head_sums(halves, lane)
                 second = lane >= 32
                 r_w = second.select(rows_w[-1][0], rows_w[0][0])
@@ -4612,6 +4615,8 @@ def build_glm5_monokernel(
                 )
                 key = key_lo + g * 16 + lane % 16
                 ok = (lane % 32 < 16) & (key < bound_r)
+                if const_expr(len(rows_w) == 1):
+                    ok = (lane < 16) & (key < bound_r)
                 bo.buffer_store(
                     fx.Vector.from_elements([score.bitcast(fx.Int32), tag], fx.Int32),
                     r_scores,
@@ -4746,8 +4751,11 @@ def build_glm5_monokernel(
                             )
                     if tid < SCORE_ROWS * INDEX_HEADS:
                         lds_st(keys, tid, got[SCORE_ROWS * 2][0])
-                    if const_expr(PAIRED):
+                    if const_expr(PAIRED and SH_WORDS == THREADS):
                         lds_st(kw, SH_OFF + tid, fx.Int32(0))
+                    elif const_expr(PAIRED):
+                        if tid < SH_WORDS:
+                            lds_st(kw, SH_OFF + tid, fx.Int32(0))
                     gpu.barrier()
                     stamp("index_score", bid, 2)
                     if const_expr(PAIRED):
