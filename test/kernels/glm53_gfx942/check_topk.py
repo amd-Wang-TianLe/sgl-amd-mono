@@ -45,7 +45,9 @@ flipped (``score_err``) must each fail. Index caches: ``random`` (check_layer's)
 verify step of a draft chain as long as the width) and, as in check_layer.py, ``vN``
 (verify rows, N a request, each request's from ``--pos`` on) and ``vNpM`` (the same
 with M pad rows after the live ones). ``--dump DIR``: every row's
-scores and list as SHA-256 digests, in check_layer.py's format for its ``--compare``.
+scores and list as SHA-256 digests, in check_layer.py's format for its ``--compare``
+(every rank's file holds every row's: a row's scores are the digest of the rank
+that scored it, so a launch that splits its rows compares with one that does not).
 Prints a ``TOPK`` line per step and ``TOPK_RESULT exact=True`` when all pass.
 
 A launch that splits its rows among the ranks (``layout.index_row_rank``, from
@@ -352,6 +354,18 @@ def main() -> int:
                     model.close()
                     del model
                     torch.cuda.empty_cache()
+    # a row's scores are on the rank that scored it: every rank's dump holds every
+    # row's, this rank's own digest where it scored the row itself
+    scores = {
+        launch: {n: v for n, v in d.items() if n.startswith("scores.")}
+        for launch, d in digests.items()
+    }
+    held = [None] * tp
+    dist.all_gather_object(held, scores, group=group)
+    for part in held:
+        for launch, d in part.items():
+            for n, v in d.items():
+                digests[launch].setdefault(n, v)
     if args.dump:
         os.makedirs(args.dump, exist_ok=True)
         name = f"digests_topk_{args.kind}_{args.kv}_r{rank}.json"
