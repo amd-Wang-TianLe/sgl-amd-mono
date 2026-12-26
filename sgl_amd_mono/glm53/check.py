@@ -27,7 +27,12 @@ two selections that the launch had scored from its row) it counts instead the ke
 its step a row scored at the poison's magnitude, selected or not. The NextN layer's
 check runs SGLang's layer after the launch, which has scored on the cache as it was:
 ``nextn.topk_own`` is the count of the keys SGLang selects that a row lacks on either
-ISA."""
+ISA.
+
+Where the ISA's launches split a step's rows among the ranks for index scoring
+(gfx942's ``layout.index_row_rank``) a row's scores are its rank's: every rank counts
+``topk_exact`` and the scored ``topk_own`` over its own rows, and rank 0 reports the
+most over the TP group."""
 
 from __future__ import annotations
 
@@ -131,11 +136,43 @@ def poison_new_index_scales(pages: torch.Tensor, slots: torch.Tensor) -> None:
 
 def launch_scores(runtime, rows: int) -> torch.Tensor:
     """The launch's index scores as f32 bits, int32 [rows, index_max_seq]: the value
-    words of the (value, tag) pairs in the runtime's scratch."""
+    words of the (value, tag) pairs in the runtime's scratch. A launch that splits
+    its rows among the ranks leaves this rank's rows there (``scored_rows``)."""
     n = runtime.key.index_max_seq
     at = runtime.sc["index_scores"]
     pairs = runtime.scratch[at : at + rows * n * 8].view(torch.int32)
     return pairs.view(rows, n, 2)[..., 0]
+
+
+def split_scores(runtime) -> bool:
+    """Whether the runtime's launch splits its rows among the ranks for index scoring:
+    where the ISA's layout has the split (``index_rank_rows``) and gives a rank fewer
+    rows than the launch's. Of a runtime whose launches run the indexer: only the
+    launch's rows and the TP size are read here."""
+    rank_rows = getattr(isa("layout"), "index_rank_rows", None)
+    key = runtime.key
+    return rank_rows is not None and rank_rows(key.rows, key.tp) < key.rows
+
+
+def scored_rows(runtime, S: int) -> list:
+    """The rows of an ``S``-row step whose scores ``launch_scores`` holds on this rank:
+    every row, or of a launch that splits them (``split_scores``) this rank's."""
+    if not split_scores(runtime):
+        return list(range(S))
+    row_rank, tp = isa("layout").index_row_rank, runtime.key.tp
+    return [s for s in range(S) if row_rank(s, tp) == runtime.rank]
+
+
+def _most_over_ranks(runtime, counts: list) -> list:
+    """Each of this rank's ``counts`` as the most over the TP group. Every rank calls
+    it: a rank's row of the reduced tensor holds its counts, the others' are zeros."""
+    from sglang.srt.distributed.communication_op import (
+        tensor_model_parallel_all_reduce,
+    )
+
+    mine = torch.zeros(runtime.key.tp, len(counts), device=runtime.scratch.device)
+    mine[runtime.rank] = torch.tensor(counts, dtype=mine.dtype, device=mine.device)
+    return tensor_model_parallel_all_reduce(mine).max(0).values.tolist()
 
 
 def _radix_keys(bits: torch.Tensor) -> torch.Tensor:
@@ -144,14 +181,15 @@ def _radix_keys(bits: torch.Tensor) -> torch.Tensor:
     return torch.where(b >= 0, b + (1 << 31), ~b & 0xFFFFFFFF)
 
 
-def _exact_topk_outputs(step, scores: torch.Tensor, S: int) -> dict:
+def _exact_topk_outputs(step, scores: torch.Tensor, S: int, rows=None) -> dict:
     """Per row past TOPK keys, how many keys of the exact top-k of the launch's own
-    scores (score descending, then position) its selection (``step.topk``) misses."""
+    scores (score descending, then position) its selection (``step.topk``) misses.
+    ``rows``: the rows ``scores`` holds (``scored_rows``; default: every row)."""
     TOPK = isa("runner").TOPK
     bounds = step.indptr[: S + 1].tolist()
     picked = step.topk.tolist()
     missed = 0
-    for s in range(S):
+    for s in range(S) if rows is None else rows:
         n = int(step.positions[s]) + 1
         if n <= TOPK:
             continue
@@ -163,18 +201,23 @@ def _exact_topk_outputs(step, scores: torch.Tensor, S: int) -> dict:
     return {"topk_exact": {"max_abs": float(missed)}}
 
 
-def _own_outputs(step, slots: torch.Tensor, scores: torch.Tensor, S: int) -> dict:
+def _own_outputs(
+    step, slots: torch.Tensor, scores: torch.Tensor, S: int, rows=None
+) -> dict:
     """Per live row (``slots``: the slot each row writes, 0 a pad row), how many keys
     of the step among those it scores (the rows' keys its page table holds at their
     positions, up to its own: a verify row's earlier drafts and itself) the launch
     scored through the cache, where ``reference`` left their scales POISON_SCALE: the
     scores of POISONED's magnitude among them (``scores``: ``launch_scores``),
-    whether the row selects the key or not. The most of a row."""
+    whether the row selects the key or not. The most of a row, of the rows ``scores``
+    holds (``rows``: ``scored_rows``; default: every row)."""
     live = (slots[:S] != 0).nonzero().flatten()
     positions = step.positions[:S][live].long()
     written = slots[:S][live].long()
     most = 0
     for s in live.tolist():
+        if rows is not None and s not in rows:
+            continue
         mine = positions <= int(step.positions[s])
         pos = positions[mine]
         pages = step.page_table[int(step.req_ids[s]), pos // PAGE_TOKENS].long()
@@ -337,32 +380,48 @@ def compare(
     step,
     scores: torch.Tensor | None,
     check: str = "layer",
+    runtime=None,
 ) -> None:
     """The launch's outputs against ``reference``'s, as ``<check>.<output>.<metric>``
-    (the NextN layer's check: ``nextn``)."""
+    (the NextN layer's check: ``nextn``). ``runtime``: the launch's, where its
+    ``scores`` may be this rank's rows only (``scored_rows``): every rank then counts
+    over its rows and the counts are the most over the TP group."""
     from sglang.srt.runtime_context import get_parallel
 
-    if get_parallel().tp_rank != 0:
+    split = scores is not None and runtime is not None and split_scores(runtime)
+    if get_parallel().tp_rank != 0 and not split:
         return
+    # a launch that scored on the step's poisoned scales: where the ISA's admission
+    # asks for it (gfx942), its own scores say whether it read a key of the step
+    # through one, whatever either selection holds
+    own_keys = (
+        scores is not None
+        and ref["poisoned"]
+        and getattr(isa("admission"), "OWN_KEYS_FROM_SCORES", False)
+    )
+    counted = {}
+    if scores is not None:
+        rows = scored_rows(runtime, S) if split else None
+        counted.update(_exact_topk_outputs(step, scores, S, rows))
+        if own_keys:
+            slots = forward_batch.out_cache_loc[:S]
+            counted.update(_own_outputs(step, slots, scores, S, rows))
+    if split:
+        most = _most_over_ranks(runtime, [v["max_abs"] for v in counted.values()])
+        counted = {name: {"max_abs": v} for name, v in zip(counted, most)}
+        if get_parallel().tp_rank != 0:
+            return
     outputs = _outputs("streams", streams, ref["streams"])
     for name, (t, idx) in _regions(L, forward_batch, S).items():
         outputs.update(_outputs(name, t[idx], ref[name]))
     if scores is not None:
-        outputs.update(_exact_topk_outputs(step, scores, S))
+        outputs["topk_exact"] = counted["topk_exact"]
     # SGLang's layer returns no top-k when no later layer reuses it
     if L.w.index is not None and ref["topk"] is not None:
         slots = forward_batch.out_cache_loc[:S]
         outputs.update(_topk_outputs(ref["topk"], step, slots, S))
-    # a launch that scored on the step's poisoned scales: where the ISA's admission
-    # asks for it (gfx942), its own scores say whether it read a key of the step
-    # through one, whatever either selection holds
-    if (
-        scores is not None
-        and ref["poisoned"]
-        and getattr(isa("admission"), "OWN_KEYS_FROM_SCORES", False)
-    ):
-        slots = forward_batch.out_cache_loc[:S]
-        outputs.update(_own_outputs(step, slots, scores, S))
+    if own_keys:
+        outputs["topk_own"] = counted["topk_own"]
     values = {
         f"{check}.{out}.{metric}": v
         for out, ms in outputs.items()
@@ -854,7 +913,18 @@ def draft(
     prev = fb.spec_info.dsa_topk_indices if kind == "shared" else None
     ref = reference(L, positions, mine, fb, S, prev, restore_index=True)
     scores = launch_scores(rt, S) if kind == "index" else None
-    compare(L, ref, x[:S], positions, fb, S, step=step, scores=scores, check="nextn")
+    compare(
+        L,
+        ref,
+        x[:S],
+        positions,
+        fb,
+        S,
+        step=step,
+        scores=scores,
+        check="nextn",
+        runtime=rt,
+    )
     if prev is not None:
         values["draft.topk_extra.max_abs"] = float(
             topk_extra(step, prev, fb.out_cache_loc, S)

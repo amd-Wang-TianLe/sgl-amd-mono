@@ -549,7 +549,15 @@ class _Built:
             rt = L.ops[W].rt
             scores = check.launch_scores(rt, S) if L.w.index is not None else None
             check.compare(
-                L, ref, out[:S], positions, forward_batch, S, step=step, scores=scores
+                L,
+                ref,
+                out[:S],
+                positions,
+                forward_batch,
+                S,
+                step=step,
+                scores=scores,
+                runtime=rt,
             )
             if L.w.dense:
                 check.dense(L, L.ops[W], ref, out[:S], positions[:S])

@@ -131,8 +131,10 @@ def _mixed_step(rows, checking=False, before=0):
         events.append(("reference", L.i, h_in.float().clone(), prev))
         return {"topk": None}
 
-    def compare(L, ref, streams, positions, fb, S, *, step, scores):
-        events.append(("compare", L.i, streams.float().clone(), scores))
+    def compare(L, ref, streams, positions, fb, S, *, step, scores, runtime):
+        # the runtime it is handed: the one of the launch at the step's width
+        its = runtime is L.ops[min(w for w in WIDTHS if w >= S)].rt
+        events.append(("compare", L.i, streams.float().clone(), scores, its))
 
     def tail(lm, x, logits, normed):
         events.append(("tail", None, x.float().clone()))
@@ -204,6 +206,7 @@ def _mixed_step(rows, checking=False, before=0):
             torch.equal(compared[i][2], launches[i][2][:S] + 1) for i in compared
         ),
         "scores": sorted({str(e[3]) for e in compared.values()}),
+        "compared_rt": all(e[4] for e in compared.values()),
         "tail_checked": [t[:, 0].tolist() for t in tails],
         "width_rows": len(launches[3][2]),
         "grad": sorted(grads),
@@ -350,6 +353,9 @@ def test_check_mode_compares_each_launch_layer_with_sglangs_layer_on_its_input()
     assert r["reference_in"] and r["reference_topk"]
     # the launch's rows of the step are what is compared; no indexer scores
     assert r["compared_out"] and r["scores"] == ["None"]
+    # with the launch's runtime: the scores a launch that splits its rows among the
+    # ranks leaves on a rank are that rank's rows'
+    assert r["compared_rt"]
     assert r["tail_checked"] == [[11 + 78 + s for s in range(rows)]]
     # the step is the one an unchecked forward runs
     plain = triton_interpreter.run(__file__, "_interpreted_rows", rows)
@@ -466,8 +472,10 @@ def _full_step(rows, checking=False, before=0, tokens=False):
         # SGLang's layer that runs its indexer hands its top-k on
         return {"topk": f"sglang's top-k of {L.i}" if L.w.index else None}
 
-    def compare(L, ref, streams, positions, fb, S, *, step, scores):
-        events.append(("compare", L.i, streams.float().clone(), scores))
+    def compare(L, ref, streams, positions, fb, S, *, step, scores, runtime):
+        # the runtime it is handed: the one of the launch at the step's width
+        its = runtime is L.ops[min(w for w in WIDTHS if w >= S)].rt
+        events.append(("compare", L.i, streams.float().clone(), scores, its))
 
     def dense(L, op, ref, out, positions):
         events.append(("dense", L.i, (len(out), len(positions))))
@@ -553,6 +561,7 @@ def _full_step(rows, checking=False, before=0, tokens=False):
         # reuses a top-k with the one SGLang's layer before it selected
         "reference_topk": {str(i): refs[i][3] for i in (0, 2, 3, 5, 6, 7, 77) if refs},
         "scores": {str(i): compared[i][3] for i in (0, 3, 6, 7) if compared},
+        "compared_rt": all(e[4] for e in compared.values()),
         "compared_out": all(
             torch.equal(compared[i][2], rows_in[i][:S] + 1) for i in compared
         ),
@@ -647,7 +656,7 @@ def test_check_mode_references_every_layer_when_every_layer_launches():
         if i < 3:
             want.append(["dense", i])
     assert r["checked"] == want + [["head", None], ["tail", None]]
-    assert r["reference_in"] and r["compared_out"]
+    assert r["reference_in"] and r["compared_out"] and r["compared_rt"]
     # a dense check gets the step's rows, not the width's (here 3 of 4): what it
     # reports of a step of one row has a bound of its own
     assert r["dense_rows"] == [[rows, rows]] * 3
@@ -811,3 +820,140 @@ def test_the_check_reads_fp8_as_the_isa_writes_it(monkeypatch):
     assert r["keys"] == [2.0] and r["scales"] == [4.0]
     if glm53.ISA == "gfx950":
         assert check._fp8() == (torch.float8_e4m3fn, 448.0)
+
+
+# ------------------------------- check mode's scores of a launch that splits its rows
+def _check_split_scores():
+    """Whose rows' index scores ``check`` reads on each rank of a TP8 step."""
+
+    def rt(rows, rank, tp=8):
+        return SimpleNamespace(key=SimpleNamespace(rows=rows, tp=tp), rank=rank)
+
+    return {
+        "split": {str(rows): check.split_scores(rt(rows, 0)) for rows in WIDTHS},
+        "no_peers": [check.split_scores(rt(rows, 0, tp=1)) for rows in WIDTHS],
+        # a step of 9 rows runs at width 12, one of 2 rows at width 2
+        "rows_12": [check.scored_rows(rt(12, rank), 9) for rank in range(8)],
+        "rows_2": [check.scored_rows(rt(2, rank), 2) for rank in range(8)],
+    }
+
+
+def test_check_mode_reads_a_split_launch_s_scores_on_each_row_s_rank(monkeypatch):
+    r = _on_gfx942(monkeypatch, "_check_split_scores")
+    # gfx942's launches split their rows from 4 rows, with peers
+    assert r["split"] == {"2": False, "4": True, "8": True, "12": True, "16": True}
+    assert not any(r["no_peers"])
+    # every row of the step on one rank: row s on rank s % 8
+    assert r["rows_12"] == [[0, 8], [1], [2], [3], [4], [5], [6], [7]]
+    assert r["rows_2"] == [[0, 1]] * 8
+    if glm53.ISA == "gfx950":
+        # gfx950's launches score every row on every rank
+        rt = SimpleNamespace(key=SimpleNamespace(rows=8, tp=8), rank=3)
+        assert not check.split_scores(rt)
+        assert check.scored_rows(rt, 5) == [0, 1, 2, 3, 4]
+
+
+def _check_split_counts():
+    """``check.compare`` of a 9-row step at width 12, whose launch splits its rows, on
+    ranks 0 and 3 of 8, and of a 2-row step, whose launch does not: the rows each
+    rank's counters get, what the TP group's reduce is handed, what rank 0 logs."""
+    import logging
+
+    import sglang.srt.distributed.communication_op as comm
+    import sglang.srt.runtime_context as runtime_context
+
+    seen, reduced, logged = [], [], []
+
+    # stand-in counts: a rank's rows, and ten times as many
+    def exact(step, scores, S, rows=None):
+        seen.append(["exact", rows])
+        return {"topk_exact": {"max_abs": float(len(rows or ()))}}
+
+    def own(step, slots, scores, S, rows=None):
+        seen.append(["own", rows])
+        return {"topk_own": {"max_abs": 10.0 * len(rows or ())}}
+
+    def reduce(t):
+        reduced.append(t.tolist())
+        # the group's sum: rank 5's counts join this rank's
+        t = t.clone()
+        t[5] += torch.tensor([5.0, 7.0])
+        return t
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            logged.append(record.getMessage())
+
+    lines, logger = Lines(), logging.getLogger(check.__name__)
+    logger.addHandler(lines)
+    logger.setLevel(logging.INFO)
+    L = SimpleNamespace(i=6, w=SimpleNamespace(index=object(), dense=False))
+    out = {}
+    cases = (
+        ("split_0", 12, 0),
+        ("split_3", 12, 3),
+        ("whole_0", 2, 0),
+        ("whole_3", 2, 3),
+    )
+    for name, width, rank in cases:
+        for kept in (seen, reduced, logged):
+            kept.clear()
+        S = min(9, width)
+        x = torch.ones(S, 8)
+        key = SimpleNamespace(rows=width, tp=8)
+        rt = SimpleNamespace(key=key, rank=rank, scratch=torch.zeros(1))
+        ref = {"streams": x, "topk": None, "poisoned": True}
+        fb = SimpleNamespace(out_cache_loc=torch.arange(1, S + 1))
+        parallel = SimpleNamespace(tp_rank=rank)
+        with (
+            mock.patch.object(runtime_context, "get_parallel", lambda: parallel),
+            mock.patch.object(comm, "tensor_model_parallel_all_reduce", reduce),
+            mock.patch.object(check, "_exact_topk_outputs", exact),
+            mock.patch.object(check, "_own_outputs", own),
+            mock.patch.object(check, "_regions", lambda L, fb, S: {}),
+        ):
+            check.compare(
+                L,
+                ref,
+                x,
+                torch.arange(100, 100 + S),
+                fb,
+                S,
+                step=None,
+                scores=torch.zeros(1),
+                runtime=rt,
+            )
+        out[name] = {
+            "seen": [list(e) for e in seen],
+            "reduced": list(reduced),
+            "logged": list(logged),
+        }
+    logger.removeHandler(lines)
+    return out
+
+
+def test_check_mode_counts_a_split_launch_s_scores_over_the_ranks(monkeypatch):
+    r = _on_gfx942(monkeypatch, "_check_split_counts")
+    # every rank counts over its own rows of the step: rank 0's are rows 0 and 8
+    assert r["split_0"]["seen"] == [["exact", [0, 8]], ["own", [0, 8]]]
+    assert r["split_3"]["seen"] == [["exact", [3]], ["own", [3]]]
+    # and hands the TP group its counts, in its own row of the reduce
+    none = [[0.0, 0.0]] * 8
+    assert r["split_0"]["reduced"] == [[[2.0, 20.0]] + none[1:]]
+    assert r["split_3"]["reduced"] == [none[:3] + [[1.0, 10.0]] + none[4:]]
+    # rank 0 alone reports, the most of a rank: rank 5's 5, its own 20
+    logged = r["split_0"]["logged"]
+    (line,) = [m for m in logged if m.startswith("monokernel check layer")]
+    assert "layer.topk_exact.max_abs=5 " in line + " "
+    assert "layer.topk_own.max_abs=20 " in line + " "
+    # and judges them: each is past its bound of 0
+    missed = [m for m in logged if "violation" in m]
+    assert len(missed) == len(logged) - 1 == 2
+    assert any("layer.topk_exact.max_abs = 5," in m for m in missed)
+    assert any("layer.topk_own.max_abs = 20," in m for m in missed)
+    assert r["split_3"]["logged"] == []
+    # a launch that scores every row on every rank: rank 0 counts every row and
+    # nothing is reduced; another rank does nothing
+    assert r["whole_0"]["seen"] == [["exact", None], ["own", None]]
+    assert r["whole_0"]["reduced"] == [] and len(r["whole_0"]["logged"]) == 1
+    assert r["whole_3"] == {"seen": [], "reduced": [], "logged": []}

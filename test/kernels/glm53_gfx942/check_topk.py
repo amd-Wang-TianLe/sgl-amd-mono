@@ -46,7 +46,14 @@ verify step of a draft chain as long as the width) and, as in check_layer.py, ``
 (verify rows, N a request, each request's from ``--pos`` on) and ``vNpM`` (the same
 with M pad rows after the live ones). ``--dump DIR``: every row's
 scores and list as SHA-256 digests, in check_layer.py's format for its ``--compare``.
-Prints a ``TOPK`` line per step and ``TOPK_RESULT exact=True`` when all pass."""
+Prints a ``TOPK`` line per step and ``TOPK_RESULT exact=True`` when all pass.
+
+A launch that splits its rows among the ranks (``layout.index_row_rank``, from
+``INDEX_RANK_ROWS`` rows) scores and selects a row on one rank, which hands its list
+to the others: a row is checked on the rank that holds its scores
+(``check.scored_rows``), a step's ``TOPK`` line is of every rank's rows, and every
+rank's list of each row must be the same (``TOPK_LISTS alike=True``, also where every
+rank selects every row)."""
 
 import argparse
 import json
@@ -229,7 +236,7 @@ def rows_of(rowset: str, width: int, pos: int):
     return [min(p, pos) for p in mixed[:width]], list(range(width))
 
 
-def run(args, model, name: str, digests: dict) -> list:
+def run(args, model, name: str, digests: dict, group, tp: int) -> list:
     st = model.step_tables
     W = st.positions.shape[0]
     live = st.slots[st.slots >= 0]
@@ -242,14 +249,19 @@ def run(args, model, name: str, digests: dict) -> list:
         def after(i, _, step=step):
             rt = model.ops[i].rt
             bits = check.launch_scores(rt, W)
+            scored = check.scored_rows(rt, W)
             indptr = st.indptr.tolist()
             d = {}
             for s in range(W):
                 if int(st.slots[s]) < 0:
                     continue
+                picked = st.topk[indptr[s] : indptr[s + 1]].clone()
+                if s not in scored:
+                    # another rank's row: this rank holds its list, not its scores
+                    d[f"list.r{s}"] = cl._digest(picked)
+                    continue
                 slots = row_slots(st, s)
                 row_bits = bits[s, : len(slots)].clone()
-                picked = st.topk[indptr[s] : indptr[s + 1]].clone()
                 ref = reference_scores(rt, model, i, s, W, slots)
                 res = check_row(row_bits, ref, picked, slots)
                 res["controls"] = controls(row_bits, ref, picked, slots)
@@ -260,6 +272,11 @@ def run(args, model, name: str, digests: dict) -> list:
 
         model.step(after=after)
         torch.cuda.synchronize()
+        if check.split_scores(model.ops[0].rt):
+            # each row was checked on the rank that scored it: every rank's rows
+            parts = [None] * tp
+            dist.all_gather_object(parts, results, group=group)
+            results = [r for part in parts for r in part]
         rec = {
             "name": name,
             "step": step,
@@ -325,7 +342,7 @@ def main() -> int:
                     )
                     fill_index_cache(model, mode)
                     name = f"{args.kv}-{args.kind}-{mode}/p{pos}/{rowset}/w{W}"
-                    for rec in run(args, model, name, digests):
+                    for rec in run(args, model, name, digests, group, tp):
                         ok &= rec["ok"]
                         if rank == 0:
                             print(
@@ -341,6 +358,18 @@ def main() -> int:
         path = os.path.join(args.dump, name)
         with open(path, "w") as f:
             json.dump(digests, f, indent=0, sort_keys=True)
+    # a row's list is the same on every rank
+    lists = {
+        launch: {n: v for n, v in d.items() if n.startswith("list.")}
+        for launch, d in digests.items()
+    }
+    every = [None] * tp
+    dist.all_gather_object(every, lists, group=group)
+    alike = all(part == every[0] for part in every)
+    ok &= alike
+    if rank == 0:
+        n_lists = sum(map(len, lists.values()))
+        print(f"TOPK_LISTS tp={tp} lists={n_lists} alike={alike}", flush=True)
     oks = [None] * tp
     dist.all_gather_object(oks, ok, group=group)
     if rank == 0:
