@@ -1673,9 +1673,11 @@ def check_moe(args, rank, tp, group, device) -> bool:
 
 
 # ``--check-fused-moe``: a row's routed experts, summed, against SGLang's own call for
-# them. The bound on a row's distance (relative L2) between the launch and the server.
-# None: not measured yet, and no row and no control is held to it.
-ROUTED_X_VS_SERVED = None
+# them. The bound on a row's distance (relative L2) between the launch and the server:
+# three times the largest this check measured on MI300X at 6 and 12 rows, with the
+# row-major and with the expert-major stages, on FFN input rows a norm's and 4 times
+# a norm's, rounded up to two digits.
+ROUTED_X_VS_SERVED = 1.6e-2
 # The launch may be this many times as far from the f32 sum as the server is, plus what
 # the server's own runs on the same inputs differ by.
 ROUTED_VS_F32_SLACK = 1.1
@@ -1719,7 +1721,7 @@ def routed_strays(served, held) -> int:
 def fused_moe_problems(d, bound, zero_max, stray, controls, finite) -> list:
     """What ``--check-fused-moe`` holds against a run (nothing: it passes). ``d``:
     ``routed_distances`` over every row of every launch; ``bound``: a row's largest
-    distance from the server's, or None; ``zero_max``: the largest magnitude of the
+    distance from the server's; ``zero_max``: the largest magnitude of the
     launch's output with every down scale 0; ``stray``: the values of the server's
     rows that are not 0 where the rank holds none of the row's experts; ``controls``:
     name -> the smallest distance of a row the control touches; ``finite``: no value
@@ -1742,7 +1744,7 @@ def fused_moe_problems(d, bound, zero_max, stray, controls, finite) -> list:
         # what was compared is not the routed experts' sum: no distance is judged
         return problems
     rows = (d["ls"] / d["s"]).sqrt()
-    if bound is not None and float(rows.max()) > bound:
+    if float(rows.max()) > bound:
         problems.append(f"a row is {float(rows.max()):.3e} from the server's")
     d_l = float((d["l"].sum() / d["r"].sum()).sqrt())
     d_s = float((d["v"].sum() / d["r"].sum()).sqrt())
@@ -1752,10 +1754,9 @@ def fused_moe_problems(d, bound, zero_max, stray, controls, finite) -> list:
             f"the launch is {d_l:.3e} from the f32 sum, the server {d_s:.3e} (two runs "
             f"of it {again:.3e} apart)"
         )
-    if bound is not None:
-        for name, least in controls.items():
-            if not least > bound:
-                problems.append(f"the control '{name}' is not caught ({least:.3e})")
+    for name, least in controls.items():
+        if not least > bound:
+            problems.append(f"the control '{name}' is not caught ({least:.3e})")
     return problems
 
 
