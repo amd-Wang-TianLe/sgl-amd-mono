@@ -662,6 +662,14 @@ def build_glm5_monokernel(
     # one's list to the other ranks and takes the other rows' lists from theirs
     RANK_ROWS = index_rank_rows(S, W) if with_indexer else S
     RANK_SPLIT = RANK_ROWS < S
+
+    def score_place(s):
+        """Row ``s``'s place in the scores and in the selection's counts and
+        candidates, which hold RANK_ROWS rows: among this rank's rows where the rows
+        are split (on a row of another rank, whose stores are masked, a place of this
+        rank's or one past the region)."""
+        return index_row_place(s, W) if RANK_SPLIT else s
+
     # the places of a list a lane pushes a pass
     LIST_ITEMS = 8
     assert not RANK_SPLIT or (PLANNED and W <= WAVES and topk % THREADS == 0)
@@ -4424,7 +4432,7 @@ def build_glm5_monokernel(
                 index_value_word(0, 0, k32 * 32) - index_value_word(0, 0, 0)
                 for k32 in range(INDEX_DIM // 32)
             ]
-            r_scores = _rsrc(mb("index_scores"), S * index_max_seq * 8)
+            r_scores = _rsrc(mb("index_scores"), RANK_ROWS * index_max_seq * 8)
             assert SCORE_ROWS * INDEX_Q_ROWS // 2 <= BT_OFF
             assert SCORE_ROWS * INDEX_HEADS <= LDS_KEYS
             kw = fx.recast_iter(fx.Int32, xs)
@@ -4607,7 +4615,7 @@ def build_glm5_monokernel(
                 bo.buffer_store(
                     fx.Vector.from_elements([score.bitcast(fx.Int32), tag], fx.Int32),
                     r_scores,
-                    ((s0 + r_w) * index_max_seq + key) * 2,
+                    (score_place(s0 + r_w) * index_max_seq + key) * 2,
                     mask=ok,
                     cache_modifier=CM_DEV,
                 )
@@ -4921,7 +4929,7 @@ def build_glm5_monokernel(
                         if fx.Int32(tid) < n * 64:
                             put(
                                 mb("score_hist"),
-                                ((s0 + fx.Int32(tid) // 64) * G + run) * 64
+                                (score_place(s0 + fx.Int32(tid) // 64) * G + run) * 64
                                 + fx.Int32(tid) % 64,
                                 lds_ld(kw, SH_OFF + 2 * fx.Int32(tid))
                                 | (lds_ld(kw, SH_OFF + 2 * fx.Int32(tid) + 1) << 16),
@@ -5284,7 +5292,7 @@ def build_glm5_monokernel(
                 keys in it in the slices before c). From 4 rows the first digit's
                 histogram is already published, and its totals zeroed."""
                 top = shift + bits
-                hbase = ((s * len(DIGITS) + level) * SEL_SLICES) * HIST_PAIRS
+                hbase = (score_place(s) * len(DIGITS) + level) * SEL_SLICES * HIST_PAIRS
                 if const_expr(not (PAIRED and level == 0)):
                     if tid < 64:
                         lds_st(sbins, tid, fx.Int32(0))
@@ -5403,7 +5411,7 @@ def build_glm5_monokernel(
                     specs.append(
                         (
                             mb("score_hist"),
-                            ((s * G + run) * 2 + seg) * HIST_PAIRS
+                            ((score_place(s) * G + run) * 2 + seg) * HIST_PAIRS
                             + fx.Int32(tid) % HIST_PAIRS,
                             1,
                         )
@@ -5430,7 +5438,8 @@ def build_glm5_monokernel(
                         total = total + lds_ld(red_i, q * HIST_PAIRS + tid)
                     put(
                         mb("sel_hist"),
-                        (s * len(DIGITS) * SEL_SLICES + c) * HIST_PAIRS + tid,
+                        (score_place(s) * len(DIGITS) * SEL_SLICES + c) * HIST_PAIRS
+                        + tid,
                         total,
                     )
 
@@ -5456,7 +5465,7 @@ def build_glm5_monokernel(
                     blk = lds_ld(hist, SBT + pos // index_block_size - first_page)
                     put2(
                         mb("sel_cand"),
-                        (s * SEL_CAP + rk) * 2,
+                        (score_place(s) * SEL_CAP + rk) * 2,
                         prefix_i | fx.Int32(fx.Uint32(word) >> 12),
                         blk * index_block_size + pos % index_block_size,
                     )
@@ -5566,7 +5575,7 @@ def build_glm5_monokernel(
                             [
                                 (
                                     mb("index_scores"),
-                                    s * index_max_seq
+                                    score_place(s) * index_max_seq
                                     + fx.max(fx.min(lo + q, hi - 1), lo),
                                     1,
                                 )
@@ -5673,7 +5682,11 @@ def build_glm5_monokernel(
                                 [
                                     (
                                         mb("sel_cand"),
-                                        (s * SEL_CAP + fx.min(ci, in_all - 1)) * 2,
+                                        (
+                                            score_place(s) * SEL_CAP
+                                            + fx.min(ci, in_all - 1)
+                                        )
+                                        * 2,
                                         2,
                                     )
                                     for ci in cs

@@ -10,9 +10,11 @@ Then what a launch that splits its rows has for it: the slice tasks of a rank's 
 them over and one that takes each row of the launch in, between the selection and
 split; the ``lists`` region the lists cross in, past the other peer regions, whose
 offsets stay; and a workgroup of its own to take each row's list, among split's first.
-A launch that does not split has the tasks and the regions it had. And the kernel's
-source: every masked store or load is on a resource made with its size, which a peer's
-buffer (where a row's list goes) is not."""
+A launch that does not split has the tasks and the regions it had. The scores and the
+selection's counts and candidates are kept for a rank's rows alone: at TP8 an eighth
+of the bytes of the 12-row launch that selects every row. And the kernel's source:
+every masked store or load is on a resource made with its size, which a peer's buffer
+(where a row's list goes) is not."""
 
 import ast
 from pathlib import Path
@@ -159,6 +161,42 @@ def test_a_split_launch_has_the_lists_past_the_other_peer_regions(rows, npes, to
     there = {k: v for k, v in peer.items() if k in plain and k != "_bytes"}
     assert there == {k: v for k, v in plain.items() if k != "_bytes"}
     assert "lists" not in scratch
+
+
+@pytest.mark.parametrize("npes", [1, *RANKS])
+@pytest.mark.parametrize("rows", WIDTHS)
+def test_the_scores_are_kept_for_a_ranks_rows(rows, npes):
+    scratch, _ = _layout(rows, 8, npes, TOPK, True, MAX_SEQ)
+    at = sorted(v for k, v in scratch.items() if not k.startswith("_"))
+    size = {
+        k: at[at.index(v) + 1] - v
+        for k, v in scratch.items()
+        if not k.startswith("_") and v != at[-1]
+    }
+    mine = L.index_rank_rows(rows, npes)
+    # a (score, tag) pair a key of a row; a slice's 64 counts a digit of a row, two a
+    # pair; a (key, cache slot) a candidate of a row; a run's two segments of 64 counts
+    assert size["index_scores"] == mine * MAX_SEQ * 8
+    assert size["sel_hist"] == mine * L.INDEX_SEL_DIGITS * L.INDEX_SEL_SLICES * 32 * 8
+    assert size["sel_cand"] == mine * L.INDEX_CAND_STAGE_CAP * 2 * 8
+    assert size["score_hist"] == mine * BLOCKS * 64 * 8
+    # every row's list and the rows' keys and queries stay: every rank has them
+    assert size["indices"] == rows * TOPK * 8
+    assert size["index_k8"] >= rows * (L.INDEX_DIM // 4 + 1) * 8
+
+
+def test_tp8_keeps_an_eighth_of_the_widest_launches_scores():
+    (npes,) = TP_SIZES
+    kept = {rows: _layout(rows, 8, npes, TOPK, True, MAX_SEQ)[0] for rows in WIDTHS}
+    whole = {rows: _layout(rows, 8, 1, TOPK, True, MAX_SEQ)[0] for rows in WIDTHS}
+
+    def scores(scratch):
+        return scratch["indices"] - scratch["index_scores"]
+
+    # 8 MiB a row of the served 1M context; over the five widths 8 rows for 42
+    assert scores(kept[16]) == 2 * (8 << 20) and scores(whole[16]) == 16 * (8 << 20)
+    assert sum(map(scores, kept.values())) == 8 * (8 << 20)
+    assert sum(map(scores, whole.values())) == 42 * (8 << 20)
 
 
 def _masked_accesses(source: str):

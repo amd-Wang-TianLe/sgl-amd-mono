@@ -439,6 +439,9 @@ def layout(
         ("xqd", samples * HIDDEN * 4),
     ]
     if with_indexer:
+        # the rows this rank scores and selects: the scores and the selection's
+        # counts and candidates are kept for them alone
+        rank_rows = index_rank_rows(samples, npes)
         items += [
             ("index_k", samples * INDEX_DIM * pair_bytes),
             # each row's new key as cached: its FP8 value words, then its scale
@@ -446,18 +449,18 @@ def layout(
             ("index_w", samples * INDEX_HEADS * pair_bytes),
             ("index_q", samples * INDEX_Q_ROWS // 2 * pair_bytes),
             ("index_qh", samples * INDEX_Q_ROWS // 2 * pair_bytes),
-            ("index_scores", samples * index_max_seq * pair_bytes),
+            ("index_scores", rank_rows * index_max_seq * pair_bytes),
             ("indices", samples * sparse_attention_topk * pair_bytes),
             # sliced top-k: per row, digit and slice the slice's 64 counts (two a
             # pair); per row the candidates (key, cache slot) under the threshold's prefix
             (
                 "sel_hist",
-                samples * INDEX_SEL_DIGITS * INDEX_SEL_SLICES * 32 * pair_bytes,
+                rank_rows * INDEX_SEL_DIGITS * INDEX_SEL_SLICES * 32 * pair_bytes,
             ),
-            ("sel_cand", samples * INDEX_CAND_STAGE_CAP * 2 * pair_bytes),
+            ("sel_cand", rank_rows * INDEX_CAND_STAGE_CAP * 2 * pair_bytes),
             # per row and scoring run, its two slice segments' first-digit counts (64
             # bins each, two a pair)
-            ("score_hist", samples * BLOCKS * 64 * pair_bytes),
+            ("score_hist", rank_rows * BLOCKS * 64 * pair_bytes),
         ]
     if samples > COMPACT_ROWS:
         items += [
