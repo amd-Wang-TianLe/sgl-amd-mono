@@ -61,9 +61,7 @@ def fp8_saturate(v):
     what they are: the conversion stores the NaN byte for both. These are the bytes
     SGLang's FP8 MLA cache writer stores on gfx942 for a bf16 value, cast without a
     scale (``set_mla_kv_buffer_triton_fp8_quant``;
-    test/kernels/test_glm53_gfx942_isa.py compares every bf16 value).
-    ``common.ops.fnuz_saturate`` is the other convention, which holds an infinity too:
-    the one ahead of a quantization, not of this cast."""
+    test/kernels/test_glm53_gfx942_isa.py compares every bf16 value)."""
     size = fmath.absf(v)
     past = (size > FNUZ_MAX) & (size <= F32_MAX)  # false for an infinity and a NaN
     edge = (v > 0.0).select(fx.Float32(FNUZ_MAX), fx.Float32(-FNUZ_MAX))
