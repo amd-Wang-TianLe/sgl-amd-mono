@@ -43,17 +43,22 @@ GFX1250 = ARCH.startswith("gfx125")
 # scaled conversions (``ops`` holds what stands in for them); FP8 there is FNUZ
 GFX942 = ARCH.startswith("gfx94")
 WAVE = 32 if GFX1250 else 64
-# A workgroup's LDS in bytes. LLVM reports "local memory (N) exceeds limit" for a
-# kernel past it; FlyDSL up to 0.5.0 still hands the code back and 0.5.5 aborts the
-# process, so a builder checks its layout first (``check_lds``).
-LDS_BYTES = (320 << 10) if GFX1250 else (64 << 10) if GFX942 else (160 << 10)
+# A workgroup's LDS in bytes, by ISA. LLVM reports "local memory (N) exceeds limit"
+# for a kernel past it; FlyDSL up to 0.5.0 still hands the code back and 0.5.5 aborts
+# the process, so a builder checks its layout first (``check_lds``).
+LDS_BYTES_BY_ISA = {"gfx942": 64 << 10, "gfx950": 160 << 10, "gfx1250": 320 << 10}
+# the process's target's
+LDS_BYTES = LDS_BYTES_BY_ISA["gfx1250" if GFX1250 else "gfx942" if GFX942 else "gfx950"]
 
 
-def check_lds(nbytes: int) -> None:
-    """Refuse a workgroup that needs ``nbytes`` of LDS when the target has less."""
-    if nbytes > LDS_BYTES:
+def check_lds(nbytes: int, isa: str | None = None) -> None:
+    """Refuse a workgroup that needs ``nbytes`` of LDS when the target has less.
+    ``isa``: the ISA the builder is written for (a key of ``LDS_BYTES_BY_ISA``),
+    whatever the process's target; without it, the process's target."""
+    name, limit = (ARCH, LDS_BYTES) if isa is None else (isa, LDS_BYTES_BY_ISA[isa])
+    if nbytes > limit:
         raise ValueError(
-            f"{ARCH}: a workgroup needs {nbytes} bytes of LDS, the target has {LDS_BYTES}"
+            f"{name}: a workgroup needs {nbytes} bytes of LDS, the target has {limit}"
         )
 
 

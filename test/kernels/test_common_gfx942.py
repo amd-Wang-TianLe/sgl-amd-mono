@@ -11,9 +11,8 @@ nodes are gfx950: run this by hand on a gfx942 card.
             between two neighbours and its two f32 neighbours, zeros and tiny values of
             both signs: round to nearest even, no NaN byte for a value in range.
   edges     what the conversion alone stores past the largest FNUZ value (240), for
-            the infinities and for NaN, printed byte by byte; after ``fnuz_saturate``
-            no value but a NaN becomes the NaN byte, and after ``mx.clamp_fp8`` every
-            byte is one OCP E4M3 holds too.
+            the infinities and for NaN, printed byte by byte: the NaN byte for every
+            value that rounds past it.
   products  ``mfma_bf16`` (two K 16 MFMAs), ``mfma_fp8`` and ``mfma_fp8_k128`` (four K
             32 FP8 MFMAs): on small exactly representable values the float64 product
             bit for bit, so every K is multiplied exactly once; on random values
@@ -189,48 +188,23 @@ def _edge_probes():
     return torch.tensor(mags + [-m for m in mags] + [float("nan")])
 
 
-def test_the_conversion_alone_does_not_saturate_and_fnuz_saturate_holds_it():
+def test_the_conversion_alone_does_not_saturate():
     probes = _edge_probes()
     n = probes.numel()
     vals, blocks = _probes(probes, 4)
     raw = _bytes(_run("fp8_pack4", _i32(vals), vals.shape[0], blocks)).view(-1)[:n]
-    out = _run("fnuz_saturate", _i32(vals), 8 * vals.shape[0], blocks).view(-1, 8)
-    held = out[:, :4].contiguous().view(torch.float32).view(-1)[:n]
-    packed = _bytes(out[:, 4]).view(-1)[:n]
     cast = probes.to(torch.float8_e4m3fnuz).view(torch.uint8).long()
     print("\nFP8 conversion past the FNUZ range on this card")
-    print("  value: the instruction alone | fnuz_saturate, its byte | torch's cast")
-    for x, r, h, p, t in zip(
-        probes.tolist(), raw.tolist(), held.tolist(), packed.tolist(), cast.tolist()
-    ):
-        print(f"  {x!r:>10}: 0x{r:02x} | {h!r:>6}, 0x{p:02x} | 0x{t:02x}")
+    print("  value: the instruction alone | torch's cast")
+    for x, r, t in zip(probes.tolist(), raw.tolist(), cast.tolist()):
+        print(f"  {x!r:>10}: 0x{r:02x} | 0x{t:02x}")
     nan = torch.isnan(probes)
-    past = probes.abs() > FNUZ_MAX
-    # fnuz_saturate: a value in range unchanged, one past it the largest of its sign
-    edge = torch.where(probes > 0, FNUZ_MAX, -FNUZ_MAX)
-    assert _same_floats(held, torch.where(past, edge, probes))
-    assert torch.equal(packed[~nan], _fnuz_bytes(held[~nan]))
-    assert not (packed[~nan] == NAN_BYTE).any() and (packed[nan] == NAN_BYTE).all()
-    # why it exists: alone, the conversion stores the NaN byte for every finite value
-    # that rounds past 240 (248 and up) and for the infinities
+    # alone, the conversion stores the NaN byte for every finite value that rounds
+    # past 240 (248 and up) and for the infinities: a kernel scales a block so that
+    # its largest magnitude lands on FNUZ_MAX
     lost = (raw == NAN_BYTE) & ~nan
     assert torch.equal(lost, probes.abs() >= 248.0), probes[lost].tolist()
     assert torch.equal(raw[~lost & ~nan], _fnuz_bytes(probes[~lost & ~nan]))
-
-
-def test_clamp_fp8_holds_to_the_bytes_e4m3_shares():
-    from sgl_amd_mono.common import mx
-
-    assert mx.FP8_MAX == 224.0
-    probes = torch.cat([_in_range_probes(), _edge_probes()[:-1]])
-    vals, blocks = _probes(probes, 4)
-    out = _run("clamp_fp8", _i32(vals), 8 * vals.shape[0], blocks).view(-1, 8)
-    held = out[:, :4].contiguous().view(torch.float32)
-    assert _same_floats(held, vals.clamp(-mx.FP8_MAX, mx.FP8_MAX))
-    packed = _bytes(out[:, 4])
-    assert torch.equal(packed, _fnuz_bytes(held))
-    # 0x7e is 224 here and 448 in OCP E4M3, whose 0x7f is NaN
-    assert int((packed & 0x7F).max()) == 0x7E
 
 
 # ---------------------------------------------------------------- matrix products

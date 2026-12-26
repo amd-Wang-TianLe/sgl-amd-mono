@@ -240,9 +240,16 @@ SGLANG_READS = {
 # 0 to 2 the streams are the embedding's, small, so SGLang's FP8-activation MLP sets
 # the streams difference. The tail's are 3x the largest over 270 real inputs.
 #
-# That is gfx950. gfx942's launches serve verify steps only: the check runs on those
-# and logs its values without judging them (no bound here was measured there). What
-# an expert reads as FP8 they quantize as SGLang does there: the
+# That is gfx950, whose check runs on decode steps. gfx942's launches serve verify
+# steps only: the check runs on those and judges the values above against the same
+# bounds. A verify step does not write the state but SGLang's verify scratch, the
+# state after each draft token (``inter_rec``, ``inter_conv``), which is held to the
+# bounds of the dense launches' state. The committed state it leaves as it found it,
+# to the bit (``committed``), and on its own FFN input rows a launch routes every
+# row to the experts SGLang's gate and top-k pick (``route_same_input_missed``: the
+# most of those 8 a row leaves out). gfx950's check reports none of these four.
+#
+# What an expert reads as FP8 the gfx942 launches quantize as SGLang does there: the
 # layer input and a routed expert's intermediate by AITER's per_1x128 (one f32 scale
 # a 128-wide block, its largest magnitude x f32(1 / 240)), the shared expert's
 # intermediate as AITER's fused clamp + SiLU + multiply makes it (the f32 product,
@@ -254,6 +261,15 @@ NUMERICS = Numerics(
         "kda.streams.cosine": 0.95,
         "kda.conv.cosine": 0.9999,
         "kda.state.cosine": 0.9999,
+        # a verify step's scratch rows: the bounds of the dense state
+        # (``dense.state.rel``, ``dense.conv.rel``)
+        "kda.inter_rec.rel": 3.5e-3,
+        "kda.inter_conv.rel": 3e-3,
+        # a verify launch leaves the committed state as it found it, to the bit
+        "kda.committed.max_abs": 0.0,
+        # on its own FFN input rows a launch leaves out none of the 8 experts SGLang's
+        # router picks for a row
+        "kda.route_same_input_missed.max_abs": 0.0,
         "dsa.streams.cosine": 0.95,
         "dsa.kv.cosine": 0.995,
         # the completed index pools' keys, dequantized (FP8 value x pool scale)
@@ -263,6 +279,9 @@ NUMERICS = Numerics(
         "dense.streams.rel": 0.11,
         "dense.conv.rel": 3e-3,
         "dense.state.rel": 3.5e-3,
+        "dense.inter_rec.rel": 3.5e-3,
+        "dense.inter_conv.rel": 3e-3,
+        "dense.committed.max_abs": 0.0,
         "dense.x_vs_fp32.rel": 1.2e-2,
         # the launch's FFN input against the input of SGLang's MLP (serving max
         # 6.2e-3 at TP2 and TP4)

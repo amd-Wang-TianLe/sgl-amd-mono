@@ -59,9 +59,10 @@ PINNED = {
         "streams with its residual update written, its top-k)",
     ),
     (glm5_next.Glm5NextDecoderLayer, "_run_attn"): (
-        "87f3ae8ea9f69637",
+        "e391df078cf3c6eb",
         "a KDA or dense layer returns no top-k, so the layer after a launch is "
-        "passed none",
+        "passed none; its layer-split KV prefetch acts only on context-parallel "
+        "extend batches, never on a verify step, so a launch may skip it",
     ),
     (batch, "set_written"): (
         "f2415c6cc7ea96be",

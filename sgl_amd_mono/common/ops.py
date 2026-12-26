@@ -484,17 +484,6 @@ def bf2_f32(w):
 FNUZ_MAX = 240.0
 
 
-def fnuz_saturate(v):
-    """``v`` held to the FNUZ range: a value past it, an infinity too, becomes the
-    largest FNUZ value of its sign, and a NaN stays a NaN, as SGLang's
-    ``saturate_to_fp8_range`` holds a value before the cast. The saturation ahead of a
-    quantization whose scale does not bound the value; an MLA cache row has its own
-    convention for an infinity, which is not this one."""
-    past = fmath.absf(v) > FNUZ_MAX  # false for a NaN
-    edge = (v > 0.0).select(fx.Float32(FNUZ_MAX), fx.Float32(-FNUZ_MAX))
-    return past.select(edge, v)
-
-
 def fp8_pack4(a, b, c, d):
     """Four f32 (already in range) -> one dword of four E4M3 bytes, RNE. gfx942 writes
     FNUZ bytes, and the NaN byte for a value that rounds past ``FNUZ_MAX``."""
