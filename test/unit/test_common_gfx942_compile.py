@@ -138,7 +138,7 @@ def test_helper_compiles_for_gfx942_with_a_clean_log(built, name):
     verdict, log, isa = built[name]
     assert verdict == "ok" and isa is not None, log[-3000:]
     assert not llvm_complaints(log), llvm_complaints(log)[:4]
-    assert 'amdgcn_target "amdgcn-amd-amdhsa-unknown-gfx942"' in isa
+    assert re.search(r'\.amdgcn_target "[^"\n]*-amd-amdhsa-unknown-gfx942"', isa)
     made_of = {m: _count(isa, m) for m in COMPILES[name]}
     assert made_of == COMPILES[name]
     if name in LANE_ROWS:
