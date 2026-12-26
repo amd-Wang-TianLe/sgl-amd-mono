@@ -241,6 +241,8 @@ attached to the PR:
 ```bash
 # 8 GPUs (on 2 to 7, each rank holds a TP8 shard: a check of the code, not of TP8), random weights
 HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 python3 -m pytest -v test/kernels/test_glm53_gfx942_kernels.py
+# 2 to 8 GPUs: a stalled rank stops every rank of a launch that splits its rows (a rank stops on a deliberate GPU fault)
+HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 python3 -m pytest -v test/kernels/test_glm53_gfx942_stop.py
 # one GPU: the helpers a launch takes from gfx942/isa.py and common/ops.py
 python3 -m pytest -v test/kernels/test_glm53_gfx942_isa.py test/kernels/test_common_gfx942.py
 # 8 GPUs and the checkpoint GLM_53_MODEL_PATH names: the server of test/e2e/glm53_mi300x_server.py
