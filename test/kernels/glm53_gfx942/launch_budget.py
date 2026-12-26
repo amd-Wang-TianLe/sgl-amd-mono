@@ -284,6 +284,7 @@ def flydsl_release(version: str) -> str:
 
 # FlyDSL 0.6.0 writes every launch's instructions as 0.5.5 does, and reserves the same
 STACK_BYTES["0.6.0"] = STACK_BYTES["0.5.5"]
+STACK_USES["0.6.0"] = STACK_USES["0.5.5"]
 
 
 def taken(isa: str) -> tuple:
