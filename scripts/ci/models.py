@@ -378,6 +378,7 @@ MODELS = {
             "test/kernels/test_glm53_gfx942_compile.py",
             "test/kernels/test_glm53_gfx942_isa.py",
             "test/kernels/test_glm53_gfx942_kernels.py",
+            "test/kernels/test_glm53_gfx942_stop.py",
         ],
         # the MI300X recipe (test/e2e/glm53_mi300x_server.py); run by hand on MI300X,
         # as the kernel tests are

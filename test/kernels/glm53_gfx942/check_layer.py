@@ -434,7 +434,9 @@ class Model:
     """Random layers of ``kinds`` (layer ids from 3, or from 0 when the first is
     ``embed``), their caches and one runtime a kind at one width, then with ``head``
     the tail; ``step()`` runs a step of launches, inputs chained. ``stop=False``: a
-    failed wait sets its error word and the launch runs on."""
+    failed wait sets its error word and the launch runs on. ``fault``: this rank's
+    test fault injection for the layers' launches, (site, after) as
+    ``guard.fault_injection`` gives it."""
 
     def __init__(
         self,
@@ -451,6 +453,7 @@ class Model:
         first=None,
         similar=0.0,
         raw=True,
+        fault=None,
     ):
         from sgl_amd_mono.glm53.gfx942.runner import (
             Glm53HeadOp,
@@ -477,6 +480,7 @@ class Model:
             for i, k in enumerate(kinds)
         ]
         vocab_rows = VOCAB // shard
+        fault_site, fault_after = fault or (0, 0)
         self.runtimes = {}
         for kind in sorted(set(kinds)):
             w = self.weights[kinds.index(kind)]
@@ -499,6 +503,8 @@ class Model:
                 native_fp4=w.mxfp4
                 and not w.dense
                 and getattr(args, "native_fp4", False),
+                fault_site=fault_site,
+                fault_after=fault_after,
             )
             self.runtimes[kind] = Glm53Runtime(key, rank, group, device)
             self.runtimes[kind].set_deadline(args.deadline)
