@@ -123,6 +123,7 @@ from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.arch import ARCH, GFX942
 from sgl_amd_mono.common.epoch import kernel_symbol, spin_until
 from sgl_amd_mono.common.ops import (
+    FNUZ_MAX,
     KernArgs,
     ballot,
     bpermute_i32,
@@ -156,7 +157,6 @@ from sgl_amd_mono.common.stamps import TL_POINTS, stamp
 from .config import (
     ACT_BLOCK,
     ACT_FLOOR,
-    ACT_MAX,
     DIV_BIG,
     DIV_DOWN,
     EPS,
@@ -489,7 +489,7 @@ def build_flash_kernel(key: FlashBuild):
     assert not dsa, NO_DSA
     assert not dense or kda
     assert not head or not kda
-    assert not tokens or (kda and W > 1)
+    assert not tokens or kda
     SH = FlashShard(W)
     P, H, IN_ROWS = SH.kda_proj, SH.kda_heads, SH.kda_in_rows
     # the CTAs a (request, head) of a verify step is shared out over. A part takes the
@@ -944,8 +944,8 @@ def build_flash_kernel(key: FlashBuild):
             # every wait of this launch runs under the guard (deadline, error words)
             return _Guard(
                 step,
-                own=sym if W > 1 else None,
-                peers=peers if W > 1 else None,
+                own=sym,
+                peers=peers,
                 rank=rank,
                 npes=W,
                 flags_offset=SY["flags"],
@@ -1377,14 +1377,14 @@ def build_flash_kernel(key: FlashBuild):
         def act_scale(amax):
             """SGLang's scale of an FP8 activation block of absolute maximum ``amax``
             (AITER's ``per_1x128`` quantization on gfx942): max(amax, ACT_FLOOR) x
-            f32(1 / ACT_MAX); and 1 / scale, rounded as IEEE's division."""
-            scale = fx.max(amax, fx.Float32(ACT_FLOOR)) * fx.Float32(1.0 / ACT_MAX)
+            f32(1 / FNUZ_MAX); and 1 / scale, rounded as IEEE's division."""
+            scale = fx.max(amax, fx.Float32(ACT_FLOOR)) * fx.Float32(1.0 / FNUZ_MAX)
             return scale, div(fx.Float32(1.0), scale)
 
         def act_quant(vals, inverse):
             """``vals`` times their block's inverse scale, what ``fp8_pack4`` rounds to
-            FNUZ bytes: the block's maximum lands on ACT_MAX (within an f32 rounding of
-            it, well short of the next value's half-way point)."""
+            FNUZ bytes: the block's maximum lands on FNUZ_MAX (within an f32 rounding
+            of it, well short of the next value's half-way point)."""
             return [v * inverse for v in vals]
 
         def stage_xq(samples, chunk=None):
@@ -1512,41 +1512,34 @@ def build_flash_kernel(key: FlashBuild):
             region_base = fx.Int64(SY[region]) + fx.Int64(peer_slot) * fx.Int64(
                 SY["_part_stride"]
             )
-            if const_expr(W > 1):
-                if wave < W:
-                    pair_count = S * tile // 2
-                    for batch in range_constexpr((pair_count + 63) // 64):
-                        pair = tid_ % 64 + batch * 64
-                        if pair < pair_count:
-                            si = pair // (tile // 2)
-                            ri = (pair % (tile // 2)) * 2
-                            put_bf(
-                                peer_base() + region_base,
-                                (rank * S + si) * HIDDEN + t * tile + ri,
-                                [
-                                    lds_ld(outs, si * tile + ri),
-                                    lds_ld(outs, si * tile + ri + 1),
-                                ],
-                                CM_SYS,
-                            )
-                gpu.barrier()
+            if wave < W:
+                pair_count = S * tile // 2
+                for batch in range_constexpr((pair_count + 63) // 64):
+                    pair = tid_ % 64 + batch * 64
+                    if pair < pair_count:
+                        si = pair // (tile // 2)
+                        ri = (pair % (tile // 2)) * 2
+                        put_bf(
+                            peer_base() + region_base,
+                            (rank * S + si) * HIDDEN + t * tile + ri,
+                            [
+                                lds_ld(outs, si * tile + ri),
+                                lds_ld(outs, si * tile + ri + 1),
+                            ],
+                            CM_SYS,
+                        )
+            gpu.barrier()
             if tid_ < S * tile // 2:
                 s = tid_ // (tile // 2)
                 r = (tid_ % (tile // 2)) * 2
                 row = t * tile + r
-                v0 = lds_ld(outs, s * tile + r)
-                v1 = lds_ld(outs, s * tile + r + 1)
-                if const_expr(W == 1):  # no TP peers: the sum is the local value
-                    parts = [(v0, v1)]
-                else:
-                    own = sym + region_base
-                    specs = [
-                        (own, ((src * S + s) * HIDDEN + row) // 2, 1)
-                        for src in range(W)
-                    ]
-                    got = poll(specs, "one-as")
-                    mark("reduce_in")
-                    parts = [bf2_f32(v[0]) for v in got]
+                own = sym + region_base
+                specs = [
+                    (own, ((src * S + s) * HIDDEN + row) // 2, 1) for src in range(W)
+                ]
+                got = poll(specs, "one-as")
+                mark("reduce_in")
+                parts = [bf2_f32(v[0]) for v in got]
                 t0 = fx.Float32(0.0)
                 t1 = fx.Float32(0.0)
                 for src in range_constexpr(W):
@@ -1664,8 +1657,8 @@ def build_flash_kernel(key: FlashBuild):
             # reduce of the same launch and tag must not read them)
             x_region = "xin" if mode == "attn" and tokens else "attn"
             x_tok = mode == "attn" and tokens
-            x_push = W > 1 and (mode == "ffn" or x_tok)
-            x_plain = (mode == "attn" and not tokens) or (mode != "ffn_own" and W == 1)
+            x_push = mode == "ffn" or x_tok
+            x_plain = mode == "attn" and not tokens
             # the launch-start loads read x where a plain attention seam does
             assert early is None or (mode == "attn" and x_plain)
             if const_expr(x_tok):
@@ -3459,10 +3452,10 @@ def build_flash_kernel(key: FlashBuild):
             """A thread's 4 f32 mid values of the shared expert over the scale of
             their 128-value block, as SGLang's fused clamp + SiLU + multiply
             quantizes its f32 product (AITER's ``_fp8_quant_op``): the scale is
-            max(amax, ACT_FLOOR) / ACT_MAX, a rounded division where ``act_scale``
-            multiplies by f32(1 / ACT_MAX); a value x (1 / scale)."""
+            max(amax, ACT_FLOOR) / FNUZ_MAX, a rounded division where ``act_scale``
+            multiplies by f32(1 / FNUZ_MAX); a value x (1 / scale)."""
             amax = fx.max(block_amax(xv), fx.Float32(ACT_FLOOR))
-            scale = div(amax, fx.Float32(ACT_MAX))
+            scale = div(amax, fx.Float32(FNUZ_MAX))
             return act_quant(xv, div(fx.Float32(1.0), scale)), scale
 
         def mid_sh_pair(i):

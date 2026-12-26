@@ -20,6 +20,10 @@ requests runs SGLang's forward.
   each replay, past the two the launches cover and back.
 - Eager verify steps of one and of two requests on every rank, where a step checks
   that each request's page-table row is repeated.
+- The launches' numerics on eager verify steps of one and of two requests
+  (SGLANG_AMD_MONO_CHECK): each launched layer against SGLang's own layer on the
+  launch's input and the tail against SGLang's final norm and logits, every value
+  within its bound in ``spec.NUMERICS``.
 - A bf16 KDA state (``--mamba-ssm-dtype bfloat16``), against stock.
 - The hidden states a verify step returns give the tokens it emitted, through the LM
   head of the checkpoint on this host: its directory or the local Hugging Face cache
@@ -28,9 +32,6 @@ requests runs SGLang's forward.
 
 The first server the file starts is stock: on a cold kernel cache SGLang compiles
 its own kernels there, before a launch waits on a rank that still does (README.md).
-
-SGLANG_AMD_MONO_CHECK has no part here: it checks decode steps, and these launches
-serve verify steps only.
 
 The CI's nodes are MI355X: the file skips anywhere but on four gfx942 GPUs. Run it by
 hand on MI300X and attach the results to the pull request."""
@@ -667,6 +668,113 @@ class TestMonokernelEager(CustomTestCase):
         )
         self.assertEqual(set(decoded), {("1", "False"), ("2", "False")})
         self.assertNotIn("cuda graph: True", log)
+
+
+# ---------------------------------------------------------------- the launch checks
+# rank 0's line of a launched layer's check (the layer, its step's rows, its values)
+# and of the tail's (``check.py``)
+CHECK_LAYER = re.compile(
+    r"monokernel check layer (\d+) \((?:kda|dense), (\d+) rows, positions "
+    r"\d+\.\.\d+\): (.*)"
+)
+CHECK_TAIL = re.compile(r"monokernel check tail \((\d+) rows\): (.*)")
+# the values of a verify step that ``spec.NUMERICS`` bounds: what a launch writes
+# (the streams, the verify scratch), the committed state it must leave, its routing
+# of its own FFN input rows, a dense layer's MLP, and the tail's logits
+JUDGED = {
+    "kda.streams.cosine",
+    "kda.inter_rec.rel",
+    "kda.inter_conv.rel",
+    "kda.committed.max_abs",
+    "kda.route_same_input_missed.max_abs",
+    "dense.streams.rel",
+    "dense.inter_rec.rel",
+    "dense.inter_conv.rel",
+    "dense.committed.max_abs",
+    "dense.x_vs_fp32.rel",
+    "dense.mlp_in.rel",
+    "head.logits.rel",
+    "head.logits_vs_fp32.rel",
+}
+
+
+def _checked(log: str) -> dict:
+    """What a server's log says of its launch checks: the layers checked, by the rows
+    of their step; the rows of the steps whose tail was checked; every value, by its
+    name; the violations; and the check's own lines (an error of the check, or a
+    comparison it could not make)."""
+    layers, tails, values = {}, set(), {}
+    lines = log.splitlines()
+    for line in lines:
+        layer = CHECK_LAYER.search(line)
+        tail = None if layer else CHECK_TAIL.search(line)
+        if layer:
+            layers.setdefault(int(layer.group(2)), set()).add(int(layer.group(1)))
+        elif tail:
+            tails.add(int(tail.group(1)))
+        else:
+            continue
+        fields = layer.group(3) if layer else tail.group(2)
+        for name, value in re.findall(r"(\S+)=(\S+)", fields):
+            values.setdefault(name, []).append(float(value))
+    return {
+        "layers": {rows: sorted(found) for rows, found in layers.items()},
+        "tails": tails,
+        "values": values,
+        "violations": [x for x in lines if "monokernel check violation: " in x],
+        "own": [x for x in lines if "monokernel check: " in x],
+    }
+
+
+class TestMonokernelCheck(CustomTestCase):
+    def test_each_launched_layer_and_the_tail_within_their_numerics(self):
+        # SGLANG_AMD_MONO_CHECK, eager: next to each launch of a verify step SGLang's
+        # own layer runs on the launch's input, and next to the tail SGLang's final
+        # norm and logits; a value past its bound is logged as a violation. Two
+        # requests together (steps of 12 rows; of 2 and 5 pages, so their rows
+        # differ), then one alone (steps of 6 rows)
+        para = "The river valley archive lists the flood height of every year. "
+        logs = _logs()
+        process = _launch(
+            extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
+            extra_args=["--disable-decode-cuda-graph"],
+            log=logs,
+        )
+        try:
+            for texts in (
+                [f"Record {i}. " + para * (40 + 60 * i) for i in range(COVERED)],
+                ["Record 9. " + para * 40],
+            ):
+                _post(
+                    {
+                        "text": texts,
+                        "sampling_params": {
+                            "max_new_tokens": 32,
+                            "temperature": 0,
+                            # so the two decode together to their last token
+                            "ignore_eos": True,
+                        },
+                    }
+                )
+        finally:
+            terminate_and_kill_process_tree(process)
+            log = _text(logs)
+            for f in logs:
+                f.close()
+        got = _checked(log)
+        for name, values in sorted(got["values"].items()):
+            worst = min(values) if name.endswith(".cosine") else max(values)
+            print(f"{name}: worst {worst:.6g} of {len(values)}")
+        # every launched layer and the tail, in steps of one request and of two
+        launched = [i for i in range(45) if i not in OWN_LAYERS]
+        self.assertEqual(got["layers"], {rows: launched for rows in WIDTHS})
+        self.assertEqual(got["tails"], set(WIDTHS))
+        # the check made every comparison (its own lines say where it could not: a
+        # MoE's routing only where SGLang's router can be asked a second time), so
+        # each value that has a bound was reported; and none is past its bound
+        self.assertEqual(got["own"], [])
+        self.assertLessEqual(JUDGED, set(got["values"]))
+        self.assertEqual(got["violations"], [], "\n".join(got["violations"][:20]))
 
 
 # ---------------------------------------------------------------- bf16 KDA state

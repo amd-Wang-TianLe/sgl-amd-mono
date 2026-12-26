@@ -42,8 +42,6 @@ COMPILES = {
     "xred": {},
     "wave_sum": {},
     "fp8_pack4": {"v_cvt_pk_fp8_f32": 2},
-    "fnuz_saturate": {"v_cvt_pk_fp8_f32": 2},
-    "clamp_fp8": {"v_cvt_pk_fp8_f32": 2},
     "fp8_roundtrip": {"v_cvt_pk_fp8_f32": 1, "v_cvt_pk_f32_fp8": 1},
     "fp8_to_bf16x8": {"v_cvt_pk_f32_fp8": 4, "v_perm_b32": 4},
     "fp8_words_to_bf16": {"v_cvt_f32_fp8": 8},
@@ -64,6 +62,8 @@ REFUSED = {
     "mfma_scaled": "scaled MFMA",
     "mxfp4_to_bf16x8": "FP4 conversion",
     "fp4x2": "FP4 conversion",
+    # E4M3's range, which FNUZ's is not
+    "clamp_fp8": "E4M3 clamp",
     # the swap, and the two scans that take it across lane rows
     "permlane_swap": "lane swap",
     "wave_incl_scan": "lane swap",
@@ -138,7 +138,7 @@ def test_helper_compiles_for_gfx942_with_a_clean_log(built, name):
     verdict, log, isa = built[name]
     assert verdict == "ok" and isa is not None, log[-3000:]
     assert not llvm_complaints(log), llvm_complaints(log)[:4]
-    assert 'amdgcn_target "amdgcn-amd-amdhsa-unknown-gfx942"' in isa
+    assert re.search(r'\.amdgcn_target "[^"\n]*-amd-amdhsa-unknown-gfx942"', isa)
     made_of = {m: _count(isa, m) for m in COMPILES[name]}
     assert made_of == COMPILES[name]
     if name in LANE_ROWS:
@@ -188,19 +188,15 @@ def test_what_llvm_cannot_build_is_refused(name, tmp_path):
         assert said, seen
 
 
-@pytest.mark.parametrize(
-    "arch,fp8_max", [("gfx942", 224.0), ("gfx950", 448.0), ("gfx1250", 448.0)]
-)
-def test_the_quantization_maximum_is_the_targets(arch, fp8_max, tmp_path):
-    code = "from sgl_amd_mono.common import mx; print('FP8_MAX', mx.FP8_MAX)"
-    env = _env(arch, tmp_path)
-    env["SGLANG_AMD_MONO_BLOCKS"] = "256"  # gfx1250 sizes its grid from a device
-    run = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert f"FP8_MAX {fp8_max}" in run.stdout.splitlines(), run.stderr[-3000:]
+def test_fnuz_max_is_the_value_of_fnuzs_largest_byte():
+    # what gfx942's activation scales divide by: torch's own cast of the byte (on the
+    # CPU), and the name the GLM-5.3-Flash layer check reads the same number by
+    import torch
+
+    from sgl_amd_mono.common import ops
+    from sgl_amd_mono.glm53_flash.gfx942 import config
+
+    values = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fnuz).float()
+    assert float(values[~torch.isnan(values)].max()) == ops.FNUZ_MAX
+    assert float(values[0x7F]) == ops.FNUZ_MAX
+    assert config.ACT_MAX == ops.FNUZ_MAX

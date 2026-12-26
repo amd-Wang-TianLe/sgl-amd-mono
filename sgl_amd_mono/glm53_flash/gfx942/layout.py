@@ -15,6 +15,8 @@ the kind."""
 
 import struct
 
+from sgl_amd_mono.common.arch import LDS_BYTES_BY_ISA
+
 from .config import (
     ACT_BLOCK,
     HC_MULT,
@@ -36,9 +38,10 @@ from .tiles import (
     WAVES,
 )
 
-# gfx942: a workgroup's LDS. LLVM only prints when a kernel's static LDS is past it
-# and still writes the code, so the builder asserts it (``lds_plan``).
-LDS_BYTES = 64 * 1024
+# gfx942: a workgroup's LDS, this ISA's whatever the process's target. LLVM only prints
+# when a kernel's static LDS is past it and still writes the code, so the builder
+# asserts it (``lds_plan``).
+LDS_BYTES = LDS_BYTES_BY_ISA["gfx942"]
 LDS_WORDS = LDS_BYTES // 4
 # The vector registers a wave of this launch may use, accumulators included: a
 # workgroup is 8 waves on a compute unit's 4 SIMDs, two waves a SIMD, and a SIMD's

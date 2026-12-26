@@ -16,10 +16,11 @@ SGLang's verify scratch (a row a request). SGLang's own verify step also rolls i
 draft tokens into the committed conv state, which its commit after the step writes
 again from the scratch; a launch leaves the committed state alone. So the committed
 state is put back after the normal layer, the launch reads it as that layer found
-it, and the launch is held to leaving it as it was, to the bit. The values are
-logged and not judged (the bounds are gfx950's), with a second line a layer of each
-row's distances and each stream's. Besides the distances, the share of values that
-differ as bf16 (``bf16_diff``) of the written streams. The layer's FFN output after
+it, and the launch is held to leaving it as it was, to the bit (``committed``). The
+values are judged as a decode step's are, the scratch rows and the committed state
+against bounds of their own, and a second line a layer gives each row's distances
+and each stream's. Besides the distances, the share of values that differ as bf16
+(``bf16_diff``) of the written streams. The layer's FFN output after
 the ranks' sum is not compared: SGLang's layer hands it to its own write-back with
 no module in between, and the check reads a layer only through what its modules
 are called with and return. Two values of a verify step's layer say where its FFN
@@ -33,10 +34,11 @@ launch's to the bit, so ``route`` cannot tell a launch that routes by another ru
 from one that routes other rows. A third value does: ``route_same_input``, the
 launch's experts against what SGLang's own gate and top-k give for the LAUNCH's FFN
 input rows (the layer's MoE called a second time, routing only: ``gate_and_topk``),
-which is 0 rows for a launch that routes as SGLang does. With both comes the
-distance between the 8th and the 9th key of a row (``gap89``): a row routed
-elsewhere with a wide gap is a rule that differs, one with a narrow gap an input
-that does."""
+which is 0 rows for a launch that routes as SGLang does; the most of that router's
+8 experts a row of the step leaves out is judged (``route_same_input_missed``, which
+must be 0). With both comes the distance between the 8th and the 9th key of a row
+(``gap89``): a row routed elsewhere with a wide gap is a rule that differs, one with
+a narrow gap an input that does."""
 
 from __future__ import annotations
 
@@ -507,7 +509,9 @@ def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
 
 # the outputs each kind's check reports (``<kind>.<output>.<metric>``); a verify
 # step's KDA state: the verify scratch (``inter_rec``, ``inter_conv``) and how far
-# the launch moved the committed state (``committed``, which must be 0)
+# the launch moved the committed state (``committed``, which must be 0); of a MoE's
+# routing of the launch's own FFN input rows, the most of SGLang's 8 experts a row
+# leaves out (``route_same_input_missed``, which must be 0)
 REPORTED = {
     "kda": (
         "streams",
@@ -519,6 +523,7 @@ REPORTED = {
         "mlp_in",
         "route",
         "route_same_input",
+        "route_same_input_missed",
     ),
     "dense": (
         "streams",
@@ -539,6 +544,7 @@ REPORTED = {
         "mlp_in",
         "route",
         "route_same_input",
+        "route_same_input_missed",
     ),
     "head": ("logits", "logits_vs_fp32"),
 }
@@ -560,9 +566,6 @@ def _report(what: str, values: dict) -> None:
         what,
         " ".join(f"{k}={v:.6g}" for k, v in values.items()),
     )
-    if not isa_module("admission").CHECK_JUDGED:
-        # the bounds are gfx950's: gfx942's values are reported, not judged
-        return
     for name, bound in NUMERICS.bounds.items():
         v = values.get(name)
         if v is None:
@@ -691,6 +694,9 @@ def compare(
         again = None if fed is None else _route_again(L, fed, ref)
         if again is not None:
             outputs["route_same_input"], rows = _route(mine, again[:2])
+            # the most of that router's 8 experts a row of the step leaves out
+            missed = max(rows["route.missed"])
+            outputs["route_same_input_missed"] = {"max_abs": float(missed)}
             for name, values in rows.items():
                 more[name.replace("route.", "route_same_input.", 1)] = values
             if again[2] is not None:

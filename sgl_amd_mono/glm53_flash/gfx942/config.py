@@ -42,7 +42,8 @@ FP8_MAX = 224.0
 ACT_BLOCK = 128
 # SGLang's FP8 activation quantization on gfx942 (AITER's per_1x128, its continuous
 # f32 scale): a block's scale is its largest magnitude, at least ACT_FLOOR, times
-# f32(1 / ACT_MAX); ACT_MAX is FNUZ's largest value
+# f32(1 / ACT_MAX). ACT_MAX is FNUZ's largest value: the kernel reads it as
+# ``common.ops.FNUZ_MAX``, the layer check by this name
 ACT_MAX = 240.0
 ACT_FLOOR = 1e-10
 # a divisor above DIV_BIG has a reciprocal below the smallest normal f32, which the

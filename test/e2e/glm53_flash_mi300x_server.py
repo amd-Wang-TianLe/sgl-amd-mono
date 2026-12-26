@@ -8,7 +8,9 @@ This is SemiAnalysis InferenceX's MI300X deployment of the model (its recipe
 ``glm5.3flash/sglang/mi300x-fp8/agentx``), argument for argument and variable for
 variable, except what names its cluster: the tokenizer path and revision, and
 ``HF_HUB_OFFLINE``, ``TRANSFORMERS_OFFLINE`` and ``PYTHONNOUSERSITE`` (its nodes are
-offline; the test launcher also retries a failed offline start online).
+offline; the test launcher also retries a failed offline start online); and except
+``SGLANG_OPT_FUSE_MHC_POST_PRE=0``, a switch SGLang has retired: SGLang picks the
+mHC path by the GPU, and on gfx942 that is the unfused one whatever the switch said.
 
 SGLang's cookbook gives the same deployment (GLM-5.3-Flash, "MI300X and MI325X
 deployment measured with SemiAnalysis InferenceX", TP4, EP4). Where its command
@@ -23,6 +25,7 @@ differs from the one here:
 - it writes ``--ep-size 4`` for ``--expert-parallel-size 4`` (one argument);
 - it sets ``SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK=1`` (SGLang's default) and does
   not set ``SGLANG_GLM_NEXTN_MOE_PTPC=0`` and ``SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE=0``;
+- it still sets ``SGLANG_OPT_FUSE_MHC_POST_PRE=0``, which SGLang has retired;
 - its command is the one for 8 concurrent requests (``--max-running-requests 16
   --cuda-graph-max-bs-decode 16``); InferenceX's has one such pair a concurrency
   (``running``).
@@ -40,8 +43,6 @@ ENV = {
     "AITER_ONLINE_TUNE": "0",
     # the image's default quantizes the all-reduce to INT8
     "ROCM_QUICK_REDUCE_QUANTIZATION": "NONE",
-    # gfx942's HIP cannot compile the fused TileLang mHC operation
-    "SGLANG_OPT_FUSE_MHC_POST_PRE": "0",
     "SGLANG_OPT_FUSED_KDA_VERIFY": "1",
     # gfx942 takes the portable top-k, not the CUDA-header JIT kernels
     "SGLANG_DSA_FUSE_TOPK": "0",
