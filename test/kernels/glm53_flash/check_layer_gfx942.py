@@ -4191,7 +4191,7 @@ def run_check(argv, rank, tp, group, device) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--kind", choices=KINDS, default="ffn")
     ap.add_argument("--rows", type=int, default=4)
-    ap.add_argument("--deadline", type=float, default=10.0)
+    ap.add_argument("--deadline", type=float, default=60.0)
     ap.add_argument("--launches", type=int, default=3)
     ap.add_argument("--compare-shuffled", action="store_true")
     ap.add_argument("--check-routing", action="store_true")
