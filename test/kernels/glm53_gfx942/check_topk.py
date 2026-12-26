@@ -261,7 +261,7 @@ def run(args, model, name: str, digests: dict, group, tp: int) -> list:
                     d[f"list.r{s}"] = cl._digest(picked)
                     continue
                 slots = row_slots(st, s)
-                row_bits = bits[s, : len(slots)].clone()
+                row_bits = bits[scored.index(s), : len(slots)].clone()
                 ref = reference_scores(rt, model, i, s, W, slots)
                 res = check_row(row_bits, ref, picked, slots)
                 res["controls"] = controls(row_bits, ref, picked, slots)

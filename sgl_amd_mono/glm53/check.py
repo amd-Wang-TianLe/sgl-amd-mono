@@ -137,8 +137,11 @@ def poison_new_index_scales(pages: torch.Tensor, slots: torch.Tensor) -> None:
 def launch_scores(runtime, rows: int) -> torch.Tensor:
     """The launch's index scores as f32 bits, int32 [rows, index_max_seq]: the value
     words of the (value, tag) pairs in the runtime's scratch. A launch that splits
-    its rows among the ranks leaves this rank's rows there (``scored_rows``)."""
+    its rows among the ranks keeps this rank's rows there, in their order
+    (``scored_rows``): [the rows a rank has at the most, index_max_seq]."""
     n = runtime.key.index_max_seq
+    if split_scores(runtime):
+        rows = isa("layout").index_rank_rows(runtime.key.rows, runtime.key.tp)
     at = runtime.sc["index_scores"]
     pairs = runtime.scratch[at : at + rows * n * 8].view(torch.int32)
     return pairs.view(rows, n, 2)[..., 0]
@@ -184,16 +187,17 @@ def _radix_keys(bits: torch.Tensor) -> torch.Tensor:
 def _exact_topk_outputs(step, scores: torch.Tensor, S: int, rows=None) -> dict:
     """Per row past TOPK keys, how many keys of the exact top-k of the launch's own
     scores (score descending, then position) its selection (``step.topk``) misses.
-    ``rows``: the rows ``scores`` holds (``scored_rows``; default: every row)."""
+    ``rows``: the rows ``scores`` holds, in its order (``scored_rows``; default:
+    every row)."""
     TOPK = isa("runner").TOPK
     bounds = step.indptr[: S + 1].tolist()
     picked = step.topk.tolist()
     missed = 0
-    for s in range(S) if rows is None else rows:
+    for at, s in enumerate(range(S) if rows is None else rows):
         n = int(step.positions[s]) + 1
         if n <= TOPK:
             continue
-        keys = _radix_keys(scores[s, :n])
+        keys = _radix_keys(scores[at, :n])
         pos = torch.sort(keys, descending=True, stable=True).indices[:TOPK]
         pages = step.page_table[int(step.req_ids[s]), pos // PAGE_TOKENS].long()
         want = set((pages * PAGE_TOKENS + pos % PAGE_TOKENS).tolist())
@@ -210,7 +214,7 @@ def _own_outputs(
     scored through the cache, where ``reference`` left their scales POISON_SCALE: the
     scores of POISONED's magnitude among them (``scores``: ``launch_scores``),
     whether the row selects the key or not. The most of a row, of the rows ``scores``
-    holds (``rows``: ``scored_rows``; default: every row)."""
+    holds, in its order (``rows``: ``scored_rows``; default: every row)."""
     live = (slots[:S] != 0).nonzero().flatten()
     positions = step.positions[:S][live].long()
     written = slots[:S][live].long()
@@ -222,7 +226,8 @@ def _own_outputs(
         pos = positions[mine]
         pages = step.page_table[int(step.req_ids[s]), pos // PAGE_TOKENS].long()
         own = pos[pages * PAGE_TOKENS + pos % PAGE_TOKENS == written[mine]]
-        value = scores[s, own].view(torch.float32)
+        at = s if rows is None else rows.index(s)
+        value = scores[at, own].view(torch.float32)
         most = max(most, int((value.abs() >= POISONED).sum()))
     return {"topk_own": {"max_abs": float(most)}}
 

@@ -776,11 +776,11 @@ def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
             bits = check.launch_scores(rt, W)
             # the rows whose scores this rank holds: its own of a launch that splits
             # its rows among the ranks
-            for s in check.scored_rows(rt, W):
+            for at, s in enumerate(check.scored_rows(rt, W)):
                 p = positions[s]
                 if p is None or p < TOPK:
                     continue
-                row = bits[s, : p + 1].clone()
+                row = bits[at, : p + 1].clone()
                 keys = check._radix_keys(row)
                 kth = torch.sort(keys, descending=True).values[TOPK - 1]
                 narrow = _select_list(row, select_room(rows))

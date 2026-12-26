@@ -829,7 +829,18 @@ def _check_split_scores():
     def rt(rows, rank, tp=8):
         return SimpleNamespace(key=SimpleNamespace(rows=rows, tp=tp), rank=rank)
 
+    # the scores a rank's scratch holds: (value, tag) pairs of 3 keys a row
+    def held(rows, rank):
+        key = SimpleNamespace(rows=rows, tp=8, index_max_seq=3)
+        pairs = torch.arange(2 * 3 * 16, dtype=torch.int32).view(torch.uint8)
+        runtime = SimpleNamespace(key=key, rank=rank, sc={"index_scores": 0})
+        runtime.scratch = pairs
+        return check.launch_scores(runtime, rows).tolist()
+
     return {
+        # a 12-row launch keeps a rank's two rows, a 2-row launch both of its rows
+        "held_12": held(12, 0),
+        "held_2": held(2, 0),
         "split": {str(rows): check.split_scores(rt(rows, 0)) for rows in WIDTHS},
         "no_peers": [check.split_scores(rt(rows, 0, tp=1)) for rows in WIDTHS],
         # a step of 9 rows runs at width 12, one of 2 rows at width 2
@@ -846,6 +857,9 @@ def test_check_mode_reads_a_split_launch_s_scores_on_each_row_s_rank(monkeypatch
     # every row of the step on one rank: row s on rank s % 8
     assert r["rows_12"] == [[0, 8], [1], [2], [3], [4], [5], [6], [7]]
     assert r["rows_2"] == [[0, 1]] * 8
+    # and its scratch holds the scores of its own rows, in their order: the values of
+    # the (value, tag) pairs, 3 keys a row here
+    assert r["held_12"] == r["held_2"] == [[0, 2, 4], [6, 8, 10]]
     if glm53.ISA == "gfx950":
         # gfx950's launches score every row on every rank
         rt = SimpleNamespace(key=SimpleNamespace(rows=8, tp=8), rank=3)
@@ -957,3 +971,55 @@ def test_check_mode_counts_a_split_launch_s_scores_over_the_ranks(monkeypatch):
     assert r["whole_0"]["seen"] == [["exact", None], ["own", None]]
     assert r["whole_0"]["reduced"] == [] and len(r["whole_0"]["logged"]) == 1
     assert r["whole_3"] == {"seen": [], "reduced": [], "logged": []}
+
+
+def test_check_mode_counts_a_split_launch_s_rows_at_their_places_in_its_scores():
+    """The scores of a launch that splits its rows hold a rank's rows in their order:
+    of a 9-row step at width 12 and TP8, rank 0's rows 0 and 8 and rank 3's row 3.
+    The counts read each row at its place there, not at its number."""
+    page = check.PAGE_TOKENS
+    step = SimpleNamespace(
+        # rows 0-3 and 4-7 are the verify rows of a request each, row 8 a third's;
+        # a request's keys sit on its one page, and a row selects 4 keys here
+        req_ids=torch.tensor([0, 0, 0, 0, 1, 1, 1, 1, 2]),
+        positions=torch.tensor([10, 11, 12, 13, 20, 21, 22, 23, 30]),
+        page_table=torch.tensor([[5], [6], [7]]),
+        indptr=torch.arange(0, 40, 4),
+    )
+    slots = step.page_table[step.req_ids, 0] * page + step.positions
+
+    def picked(rows):
+        # the launch's selection: these positions' slots of each of the rows
+        topk = torch.zeros(36, dtype=torch.int64)
+        for s, positions in rows.items():
+            first = int(step.page_table[int(step.req_ids[s]), 0]) * page
+            topk[4 * s : 4 * s + 4] = first + torch.tensor(positions)
+        return topk
+
+    def bits(*rows):
+        return torch.stack(rows).view(torch.int32)
+
+    up, down = torch.arange(1.0, 33.0), -torch.arange(1.0, 33.0)
+    with mock.patch.object(check, "isa", lambda name: SimpleNamespace(TOPK=4)):
+        # rank 0: row 0's best keys are its last and all selected; row 8's are its
+        # first, one of them not selected, and its own key (position 30) scored on a
+        # poisoned scale
+        row_8 = down.clone()
+        row_8[30] = -1e30
+        scores = bits(up, row_8)
+        step.topk = picked({0: [10, 9, 8, 7], 8: [0, 1, 2, 9]})
+        exact = check._exact_topk_outputs(step, scores, 9, [0, 8])
+        own = check._own_outputs(step, slots, scores, 9, [0, 8])
+        assert exact == {"topk_exact": {"max_abs": 1.0}}
+        assert own == {"topk_own": {"max_abs": 1.0}}
+        # rank 3: row 3 is the first row of its scores; two of its best keys are not
+        # selected, and two of its request's four keys (positions 10 to 13) scored on
+        # a poisoned scale
+        row_3 = down.clone()
+        row_3[11] = row_3[13] = -1e30
+        scores = bits(row_3, torch.zeros(32))
+        step.topk = picked({3: [0, 1, 6, 7]})
+        exact = check._exact_topk_outputs(step, scores, 9, [3])
+        own = check._own_outputs(step, slots, scores, 9, [3])
+        assert exact == {"topk_exact": {"max_abs": 2.0}}
+        assert own == {"topk_own": {"max_abs": 2.0}}
