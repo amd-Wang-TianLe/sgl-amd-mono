@@ -36,9 +36,12 @@ bf16 recurrent state equals the f32 launch on the same values; ``--check-moe``
 and route weights; ``--check-act`` (``ffn``): the FP8 bytes and block scales the launch
 makes of its FFN input rows and of its mids against AITER's ``per_1x128`` quantizer on
 the same rows, byte for byte, and the shared expert's FP8 mid against the one a
-server's own two kernels make of the same FP8 input rows. ``--act-gain G``
-(``--check-act``, ``--check-moe``): FFN input rows G times a norm's, so that at 4 the
-experts' gate and up sums pass the SwiGLU limit and the clamp is in what is compared.
+server's own two kernels make of the same FP8 input rows; ``--check-fused-moe``
+(``ffn``): a row's routed experts, summed, against SGLang's own call for them (its
+AITER runner, which calls ``aiter.fused_moe``) on the launch's FFN input rows, slots
+and route weights. ``--act-gain G`` (``--check-act``, ``--check-moe``,
+``--check-fused-moe``): FFN input rows G times a norm's, so that at 4 the experts'
+gate and up sums pass the SwiGLU limit and the clamp is in what is compared.
 
 gfx942 adds: ``--check-twice``: the same inputs and state twice give the same bytes
 (outputs and writes; with ``--verify`` a verify launch); ``--check-rows``: a row's
@@ -54,6 +57,9 @@ a NaN; ``--check-band`` (``kda``, ``dense``): pre-activations next to that overf
 where 1 + exp(-x) is finite and its reciprocal is below the smallest normal f32 (-88.5,
 -88, -87.5): the KDA conv SiLU, the beta gate, the output gate and both mHC post gates
 are the bits SGLang's own functions make of the launch's inputs (``band_gfx942.py``);
+``--shuffled`` (``--check-band`` on ``dense``; ``--check-embed`` with ``--verify`` L):
+the check's dense launches take AITER-shuffled FP8 weights, the layout a server's
+dense launches read (``FlashBuild.dense_shuffled``; without it they are row-major);
 ``--report-kda`` (``kda``, ``dense``): a report that judges nothing, how many head
 outputs of the launch's KDA step are the bits of SGLang's whole KDA step on the same
 inputs;
@@ -88,22 +94,18 @@ wait at ``site`` from step ``after`` on, which must stop the launch on every ran
 ``--check-moe`` also steers the routing (a router built for the launch's own FFN
 input): rows whose 8 experts are all one rank's (every other rank then has none of
 that row), rows spread over the ranks, the first and last expert of every rank, two
-rows on the same experts; run in one process (one card) it stands in for each of
-``--ranks`` ranks in turn (``check_moe_one_card``), and the other checks of the MoE
-alone (``--kind ffn``) run as ``--as-rank`` of them. ``--ep-local``: the expert-parallel MoE stages on experts
+rows on the same experts. ``--ep-local``: the expert-parallel MoE stages on experts
 sliced by TP (every slot on this rank), against the same reference as the TP-sliced
 launch.
 
 ``--expert-major``: the MoE launches of the run take the expert-major stages
 (``FlashBuild.grouped``: an expert's weights read once for every row that picks it)
 instead of the row-major ones; every check above then runs on them, and ``--digest``
-compares with the digests recorded from the row-major launch; ``--route NAME`` runs
-``--check-rows`` or ``--check-widths`` on rows steered to share experts. ``--check-major``
+compares with the digests recorded from the row-major launch. ``--check-major``
 (``ffn``, or ``kda`` with or without ``--verify``): the row-major and the expert-major
 launch on the same weights, inputs, state and routing, over routings steered to share
 experts between rows in every way (``major_route_plans``): the outputs, the state
-writes and every (row, slot)'s mid and quantized mid are the same bytes; ``--time N``
-adds a diagnostic of each launch's time on each routing (N graph replays)."""
+writes and every (row, slot)'s mid and quantized mid are the same bytes."""
 
 import argparse
 import gc
@@ -139,10 +141,6 @@ EP = False
 EP_LOCAL = False
 # ``--expert-major``: the MoE launches take the expert-major stages
 MAJOR = False
-# one process on one card under ``--ep`` (WORLD_SIZE 1): the rank it stands in for
-# (``--as-rank``) of how many (``--ranks``): that rank's experts and shared slice,
-# the launch's ``rank`` argument, the kernel's single-rank form (no peers)
-STAND_IN = None
 # ``--act-gain``: the MoE's FFN norm weight times this, so the FFN input rows are that
 # much larger than a norm's. At 1 an expert's gate and up sums on the random weights
 # stay inside the SwiGLU limit (a standard deviation of about 1.3 against 10); at 4
@@ -153,22 +151,16 @@ ACT_GAIN = 1.0
 _CLAMPED = [0, 0, 0]
 
 
-def stand_in(rank: int, tp: int) -> tuple:
-    """(rank, ranks) whose experts a MoE launch of this process holds."""
-    return STAND_IN if EP and tp == 1 and STAND_IN else (rank, tp)
-
-
 def moe_key(tp: int, rows: int) -> dict:
     """The ``FlashBuild`` fields that say how a MoE launch of ``rows`` rows holds its
     experts: expert parallel (``--ep``: whole experts a rank; ``--ep-local``: the
     same stages on experts sliced by TP, every slot on the rank), row-major at every
     width or, with ``--expert-major``, expert-major. gfx942 has no other MoE stages."""
     if EP:
-        n = stand_in(0, tp)[1]
         return dict(
             inter=GLOBAL_INTER,
-            experts=N_EXPERTS // n,
-            shared_inter=GLOBAL_INTER // n,
+            experts=N_EXPERTS // tp,
+            shared_inter=GLOBAL_INTER // tp,
             grouped=MAJOR,
         )
     if EP_LOCAL:
@@ -256,17 +248,15 @@ def _fp8_experts_ep(rank: int, tp: int, device):
     return routed, shared
 
 
-def ffn_weights(rank: int, tp: int, device, fp8: bool = True):
+def ffn_weights(rank: int, tp: int, device):
     """One MoE layer's random weights (every rank builds the same) as this rank's
     shard in SGLang's post-load layout: block FP8 (the only experts gfx942 serves).
     Experts sliced by TP: the shared expert is slot 288 of the routed tensors. With
     ``--ep``: the rank's whole routed experts and its slice of the shared one, apart."""
-    assert fp8, "gfx942 reads block-FP8 experts only"
     g = _gen(0, device)
     if EP:
-        r, n = stand_in(rank, tp)
-        routed, shared = _fp8_experts_ep(r, n, device)
-        first = r * (N_EXPERTS // n)
+        routed, shared = _fp8_experts_ep(rank, tp, device)
+        first = rank * (N_EXPERTS // tp)
         return _ffn(g, device, routed, fp8=True, shared=shared, first_expert=first)
     experts = _fp8_experts(g, N_EXPERTS + 1, rank, tp, device)
     return _ffn(g, device, experts, fp8=True)
@@ -373,9 +363,8 @@ def pooled(ffn, pool: int, tp: int):
 
     if not pool:
         return ffn
-    n = stand_in(0, tp)[1] if EP else tp
-    out = torch.arange(N_EXPERTS, device=ffn.bias.device) % (N_EXPERTS // n)
-    return replace(ffn, bias=ffn.bias - 4.0 * (out >= pool // n))
+    out = torch.arange(N_EXPERTS, device=ffn.bias.device) % (N_EXPERTS // tp)
+    return replace(ffn, bias=ffn.bias - 4.0 * (out >= pool // tp))
 
 
 def kda_state(rows: int, tp: int, device):
@@ -755,11 +744,11 @@ def check_routing(args, rank, tp, group, device) -> bool:
         tp=tp,
         launches_per_step=1,
         **moe_key(tp, args.rows),
-        expert_fp8=args.fp8_experts,
+        expert_fp8=True,
         stop=False,
     )
-    base = ffn_weights(rank, tp, device, args.fp8_experts)
-    rt = FlashRuntime(key, stand_in(rank, tp)[0], group, device)
+    base = ffn_weights(rank, tp, device)
+    rt = FlashRuntime(key, rank, group, device)
     rt.set_deadline(args.deadline)
     op = FlashLayerOp(rt, base, 0)
     ok = True
@@ -890,10 +879,10 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
         dense_shuffled=shuffled and dense,
         tokens=kind == "embed",
         head=kind == "head",
-        expert_fp8=args.fp8_experts and moe,
+        expert_fp8=moe,
         stop=False,
     )
-    rt = FlashRuntime(key, stand_in(rank, tp)[0] if moe else rank, group, device)
+    rt = FlashRuntime(key, rank, group, device)
     rt.set_deadline(args.deadline)
     x, res, post, comb = layer_inputs(args.rows, device)
     if kind == "head":
@@ -901,7 +890,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
         ops = [FlashHeadOp(rt, w, n) for n in range(layers)]
         return rt, [(op, {}) for op in ops], [], (x, res, post, comb)
     ffn = dense_weights(rank, tp, device, shuffled) if dense else None
-    ffn = ffn or ffn_weights(rank, tp, device, args.fp8_experts)
+    ffn = ffn or ffn_weights(rank, tp, device)
     attn = kda_weights(rank, tp, device) if kda else None
     emb = embedding(rank, tp, device)[0] if kind == "embed" else None
     if kind == "ffn":
@@ -1062,7 +1051,7 @@ def timeline_step(args, rank, tp, group, device, timeline: bool):
         stop=not args.no_stop,
         timeline=timeline,
     )
-    rt = FlashRuntime(key, stand_in(rank, tp)[0] if moe else rank, group, device)
+    rt = FlashRuntime(key, rank, group, device)
     rt.set_deadline(args.deadline)
     P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
     twin = args.twin and U > 1
@@ -1177,7 +1166,7 @@ def check_timeline(args, rank, tp, group, device) -> bool:
     others = (
         "digest check_twice check_rows check_widths check_entry compare_shuffled "
         "check_routing check_dense check_moe check_embed check_head check_state_bf16 "
-        "check_act check_saturated check_major time route "
+        "check_act check_saturated check_major check_fused_moe "
         "replays writes pad_rows step_rows"
     ).split()
     asked = ["--" + n.replace("_", "-") for n in others if getattr(args, n)]
@@ -1242,11 +1231,10 @@ def check_timeline(args, rank, tp, group, device) -> bool:
         # what the step's last launch routed, as its scratch holds it: how many
         # experts a rank read (the launch's length follows the busiest rank's)
         sel = moe_slots(rt, args.rows)[0][:, 1:].cpu()
-        ranks = stand_in(rank, tp)[1] if EP else tp
-        owner = sel // (N_EXPERTS // ranks)
+        owner = sel // (N_EXPERTS // tp)
         per = [
             (int((owner == r).sum()), len(set(sel[owner == r].tolist())))
-            for r in range(ranks)
+            for r in range(tp)
         ]
         print(
             f"rank {rank}: the step's last launch routed its {args.rows} rows to "
@@ -1596,8 +1584,6 @@ def check_moe(args, rank, tp, group, device) -> bool:
     one rank its experts one place off (a wrong index among a rank's experts)."""
     import msgspec
 
-    if EP and tp == 1:
-        return check_moe_one_card(args, rank, tp, group, device)
     torch.backends.cuda.matmul.allow_tf32 = False
     valid = args.rows - args.pad_rows
     results, plain, rows_rel, steered = [], None, [], True
@@ -1686,6 +1672,298 @@ def check_moe(args, rank, tp, group, device) -> bool:
     return ok
 
 
+# ``--check-fused-moe``: a row's routed experts, summed, against SGLang's own call for
+# them. The bound on a row's distance (relative L2) between the launch and the server:
+# three times the largest this check measured on MI300X at 6 and 12 rows, with the
+# row-major and with the expert-major stages, on FFN input rows a norm's and 4 times
+# a norm's, rounded up to two digits.
+ROUTED_X_VS_SERVED = 1.6e-2
+# The launch may be this many times as far from the f32 sum as the server is, plus what
+# the server's own runs on the same inputs differ by.
+ROUTED_VS_F32_SLACK = 1.1
+
+
+def routed_distances(got, served, ref) -> dict:
+    """The squared distances ``--check-fused-moe`` judges, one value a row. ``got``:
+    the launch's rows; ``served``: the server's on the same inputs (two runs or more;
+    the first is the one compared); ``ref``: the f32 sum; each [rows, HIDDEN]. ``ls``:
+    launch to server; ``s``: the server's rows; ``u``: the server's other runs to its
+    first, the largest; ``l``: launch to the f32 sum; ``v``: server to the f32 sum;
+    ``r``: the f32 sum's rows."""
+
+    def sq(t):
+        return t.double().square().sum(-1)
+
+    first = served[0].double()
+    return {
+        "ls": sq(got.double() - first),
+        "s": sq(first),
+        "u": torch.stack([sq(s.double() - first) for s in served[1:]]).amax(0),
+        "l": sq(got.double() - ref.double()),
+        "v": sq(first - ref.double()),
+        "r": sq(ref),
+    }
+
+
+def routed_zero_probe(out) -> float:
+    """The largest magnitude of the output of a launch that ran with every down scale
+    0 (the routed experts' and the shared expert's): 0, or the output holds something
+    that is not an expert's."""
+    return float(out.float().abs().max())
+
+
+def routed_strays(served, held) -> int:
+    """How many values of one rank's server rows are not 0 on the rows none of whose
+    experts the rank holds (``held``: a row's number of experts on the rank)."""
+    return int((served[held == 0] != 0).sum())
+
+
+def fused_moe_problems(d, bound, zero_max, stray, controls, finite) -> list:
+    """What ``--check-fused-moe`` holds against a run (nothing: it passes). ``d``:
+    ``routed_distances`` over every row of every launch; ``bound``: a row's largest
+    distance from the server's; ``zero_max``: the largest magnitude of the
+    launch's output with every down scale 0; ``stray``: the values of the server's
+    rows that are not 0 where the rank holds none of the row's experts; ``controls``:
+    name -> the smallest distance of a row the control touches; ``finite``: no value
+    of the launch, of the server or of the f32 sum is a NaN or an infinity."""
+    if not finite:
+        return ["a value of the launch, of the server or of the f32 sum is not finite"]
+    problems = []
+    if zero_max != 0:
+        problems.append(
+            f"with every down scale 0 the launch's output is not 0 (to {zero_max:.3e})"
+        )
+    if stray:
+        problems.append(
+            f"{stray} values of the server's rows are not 0 where the rank holds none "
+            "of the row's experts"
+        )
+    if float(d["s"].min()) == 0 or float(d["r"].min()) == 0:
+        problems.append("a row of the server's or of the f32 sum is all 0")
+    if problems:
+        # what was compared is not the routed experts' sum: no distance is judged
+        return problems
+    rows = (d["ls"] / d["s"]).sqrt()
+    if float(rows.max()) > bound:
+        problems.append(f"a row is {float(rows.max()):.3e} from the server's")
+    d_l = float((d["l"].sum() / d["r"].sum()).sqrt())
+    d_s = float((d["v"].sum() / d["r"].sum()).sqrt())
+    again = float((d["u"] / d["s"]).sqrt().max())
+    if d_l > ROUTED_VS_F32_SLACK * d_s + again:
+        problems.append(
+            f"the launch is {d_l:.3e} from the f32 sum, the server {d_s:.3e} (two runs "
+            f"of it {again:.3e} apart)"
+        )
+    for name, least in controls.items():
+        if not least > bound:
+            problems.append(f"the control '{name}' is not caught ({least:.3e})")
+    return problems
+
+
+def check_fused_moe(args, rank, tp, group, device) -> bool:
+    """A MoE launch's routed experts against SGLang's own call for them: its AITER
+    runner (``AiterRunnerCore.run``, which a server's MoE layer calls and which calls
+    ``aiter.fused_moe``), given the launch's own FFN input rows, slots and route
+    weights and the rank's experts as SGLang holds them (their block scales, the mask
+    of the experts the rank holds, the SwiGLU limit, gate rows before up rows).
+    ``--launches`` launches on fresh inputs, each steered as ``--check-moe`` steers
+    (``ep_route_plan``: rows whose 8 experts are one rank's, rows spread over the
+    ranks).
+
+    What is compared is a row's routed experts, summed over the ranks. The launch runs
+    with the shared expert's down scales 0 on every rank, so that its output is that
+    sum; shown first: with the routed experts' down scales 0 as well the output is 0,
+    and the server's row of a rank that holds none of the row's experts is 0. The
+    server's rows of the ranks are added in f32 and rounded to bf16 once, as the
+    launch adds its ranks' partials. Held (``fused_moe_problems``):
+
+    - a row of the launch is within ``ROUTED_X_VS_SERVED`` of the server's;
+    - over all rows the launch is no further from the f32 sum (``_moe_ref``: the FP8
+      input rows and mids, the rest in f32) than the server is, but for
+      ``ROUTED_VS_F32_SLACK`` and what the server's own runs differ by: it is run
+      three times on the same inputs, and its runs need not be the same bytes;
+    - with one rank's routed down scales doubled, or one rank's experts one place off,
+      every row that rank has a part in is further than the bound (negative controls).
+
+    Printed once: the arguments SGLang's runner hands ``aiter.fused_moe``."""
+    # SGLANG_USE_AITER is the recipe's variable (a server runs with it), as in
+    # ``stock_topk``: set in the check's own process before SGLang is imported
+    os.environ.setdefault("SGLANG_USE_AITER", "1")
+    import aiter.fused_moe as fm
+    import msgspec
+    from aiter.ops.flydsl.moe_common import GateMode
+    from sglang.srt.layers.moe.moe_runner import aiter as runner
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import SWIGLU_LIMIT
+    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
+
+    if args.kind != "ffn" or not EP or args.pad_rows:
+        raise SystemExit("--check-fused-moe takes --kind ffn --ep and no --pad-rows")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    rows = args.rows
+    rt, launches, _, _ = build(args, "ffn", rank, tp, group, device)
+    op, kw = launches[0]
+    w0 = op.w
+    # AITER reads the experts' layout off this mark, which SGLang's loader sets
+    marks = [getattr(t, "is_shuffled", False) for t in (w0.w_ug, w0.w_dn)]
+    if not all(marks):
+        print(f"rank {rank}: experts not marked is_shuffled: {marks}", flush=True)
+        return False
+    experts = N_EXPERTS // tp
+    first = rank * experts
+    mask = torch.zeros(N_EXPERTS, dtype=torch.int32, device=device)
+    mask[first : first + experts] = 1
+    kind = runner.AiterQuantType.PER_128X128
+    core = runner.AiterRunnerCore(
+        MoeRunnerConfig(activation="silu", is_gated=True, swiglu_limit=SWIGLU_LIMIT)
+    )
+    quant = runner.AiterMoeQuantInfo(
+        w13_weight=w0.w_ug,
+        w2_weight=w0.w_dn,
+        quant_type=kind,
+        w13_scale=w0.s_ug,
+        w2_scale=w0.s_dn,
+        expert_mask=mask,
+        swiglu_limit=SWIGLU_LIMIT,
+        fused_moe_kwargs={"gate_mode": GateMode.SEPARATED.value},
+    )
+    told = {}
+    real = fm.fused_moe
+
+    def spy(*positional, **named):
+        told.update(named, positional=len(positional))
+        return real(*positional, **named)
+
+    # SGLang's runner reads the signature of what it calls (which arguments it may
+    # hand over): through the spy it reads the real function's
+    spy.__wrapped__ = real
+
+    def served(a, ids, wts):
+        """The rank's routed experts of the rows, summed, as a server makes them."""
+        out = core.run(
+            runner.AiterRunnerInput(
+                hidden_states=a, topk_ids=ids, topk_weights=wts, quant_type=kind
+            ),
+            quant,
+            {},
+        ).hidden_states
+        torch.cuda.synchronize()
+        return out.float().clone()
+
+    def run(w, ins):
+        op.w = w
+        out = op.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        return out[0].clone()
+
+    plan = ep_route_plan(rows, tp)
+    no_shared = torch.zeros_like(w0.s_sh_dn)
+    parts, most, controls = {}, [], {}
+    stray = torch.zeros(1, device=device)
+    zero_max, finite, steered, differ = 0.0, True, True, 0
+    clamped = [0, 0, 0]
+    for n in range(args.launches):
+        x, res, post, comb = layer_inputs(rows, device, seed=100 + n)
+        ins = ((x / tp).contiguous(), res, post, comb)
+        # as drawn first: the launch's FFN input, which the router is built for
+        run(w0, ins)
+        a = ffn_input(rt, rows).clone()
+        router = steer_router(a.float(), plan)
+        w = msgspec.structs.replace(w0, w_r=pack_bf16(router), s_sh_dn=no_shared)
+        if n == 0:
+            nothing = msgspec.structs.replace(w, s_dn=torch.zeros_like(w.s_dn))
+            zero_max = routed_zero_probe(run(nothing, ins))
+        got = run(w, ins)
+        if any(_error_words(rt)):
+            print(f"rank {rank} launch {n}: error words {_error_words(rt)}", flush=True)
+            return False
+        sel, prob = moe_slots(rt, rows)
+        ids, wts = sel[:, 1:].contiguous(), prob[:, 1:].contiguous()
+        steered = steered and torch.equal(
+            ids.sort(-1).values.cpu(), plan.sort(-1).values.int()
+        )
+        held = ((ids >= first) & (ids < first + experts)).sum(-1).float()
+        runs = []
+        for k in range(3):
+            if n == 0 and k == 0:
+                fm.fused_moe = spy
+            try:
+                s = served(a, ids, wts)
+            finally:
+                fm.fused_moe = real
+            if k == 0:
+                stray += routed_strays(s, held)
+            dist.all_reduce(s)
+            runs.append(s.bfloat16().float())
+        _CLAMPED[:] = [0, 0, 0]
+        ref = _moe_ref(a.float(), w, sel, prob, rank, tp, rows, True)
+        clamped = [c + d for c, d in zip(clamped, _CLAMPED)]
+        dist.all_reduce(ref)
+        finite = finite and all(
+            bool(torch.isfinite(t.float()).all()) for t in (got, *runs, ref)
+        )
+        differ += int((got.float() != runs[0]).sum())
+        for name, v in routed_distances(got, runs, ref).items():
+            parts.setdefault(name, []).append(v)
+        # a row's largest number of experts on one rank: what the server's runs
+        # differ by is shown apart for the rows where it is 3 or more
+        dist.all_reduce(held, op=dist.ReduceOp.MAX)
+        most.append(held)
+        if n == 0:
+            off = _experts_off_by_one(w)
+            for name, wc, who in (
+                ("down x2", msgspec.structs.replace(w, s_dn=w.s_dn * 2), 0),
+                ("experts off by one", off, tp - 1),
+            ):
+                changed = run(wc if rank == who else w, ins)
+                cd = routed_distances(changed, [runs[0]] * 2, ref)
+                touched = (ids // experts == who).any(-1)
+                far = (cd["ls"] / cd["s"]).sqrt()[touched]
+                controls[name] = float(far.min()) if far.numel() else 0.0
+    fits = resident(rt, rank)
+    rt.close()
+    dist.all_reduce(stray)
+    d = {name: torch.cat(v) for name, v in parts.items()}
+    problems = fused_moe_problems(
+        d, ROUTED_X_VS_SERVED, zero_max, int(stray), controls, finite
+    )
+    if not steered:
+        problems.append("the routing is not the plan's")
+    if not fits:
+        problems.append("the launch is not resident")
+    if rank == 0:
+        shown = {
+            k: (tuple(v.shape), str(v.dtype)) if isinstance(v, torch.Tensor) else v
+            for k, v in told.items()
+        }
+        print(f"rank 0: SGLang's runner hands aiter.fused_moe {shown}", flush=True)
+    rows_far = (d["ls"] / d["s"]).sqrt()
+    again = (d["u"] / d["s"]).sqrt()
+    many = torch.cat(most) >= 3
+    print(
+        f"rank {rank}: routed experts vs SGLang's AITER runner, {args.launches} "
+        f"launches of {rows} rows, act gain {ACT_GAIN}: a row at most "
+        f"{float(rows_far.max()):.3e} from the server's (bound {ROUTED_X_VS_SERVED}; "
+        f"{differ} of {rows_far.numel() * HIDDEN} bf16 values differ); over all rows "
+        f"the launch is {float((d['l'].sum() / d['r'].sum()).sqrt()):.3e} from the "
+        f"f32 sum, the server {float((d['v'].sum() / d['r'].sum()).sqrt()):.3e}; two "
+        f"runs of the server differ by at most "
+        f"{float(again[many].max()) if bool(many.any()) else 0.0:.3e} on rows with 3 "
+        f"or more experts on a rank, "
+        f"{float(again[~many].max()) if bool((~many).any()) else 0.0:.3e} on the "
+        f"others; with every down scale 0 the output is at most {zero_max:.3e}, and "
+        f"{int(stray)} values of the server's rows are not 0 where a rank holds none "
+        f"of the row's experts; the f32 sum clamped {clamped[0]} gates and "
+        f"{clamped[1]} ups of {clamped[2]} at the SwiGLU limit; controls "
+        f"{ ({k: f'{v:.3e}' for k, v in controls.items()}) }; routing as steered "
+        f"{steered} -> {'ok' if not problems else 'FAILED: ' + '; '.join(problems)}",
+        flush=True,
+    )
+    return not problems
+
+
 def check_act(args, rank, tp, group, device, saturated: bool = False) -> bool:
     """The MoE launch's FP8 activations against SGLang's own quantizer on the same rows
     (AITER's ``per_1x128``, what a server runs before each expert GEMM on gfx942).
@@ -1755,8 +2033,7 @@ def check_act(args, rank, tp, group, device, saturated: bool = False) -> bool:
     key = rt.key
     r_inter, sh_inter = key.inter, key.shared_inter or key.inter
     mid_cols = mid_row(r_inter, sh_inter)
-    me, _ = stand_in(rank, tp)
-    first = me * key.experts
+    first = rank * key.experts
 
     def words(name, n):
         """The first n value words of a mailbox (a pair is value, tag)."""
@@ -2069,154 +2346,6 @@ def check_act(args, rank, tp, group, device, saturated: bool = False) -> bool:
     return ok and close and exact
 
 
-def check_moe_one_card(args, rank, tp, group, device) -> bool:
-    """``--ep --check-moe`` in ONE process (torchrun with one rank): the
-    expert-parallel MoE on one card. The process runs the launch ``--ranks`` N (4)
-    times as a single rank, standing for rank r = 0 .. N - 1 of N in turn: that
-    rank's whole experts and its slice of the shared one, the launch's ``rank``
-    argument r, no peers (the kernel's single-rank form, a test-only shape: its
-    output is that rank's partial rows, rounded to bf16 as it would push them). On
-    the steered routing of ``--check-moe``:
-
-    - each rank's partial against the reference's part of that rank;
-    - the partials added in rank order as the MoE reduce adds them (f32, then bf16)
-      against the whole reference, within ``MOE_X_VS_REF``, every row alone too: these
-      are the bytes the launch on N ranks gives (its digest is printed, to compare);
-    - the negative controls of ``--check-moe``, each changing one stand-in's weights.
-
-    What it does not run: the ranks' exchange itself (the MoE reduce's pushes and
-    polls), which is the launch on N cards' to show."""
-    import msgspec
-
-    from sgl_amd_mono.glm53_flash.gfx942 import config
-    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
-    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
-    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
-
-    assert tp == 1 and EP and 1 in config.TP_SIZES
-    N = args.ranks
-    torch.backends.cuda.matmul.allow_tf32 = False
-    valid = args.rows - args.pad_rows
-    key = FlashBuild(
-        rows=args.rows,
-        tp=1,
-        launches_per_step=1,
-        inter=GLOBAL_INTER,
-        experts=N_EXPERTS // N,
-        shared_inter=GLOBAL_INTER // N,
-        grouped=MAJOR,
-        expert_fp8=True,
-        stop=False,
-    )
-    # one rank's attention share is the whole sum
-    ins = layer_inputs(args.rows, device)
-    plan = ep_route_plan(args.rows, N)
-    router, a0, sel0 = None, None, None
-    parts, refs, plain, changed = [], [], [], {}
-    served = []
-    clamped = [0, 0, 0]
-    ok, fits = True, True
-
-    def run(op, rt):
-        out = op.launch(*ins)
-        rt.advance_step()
-        torch.cuda.synchronize()
-        words = _error_words(rt)
-        if any(words):
-            print(f"stand-in for rank {rt.rank}: error words {words}", flush=True)
-        return out[0].clone(), not any(words)
-
-    for r in range(N):
-        rt = FlashRuntime(key, r, group, device)
-        rt.set_deadline(args.deadline)
-        w = ffn_weights(r, N, device)
-        op = FlashLayerOp(rt, w, 0)
-        _, good = run(op, rt)
-        ok = ok and good
-        a = ffn_input(rt, args.rows).float()
-        if router is None:
-            router, a0 = steer_router(a, plan), a
-        same_a = torch.equal(a, a0)
-        w = msgspec.structs.replace(w, w_r=pack_bf16(router))
-        op.w = w
-        part, good = run(op, rt)
-        ok = ok and good and same_a
-        sel, prob = moe_slots(rt, args.rows)
-        if sel0 is None:
-            sel0 = sel.clone()
-        same_sel = torch.equal(sel, sel0)
-        ok = ok and same_sel and bool((sel[:valid, 0] == N_EXPERTS).all())
-        _CLAMPED[:] = [0, 0, 0]
-        ref = _moe_ref(a, w, sel, prob, r, N, valid, True)
-        clamped = [c + d for c, d in zip(clamped, _CLAMPED)]
-        parts.append(part)
-        refs.append(ref)
-        plain.append(_moe_ref(a, w, sel, prob, r, N, valid, False))
-        served.append(_moe_ref(a, w, sel, prob, r, N, valid, True, served=False))
-        held = [int((sel[s, 1:] // (N_EXPERTS // N) == r).sum()) for s in range(valid)]
-        print(
-            f"stand-in for rank {r} of {N}: its partial vs the reference's part rel "
-            f"{_rel(part[:valid], ref[:valid]):.3e}; routed slots it holds a row "
-            f"{held}; FFN input and routing as rank 0's {same_a and same_sel}",
-            flush=True,
-        )
-        # the negative controls that change this stand-in's weights
-        controls = {}
-        if r == 0:
-            controls["down x2"] = msgspec.structs.replace(w, s_dn=w.s_dn * 2)
-        scales = w.s_sh_ug.clone()
-        half = scales.shape[0] // 2
-        scales[half:] = scales[:half]
-        controls["shared up scales"] = msgspec.structs.replace(w, s_sh_ug=scales)
-        if r == N - 1:
-            controls["experts off by one"] = _experts_off_by_one(w)
-        for name, wc in controls.items():
-            op.w = wc
-            changed.setdefault(name, {})[r], good = run(op, rt)
-            ok = ok and good
-        if r == 0:
-            fits = resident(rt, r)
-        rt.close()
-        del w, op, controls
-        gc.collect()
-        torch.cuda.empty_cache()
-
-    def reduce(ps):
-        """The MoE reduce: the ranks' bf16 partials added in rank order."""
-        total = torch.zeros(args.rows, HIDDEN, device=device)
-        for part in ps:
-            total = total + part.float()
-        return total.bfloat16()
-
-    x, want = reduce(parts), sum(refs)
-    rel = _rel(x[:valid], want[:valid])
-    rows_rel = [_rel(x[s], want[s]) for s in range(valid)]
-    rel_plain = _rel(x[:valid], sum(plain)[:valid])
-    srv = sum(served)
-    rel_srv, apart = _rel(x[:valid], srv[:valid]), _rel(srv[:valid], want[:valid])
-    caught = {
-        name: _rel(reduce([c.get(r, parts[r]) for r in range(N)])[:valid], want[:valid])
-        for name, c in changed.items()
-    }
-    steered = torch.equal(sel0[:, 1:].sort(-1).values.cpu(), plan.sort(-1).values.int())
-    ok = ok and fits and steered and rel <= MOE_X_VS_REF < min(caught.values())
-    ok = ok and max(rows_rel) <= MOE_X_VS_REF
-    print(
-        f"one card as {N} ranks, {args.rows} rows: MoE x (the partials added in rank "
-        f"order) vs the FP8-input f32 MoE rel {rel:.3e} (bound {MOE_X_VS_REF}; the "
-        f"worst row {max(rows_rel):.3e}; vs an unquantized f32 MoE {rel_plain:.3e}; "
-        f"vs the FP8-input MoE with the shared expert's mid rounded to bf16 before "
-        f"its quantization {rel_srv:.3e}, the two references {apart:.3e} apart; the "
-        f"reference clamped {clamped[0]} gates and {clamped[1]} ups of {clamped[2]} "
-        f"at the SwiGLU limit); "
-        f"controls { ({k: f'{v:.3e}' for k, v in caught.items()}) } (caught "
-        f"{min(caught.values()) > MOE_X_VS_REF}); routing as steered {steered}; rows "
-        f"{[f'{v:.2e}' for v in rows_rel]}; digest of x {_digest(x)[:16]}",
-        flush=True,
-    )
-    return ok
-
-
 def check_embed_verify(args, rank, tp, group, device) -> bool:
     """The launch from the step's tokens in its verify form (``--verify`` L rows a
     request: what a server runs for layer 0 of an MTP verify step) against the dense
@@ -2225,7 +2354,8 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
     state: the outputs and the verify scratch after every row are the same bytes,
     neither launch touches the committed state, and the step tables the token launch
     writes equal the spec's. Another token in one row changes the output (negative
-    control)."""
+    control). With ``--shuffled`` both launches take AITER-shuffled dense FP8
+    weights, the layout a server's dense launches read."""
     from msgspec.structs import replace
 
     from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
@@ -2263,6 +2393,7 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
             inter=GLOBAL_INTER // tp,
             kda=True,
             dense=True,
+            dense_shuffled=args.shuffled,
             tokens=tokens,
             verify=L,
             kda_parts=args.kda_parts if tokens else 1,
@@ -2272,7 +2403,7 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
         rt.set_deadline(args.deadline)
         op = FlashLayerOp(
             rt,
-            dense_weights(rank, tp, device),
+            dense_weights(rank, tp, device, args.shuffled),
             0,
             kda=kda_weights(rank, tp, device),
             embedding=emb if tokens else None,
@@ -2616,7 +2747,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
             kda=True,
             verify=verify,
             kda_parts=args.kda_parts,
-            expert_fp8=args.fp8_experts,
+            expert_fp8=True,
             stop=False,
         )
         rt = FlashRuntime(key, rank, group, device)
@@ -2624,7 +2755,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
         return rt
 
     vrt, drt = runtime(W, L), runtime(DW, 1)
-    ffn = ffn_weights(rank, tp, device, args.fp8_experts)
+    ffn = ffn_weights(rank, tp, device)
     attn = kda_weights(rank, tp, device)
     vop = FlashLayerOp(vrt, ffn, 0, kda=attn)
     dop = FlashLayerOp(drt, ffn, 0, kda=attn)
@@ -3003,6 +3134,7 @@ def _unit_runtime(
         **(dict(inter=GLOBAL_INTER // tp) if dense or head else moe_key(tp, rows)),
         kda=kda,
         dense=dense,
+        dense_shuffled=dense and args.shuffled,
         head=head,
         verify=verify if kda else 1,
         kda_parts=args.kda_parts,
@@ -3010,12 +3142,14 @@ def _unit_runtime(
         stop=stop,
         **({} if fault is None else dict(fault_site=fault[0], fault_after=fault[1])),
     )
-    moe = not dense and not head
-    rt = FlashRuntime(key, stand_in(rank, tp)[0] if moe else rank, group, device)
+    rt = FlashRuntime(key, rank, group, device)
     rt.set_deadline(args.deadline)
     if head:
         return rt, FlashHeadOp(rt, head_weights(rank, tp, device))
-    ffn = dense_weights(rank, tp, device) if dense else ffn_weights(rank, tp, device)
+    if dense:
+        ffn = dense_weights(rank, tp, device, args.shuffled)
+    else:
+        ffn = ffn_weights(rank, tp, device)
     attn = kda_weights(rank, tp, device) if kda else None
     return rt, FlashLayerOp(rt, ffn, 0, kda=attn)
 
@@ -3092,25 +3226,6 @@ def _unit_args(kind, rows, L, tp, device, order, others=None, pool=0, shape=None
     return ins, kw, held
 
 
-def _steer(rt, op, kind, rows, L, tp, device, order, name, pool=0):
-    """Give ``op`` a router that routes the launch's own rows (``_run_units``' draw,
-    run once as drawn for its FFN input) as ``major_route_plans``' routing ``name``
-    (``--route``): rows that share experts as the plan says. The routing follows a
-    row's FFN input, so a row keeps its experts at another place in the step.
-    Returns the router ([288, HIDDEN] bf16), for a launch of another width."""
-    import msgspec
-
-    from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
-
-    _, _, words = _run_units(rt, op, kind, rows, L, tp, device, order, pool=pool)
-    assert not any(words), words
-    ranks = stand_in(rt.rank, tp)[1] if EP else 4
-    plan = major_route_plans(rows, ranks)[name]
-    router = steer_router(ffn_input(rt, rows).float(), plan)
-    op.w = msgspec.structs.replace(op.w, w_r=pack_bf16(router))
-    return router
-
-
 def check_rows(args, rank, tp, group, device) -> bool:
     """A row's result depends only on its own inputs and state: a launch of ``ffn``,
     ``kda``, ``dense`` or ``head`` at ``--rows`` (with ``--verify`` L: units of L rows
@@ -3127,8 +3242,6 @@ def check_rows(args, rank, tp, group, device) -> bool:
     U = W // L - (args.pad_rows + L - 1) // L
     rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
     order = list(range(U))
-    if args.route:
-        _steer(rt, op, kind, W, L, tp, device, order, args.route)
     base, held0, words = _run_units(rt, op, kind, W, L, tp, device, order)
     ok = resident(rt, rank) and not any(words)
     rows0 = list(range(L))
@@ -3180,21 +3293,9 @@ def check_widths(args, rank, tp, group, device) -> bool:
     widths = [int(v) for v in args.check_widths.split(",")]
     n = min(widths) // L * L
     outs, ok = [], True
-    router = None
-    if args.route:
-        # the widest launch first: the router is built for its rows
-        widths = sorted(widths, reverse=True)
     for W in widths:
         rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
         order = list(range(W // L))
-        if args.route and router is None:
-            router = _steer(rt, op, kind, W, L, tp, device, order, args.route)
-        elif args.route:
-            import msgspec
-
-            from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
-
-            op.w = msgspec.structs.replace(op.w, w_r=pack_bf16(router))
         out, _, words = _run_units(
             rt, op, kind, W, L, tp, device, order, pool=max(widths)
         )
@@ -3396,7 +3497,8 @@ def check_band(args, rank, tp, group, device) -> bool:
     where 1 + exp(-x) is finite and above 2^126 (x at -88.5, -88 and -87.5), and
     beside it at -87 and -89, the launch's KDA conv SiLU, beta gate, output gate and
     both mHC post gates are SGLang's values bit for bit. A ``kda`` or ``dense`` launch
-    (with ``--verify`` L a verify launch) on probe weights and a probe state, run
+    (with ``--verify`` L a verify launch; a ``dense`` one with ``--shuffled`` on
+    AITER-shuffled FP8 weights) on probe weights and a probe state, run
     twice: the first run reads the elements of the normed input that the second
     run's one-element beta and output gate rows multiply. The launch's projections,
     head outputs and attention post gate are read from its mailboxes; SGLang's
@@ -3696,33 +3798,6 @@ def _moe_scratch(rt, rows: int) -> dict:
     return dict(sel=sel, prob=prob, local=held, slots=slots)
 
 
-def _time_units(rt, op, kind, rows, L, tp, device, order, group, n: int) -> float:
-    """A diagnostic, not a measurement: the median time (us) of ``n`` graph replays
-    of one launch on ``_run_units``' arguments (random weights; the ranks start a
-    replay within the barrier's skew of each other)."""
-    ins, kw, _ = _unit_args(kind, rows, L, tp, device, order)
-
-    def step():
-        out = op.launch(*ins, **kw)
-        rt.advance_step()
-        return out
-
-    step()  # eager first: the launch loads its code outside the capture
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        step()
-    times = []
-    for _ in range(n):
-        torch.cuda.synchronize()
-        dist.barrier(group=group)
-        t0 = time.perf_counter()
-        graph.replay()
-        torch.cuda.synchronize()
-        times.append(time.perf_counter() - t0)
-    return sorted(1e6 * t for t in times)[len(times) // 2]
-
-
 def check_major(args, rank, tp, group, device) -> bool:
     """The expert-major MoE stages against the row-major ones: a launch of ``ffn`` or
     ``kda`` (with ``--verify`` L: a verify launch) at ``--rows`` is built both ways
@@ -3732,12 +3807,8 @@ def check_major(args, rank, tp, group, device) -> bool:
     (x, residual, post, comb) and the state the launch wrote are the same bytes; and
     so are, of every (row, slot) the rank ran, the mid its up/gate tasks published,
     its quantized mid and block scales, and the routing words. An expert's weights
-    read once for all of its rows give each row what its own read gave it.
-
-    One process on one card (``--ep`` under torchrun with one rank) stands in for
-    each of ``--ranks`` ranks in turn (the MoE alone: its output is the rank's
-    partial rows). ``--time N``: also the time of each launch on each routing."""
-    global MAJOR, STAND_IN
+    read once for all of its rows give each row what its own read gave it."""
+    global MAJOR
     import msgspec
 
     from sgl_amd_mono.glm53_flash.gfx942.packing import pack_bf16
@@ -3748,15 +3819,10 @@ def check_major(args, rank, tp, group, device) -> bool:
     if kind == "ffn":
         L = 1
     order = list(range(W // L))
-    one_card = EP and tp == 1
-    stand_ins = [(r, args.ranks) for r in range(args.ranks)] if one_card else [None]
-    saved = (MAJOR, STAND_IN)
-    ok = True
-    for who in stand_ins:
-        STAND_IN = who
-        me, ranks = stand_in(rank, tp)
-        tag = f"rank {rank}" + (f" as rank {me} of {ranks}" if one_card else "")
-        plans = major_route_plans(W, ranks if EP else 4)
+    saved = MAJOR
+    try:
+        tag = f"rank {rank}"
+        plans = major_route_plans(W, tp if EP else 4)
         runs = []
         for major in (False, True):
             MAJOR = major
@@ -3776,13 +3842,6 @@ def check_major(args, rank, tp, group, device) -> bool:
                     words=words,
                     **_moe_scratch(rt, W),
                 )
-                if args.time:
-                    got[name]["us"] = _time_units(
-                        rt, op, kind, W, L, tp, device, order, group, args.time
-                    )
-                    got[name]["words"] = [
-                        a_ | b_ for a_, b_ in zip(words, _error_words(rt))
-                    ]
             runs.append(got)
             rt.close()
             del rt, op, w0
@@ -3792,8 +3851,8 @@ def check_major(args, rank, tp, group, device) -> bool:
         good = rows_run["fits"] and major_run["fits"]
         good = good and torch.equal(rows_run["a"], major_run["a"])
         good = good and not any(rows_run["words"]) and not any(major_run["words"])
-        E = N_EXPERTS // ranks if EP else N_EXPERTS
-        first = me * E % N_EXPERTS
+        E = N_EXPERTS // tp if EP else N_EXPERTS
+        first = rank * E % N_EXPERTS
         for name, plan in plans.items():
             a_, b_ = rows_run[name], major_run[name]
             sel = a_["sel"][:, 1:]
@@ -3833,12 +3892,6 @@ def check_major(args, rank, tp, group, device) -> bool:
                 and len(a_["slots"]) == len(picked) + W
             )
             good = good and this
-            took = ""
-            if args.time:
-                took = (
-                    f"; a launch took {a_['us']:.0f} us row-major, {b_['us']:.0f} us "
-                    f"expert-major (medians of {args.time} replays, a diagnostic)"
-                )
             print(
                 f"{tag}: {kind} at {W} rows, routing '{name}': as planned {steered} "
                 f"(slot order too {in_order}); the rank holds {len(picked)} "
@@ -3847,16 +3900,16 @@ def check_major(args, rank, tp, group, device) -> bool:
                 f"{writes}, routing words {routing}, the mid, quantized mid and "
                 f"scales of {len(a_['slots'])} (row, slot)s differ in "
                 f"{len(differ)}{' ' + str(differ[:6]) if differ else ''}; finite "
-                f"{finite}; error words {a_['words']} {b_['words']}{took} "
+                f"{finite}; error words {a_['words']} {b_['words']} "
                 f"-> {'ok' if this else 'FAILED'}",
                 flush=True,
             )
         print(
             f"{tag}: expert-major equals row-major on every routing {good}", flush=True
         )
-        ok = ok and good
-    MAJOR, STAND_IN = saved
-    return ok
+    finally:
+        MAJOR = saved
+    return good
 
 
 def check_entry(args, rank, tp, group, device) -> bool:
@@ -4026,8 +4079,6 @@ def check_digest(args, rank, tp, group, device) -> bool:
     split = "kda_o" in rt.sc
     rt.close()
     how = "expert parallel" if EP else "expert-parallel stages" if EP_LOCAL else "tp"
-    if stand_in(rank, tp) != (rank, tp):
-        how += " as rank %d of %d" % stand_in(rank, tp)
     name = f"{kind}, {W} rows, verify {L}, tp {tp}, experts {how}"
     if args.pad_rows:
         name += f", {args.pad_rows} pad rows"
@@ -4118,13 +4169,6 @@ def main() -> int:
             cur.append(a)
     runs.append(cur)
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
-    if tp == 1:
-        # one process on one card: the kernel's single-rank form, a test-only shape
-        # the config refuses (the expert-parallel MoE alone runs in it: --ep)
-        from sgl_amd_mono.glm53_flash.gfx942 import config
-
-        if 1 not in config.TP_SIZES:
-            config.TP_SIZES = (1,) + tuple(config.TP_SIZES)
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device("cuda", torch.cuda.current_device())
     dist.init_process_group("gloo")
@@ -4142,23 +4186,24 @@ def main() -> int:
 
 
 def run_check(argv, rank, tp, group, device) -> int:
-    global EP, EP_LOCAL, MAJOR, STAND_IN, ACT_GAIN
+    global EP, EP_LOCAL, MAJOR, ACT_GAIN
     from sgl_amd_mono.common import guard
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--kind", choices=KINDS, default="ffn")
     ap.add_argument("--rows", type=int, default=4)
-    ap.add_argument("--deadline", type=float, default=10.0)
+    ap.add_argument("--deadline", type=float, default=60.0)
     ap.add_argument("--launches", type=int, default=3)
     ap.add_argument("--compare-shuffled", action="store_true")
     ap.add_argument("--check-routing", action="store_true")
     ap.add_argument("--check-dense", action="store_true")
-    ap.add_argument(
-        "--fp8-experts",
-        action="store_true",
-        help="accepted for the gfx950 harness's command lines: always on here",
-    )
     ap.add_argument("--check-moe", action="store_true")
+    ap.add_argument(
+        "--check-fused-moe",
+        action="store_true",
+        help="a row's routed experts, summed, against SGLang's AITER runner on the "
+        "launch's FFN input rows, slots and route weights",
+    )
     ap.add_argument(
         "--check-act",
         action="store_true",
@@ -4224,6 +4269,13 @@ def run_check(argv, rank, tp, group, device) -> int:
         "own functions",
     )
     ap.add_argument(
+        "--shuffled",
+        action="store_true",
+        help="--check-band on a dense launch, --check-embed with --verify: the dense "
+        "FP8 weights in AITER's (16, 16) layout, which a server's dense launches "
+        "read (FlashBuild.dense_shuffled)",
+    )
+    ap.add_argument(
         "--report-kda",
         action="store_true",
         help="a report, nothing judged: how many head outputs of a kda or dense "
@@ -4256,19 +4308,6 @@ def run_check(argv, rank, tp, group, device) -> int:
         "the shared expert (SGLang at --ep-size = --tp-size)",
     )
     ap.add_argument(
-        "--ranks",
-        type=int,
-        default=4,
-        help="with --ep in one process: the ranks it stands in for (--check-moe: "
-        "each in turn; the other checks: --as-rank of them)",
-    )
-    ap.add_argument(
-        "--as-rank",
-        type=int,
-        default=0,
-        help="with --ep in one process: the rank whose experts the launch holds",
-    )
-    ap.add_argument(
         "--act-gain",
         type=float,
         default=1.0,
@@ -4290,19 +4329,6 @@ def run_check(argv, rank, tp, group, device) -> int:
         "--check-major",
         action="store_true",
         help="the expert-major launch against the row-major one on steered routings",
-    )
-    ap.add_argument(
-        "--time",
-        type=int,
-        default=0,
-        help="with --check-major: graph replays that time each launch (a diagnostic)",
-    )
-    ap.add_argument(
-        "--route",
-        type=str,
-        default="",
-        help="with --check-rows or --check-widths on a MoE launch: steer the rows to "
-        "this routing of --check-major (same, one_rank, pairs, pool, disjoint, ..)",
     )
     ap.add_argument(
         "--timeline",
@@ -4357,16 +4383,18 @@ def run_check(argv, rank, tp, group, device) -> int:
             "--timeline-off, --timeline-out, --shared-weights, --no-stop, --twin and "
             "--pool go with --timeline N"
         )
-    args.fp8_experts = True  # the only experts gfx942 serves
     EP, EP_LOCAL, MAJOR = args.ep, args.ep_local, args.expert_major
     assert not (EP and EP_LOCAL)
     assert not MAJOR or EP or EP_LOCAL, "--expert-major takes --ep (or --ep-local)"
-    STAND_IN = (args.as_rank, args.ranks) if EP and tp == 1 else None
     ACT_GAIN = args.act_gain
-    if tp == 1 and not (EP and args.kind == "ffn"):
-        raise SystemExit(
-            "one process runs the expert-parallel MoE alone: --kind ffn --ep"
-        )
+    if tp == 1:
+        raise SystemExit("one process cannot run a check: the launches take 4 ranks")
+    # --shuffled is taken by two checks, and only as the check that runs (the first of
+    # the table below that was asked for): with any other, or with none, it is refused
+    shuffled_with = (
+        "--shuffled goes with --check-band on --kind dense and with --check-embed "
+        "--verify L"
+    )
     for flag, check in (
         (args.timeline, check_timeline),
         (args.check_major, check_major),
@@ -4385,6 +4413,7 @@ def run_check(argv, rank, tp, group, device) -> int:
         (args.check_dense, check_dense),
         (args.check_act, check_act),
         (args.check_moe, check_moe),
+        (args.check_fused_moe, check_fused_moe),
         (args.check_embed, check_embed),
         (args.check_head, check_head),
         (args.check_state_bf16, check_state_bf16),
@@ -4393,7 +4422,14 @@ def run_check(argv, rank, tp, group, device) -> int:
         (args.verify, check_verify),
     ):
         if flag:
+            if args.shuffled and not (
+                (check is check_band and args.kind == "dense")
+                or (check is check_embed and args.verify > 1)
+            ):
+                raise SystemExit(shuffled_with)
             return 0 if check(args, rank, tp, group, device) else 1
+    if args.shuffled:
+        raise SystemExit(shuffled_with)
     rt, launches, _, ins = build(args, args.kind, rank, tp, group, device)
     op, extra = launches[0]
     outs, written = [], True

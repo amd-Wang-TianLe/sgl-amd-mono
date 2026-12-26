@@ -282,6 +282,10 @@ def flydsl_release(version: str) -> str:
     return found.group(0) if found else version
 
 
+# FlyDSL 0.6.0 writes every launch's instructions as 0.5.5 does, and reserves the same
+STACK_BYTES["0.6.0"] = STACK_BYTES["0.5.5"]
+
+
 def taken(isa: str) -> tuple:
     """(LDS bytes, registers) a launch's assembly takes: the registers are its vector
     registers in whole groups of four, plus its accumulators."""
@@ -302,7 +306,9 @@ def assert_fits(kind: str, rows: int, result, flydsl_version: str) -> None:
         r"(?m)^.*(?:error:|LLVM ERROR|requires target feature|Cannot select).*$", out
     )
     assert not said, said[:4]
-    assert 'amdgcn_target "amdgcn-amd-amdhsa-unknown-gfx942"' in isa
+    # by the chip alone: FlyDSL 0.6.0's LLVM names the target "amdgpu9.42-...", where
+    # 0.5.5's names it "amdgcn-..."
+    assert re.search(r'\.amdgcn_target "[^"\n]*-amd-amdhsa-unknown-gfx942"', isa)
     lds, total = taken(isa)
     assert lds <= LDS_BYTES, f"{kind} at {rows} rows: {lds} bytes of LDS"
     if rows in WIDE_LDS:

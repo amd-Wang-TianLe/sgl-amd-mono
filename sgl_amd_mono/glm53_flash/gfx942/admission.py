@@ -81,10 +81,9 @@ NO_WIDE = (
     "launches verify on the verify scratch"
 )
 # the launch checks (``SGLANG_AMD_MONO_CHECK``) run on verify steps, the only steps
-# the launches serve. The spec's bounds (``spec.NUMERICS``) are gfx950's: the checks'
-# values are reported here, not judged
+# the launches serve, and judge their values against the spec's bounds
+# (``spec.NUMERICS``)
 CHECK_VERIFY = True
-CHECK_JUDGED = False
 # the launches' server args. No gfx942 launch reads the MLA cache (the sparse-attention
 # layers run SGLang's own layer), so its dtype is SGLang's to choose: --kv-cache-dtype
 # is not among them

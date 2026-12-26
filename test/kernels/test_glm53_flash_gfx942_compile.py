@@ -147,7 +147,7 @@ def test_launch_fits_gfx942(kind, rows, verify, tmp_path):
 
     said = llvm_complaints(out)
     assert not said, said[:4]
-    assert 'amdgcn_target "amdgcn-amd-amdhsa-unknown-gfx942"' in isa
+    assert re.search(r'\.amdgcn_target "[^"\n]*-amd-amdhsa-unknown-gfx942"', isa)
     lds = _field(isa, "group_segment_fixed_size")
     assert lds <= LDS_BYTES, f"{kind} at {rows} rows: {lds} bytes of LDS"
     # next_free_vgpr counts the accumulators (they follow the vector registers)

@@ -94,3 +94,36 @@ def test_a_workgroup_past_the_targets_lds_is_refused(monkeypatch, name, lds):
     a.check_lds(lds)
     with pytest.raises(ValueError, match=f"{name}: a workgroup needs {lds + 4} bytes"):
         a.check_lds(lds + 4)
+
+
+def test_the_targets_lds_is_its_isas_entry_of_the_table(monkeypatch):
+    table = {"gfx942": 65536, "gfx950": 163840, "gfx1250": 327680}
+    for name, lds in table.items():
+        a = _arch(monkeypatch, SGLANG_AMD_MONO_ARCH=name, SGLANG_AMD_MONO_BLOCKS="256")
+        assert a.LDS_BYTES_BY_ISA == table
+        assert a.LDS_BYTES == a.LDS_BYTES_BY_ISA[name] == lds
+    # the other gfx94 targets are gfx942's family
+    a = _arch(monkeypatch, SGLANG_AMD_MONO_ARCH="gfx940")
+    assert a.LDS_BYTES == a.LDS_BYTES_BY_ISA["gfx942"]
+
+
+def test_a_builder_written_for_an_isa_checks_against_that_isas_lds(monkeypatch):
+    # gfx942's 64 KB in a process whose target is gfx950: the ISA is named, in the
+    # words of the check without one
+    a = _arch(monkeypatch, SGLANG_AMD_MONO_ARCH="gfx950")
+    a.check_lds(65536, "gfx942")
+    said = "gfx942: a workgroup needs 65540 bytes of LDS, the target has 65536"
+    with pytest.raises(ValueError, match=said):
+        a.check_lds(65540, "gfx942")
+    a.check_lds(65540)  # the process's own target has 160 KB
+    with pytest.raises(KeyError):
+        a.check_lds(4, "gfx999")
+
+
+def test_the_check_without_an_isa_reads_the_modules_lds_when_called(monkeypatch):
+    # a test that sets ``arch.LDS_BYTES`` for a target is refused by that value
+    a = _arch(monkeypatch, SGLANG_AMD_MONO_ARCH="gfx950")
+    monkeypatch.setattr(a, "LDS_BYTES", 64 << 10)
+    said = "gfx950: a workgroup needs 65540 bytes of LDS, the target has 65536"
+    with pytest.raises(ValueError, match=said):
+        a.check_lds(65540)
