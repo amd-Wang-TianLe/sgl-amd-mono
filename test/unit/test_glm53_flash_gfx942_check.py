@@ -8,8 +8,8 @@ each launch SGLang's layer runs on the launch's input as the model's loop calls 
 what it wrote is put back (the verify scratch, and the committed conv state its
 verify step rolls the draft tokens into), so the launch finds the layer's caches as
 the step found them; a launch that moves the committed state is an error of its
-own. The values are logged, a line a layer and a line of its rows, and not judged:
-the bounds are gfx950's. With each distance of the streams comes the share of values
+own. The values are logged, a line a layer and a line of its rows, and judged against
+their bounds. With each distance of the streams comes the share of values
 that differ as bf16. Where a layer's FFN output parts from SGLang's is told by two
 values of a layer and of each of its rows: the launch's FFN input rows against the
 rows SGLang's MLP or MoE is called with, and, of a MoE, the experts the launch
@@ -145,14 +145,15 @@ class _SglangLayer:
 
 class _CheckedLaunch(_Launch):
     """A launch of the checked step: ``_Launch``, which as a verify launch also
-    writes the verify scratch of the step's requests, the recurrent state 1 / 64
+    writes the verify scratch of the step's requests, the recurrent state ``above``
     above SGLang's layer's; layer 0's writes the step's KDA slots. It keeps what it
     found in the layer's caches and what it returned. ``moves``: it also writes the
     committed state."""
 
-    def __init__(self, i, calls, cache, moves=False):
+    def __init__(self, i, calls, cache, moves=False, above=1 / 1024):
         super().__init__(i, calls)
         self.cache, self.moves, self.found, self.out = cache, moves, None, None
+        self.above = above
 
     def launch(self, x, residual, post, comb, **kw):
         if kw.get("step") is not None:
@@ -161,7 +162,7 @@ class _CheckedLaunch(_Launch):
         requests = int((kw["state_idx"] > 0).sum()) // 6
         self.found = self.cache.bits()
         rec, conv = _scratch(self.i, requests)
-        self.cache.intermediate_ssm[:requests] = rec * (1 + 1 / 64)
+        self.cache.intermediate_ssm[:requests] = rec * (1 + self.above)
         self.cache.intermediate_conv_window[0][:requests] = conv
         if self.moves:
             self.cache.temporal[5] += 1
@@ -169,10 +170,16 @@ class _CheckedLaunch(_Launch):
         return self.out
 
 
-def _checked_step(flash, monkeypatch, requests, off=(), moves=()):
+def _checked_step(flash, monkeypatch, requests, off=(), moves=(), far=()):
     """``_verify_step`` with the check on: every launched layer has SGLang's layer
-    (``_SglangLayer``) and a state (``_Cache``); the tail's check and the dense
-    layers' f32 MLP (collective, on the launch's scratch) are stand-ins."""
+    (``_SglangLayer``) and a state (``_Cache``); the tail's check, the launch's FFN
+    input rows and the dense layers' f32 MLP (collective, on the launch's scratch)
+    are stand-ins. As it is, every value of the step is inside its bound: a launch
+    writes the recurrent state 1 / 1024 above SGLang's, and its FFN input rows and
+    a dense layer's f32 MLP stand 1 / 128 above the rows SGLang's layer called its
+    MLP with and the launch's MLP output. ``off``: the layers whose SGLang layer
+    hands on other streams; ``moves``: those whose launch writes the committed
+    state; ``far``: those whose launch writes the recurrent state 1 / 64 above."""
     import sglang.srt.model_executor.forward_context as forward_context
     import sglang.srt.runtime_context as runtime_context
 
@@ -186,7 +193,8 @@ def _checked_step(flash, monkeypatch, requests, off=(), moves=()):
         r.caches[i] = _Cache(i)
         slots = linear.forward_metadata.mamba_cache_indices
         L.module = _SglangLayer(i, r.caches[i], r.calls, slots, i in off)
-        L.ops[r.W] = _CheckedLaunch(i, r.calls, r.caches[i], i in moves)
+        above = 1 / 64 if i in far else 1 / 1024
+        L.ops[r.W] = _CheckedLaunch(i, r.calls, r.caches[i], i in moves, above)
     r.before = {i: cache.bits() for i, cache in r.caches.items()}
 
     def embed_tokens(ids):
@@ -200,10 +208,17 @@ def _checked_step(flash, monkeypatch, requests, off=(), moves=()):
         runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
     )
     monkeypatch.setattr(check, "tail", lambda *args: r.tails.append(args))
-    monkeypatch.setattr(
-        check, "dense_mlp_fp32", lambda L, W, S: torch.full((S, 4096), 2.0)
-    )
-    monkeypatch.setattr(check, "ffn_input", lambda L, W, S: torch.ones(S, 4096))
+
+    def dense_mlp_fp32(L, W, S):
+        # the launch's MLP output, 1 / 128 above
+        return L.ops[r.W].out[0][:S].float() * (1 + 1 / 128)
+
+    def ffn_input(L, W, S):
+        # the rows SGLang's layer called its MLP with, 1 / 128 above
+        return L.module.fed[:S] * (1 + 1 / 128)
+
+    monkeypatch.setattr(check, "dense_mlp_fp32", dense_mlp_fp32)
+    monkeypatch.setattr(check, "ffn_input", ffn_input)
     return r
 
 
@@ -229,6 +244,13 @@ LAYER = r"monokernel check layer (\d+) \((?:kda|dense), \d+ rows, positions"
 BY_ROW = (
     r"monokernel check layer (\d+) by row \((?:kda|dense), \d+ rows of 6 a request\)"
 )
+VIOLATION = r"monokernel check violation: (layer \d+|tail) (\S+) = (\S+), bound (\S+)$"
+
+
+def _violations(caplog) -> list:
+    """The check's violation lines, as logged: (what, name, value, bound)."""
+    found = [re.match(VIOLATION, message) for message in caplog.messages]
+    return [(m[1], m[2], float(m[3]), float(m[4])) for m in found if m]
 
 
 def test_the_other_isa_s_check_is_as_it_was(monkeypatch, caplog):
@@ -339,7 +361,7 @@ def test_the_launch_finds_the_caches_as_the_step_found_them(
         # the step leaves the launch's scratch rows, as an unchecked step would,
         # and the rows of no request and the committed state as they were
         rec, conv = _scratch(i, requests)
-        assert torch.equal(cache.intermediate_ssm[:requests], rec * (1 + 1 / 64))
+        assert torch.equal(cache.intermediate_ssm[:requests], rec * (1 + 1 / 1024))
         assert torch.equal(cache.intermediate_conv_window[0][:requests], conv)
         after = cache.bits()
         assert _same(after[:2], r.before[i][:2])
@@ -349,12 +371,15 @@ def test_the_launch_finds_the_caches_as_the_step_found_them(
         )
 
 
-def test_each_layer_is_logged_by_layer_and_by_row_and_not_judged(
+def test_each_layer_is_logged_by_layer_and_by_row_and_judged(
     flash, monkeypatch, caplog
 ):
     # SGLang's layers 5 and 44 hand on row s of their streams 1 + s times the
-    # launch's: far past the bound gfx950's KDA streams are held to
-    r = _checked_step(flash, monkeypatch, 2, off=(5, 44))
+    # launch's: far past the bound the KDA streams are held to. The launches of
+    # layers 1 and 9 write the recurrent state 1 / 64 above SGLang's: past the
+    # bound the verify scratch is held to
+    far = (1, 9)
+    r = _checked_step(flash, monkeypatch, 2, off=(5, 44), far=far)
     with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
         r.forward()
     lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
@@ -362,19 +387,22 @@ def test_each_layer_is_logged_by_layer_and_by_row_and_not_judged(
     for i in LAUNCHED:
         kind = "dense" if i < 3 else "kda"
         got = {name: v[0] for name, v in lines[i].items()}
-        # the verify scratch: the recurrent state 1 / 64 above SGLang's, the conv
-        # window SGLang's; the committed state as it was
-        assert got[f"{kind}.inter_rec.rel"] == pytest.approx(1 / 64, rel=1e-5)
+        # the verify scratch: the recurrent state 1 / 1024 (1 / 64 in the two layers)
+        # above SGLang's, the conv window SGLang's; the committed state as it was
+        above = 1 / 64 if i in far else 1 / 1024
+        assert got[f"{kind}.inter_rec.rel"] == pytest.approx(above, rel=1e-5)
         assert got[f"{kind}.inter_conv.rel"] == 0
         assert got[f"{kind}.inter_conv.cosine"] == pytest.approx(1, abs=1e-3)
         assert got[f"{kind}.committed.max_abs"] == 0
         # a decode step's state rows are not a verify step's
         assert f"{kind}.conv.rel" not in got and f"{kind}.state.rel" not in got
         if kind == "dense":
-            # the launch's MLP output and FFN input, against the stand-ins (layer
-            # 0's x is 1, the f32 MLP's 2)
-            assert "dense.x_vs_fp32.rel" in got and "dense.mlp_in.rel" in got
-            assert i or got["dense.x_vs_fp32.rel"] == pytest.approx(0.5)
+            # the launch's MLP output against the stand-in f32 MLP, 1 / 128 above it:
+            # 1 / 129 (1 / 128, were the launch's output the reference). The two
+            # norms are f32 sums of the squares of many equal values, which round by
+            # an amount that depends on the order of summation: hence the tolerance
+            assert got["dense.x_vs_fp32.rel"] == pytest.approx(1 / 129, rel=1e-3)
+            assert "dense.mlp_in.rel" in got
         by_row = rows[i]
         # what SGLang's layer hands its own write-back at its exit (its FFN output
         # after the ranks' sum, the residual it is written into) is not compared:
@@ -384,15 +412,18 @@ def test_each_layer_is_logged_by_layer_and_by_row_and_not_judged(
             for name in list(got) + list(by_row)
             if name.split(".")[-2] in ("x", "residual")
         ]
-        # the launch's FFN input rows (the stand-in: 1 everywhere) against the rows
-        # SGLang's layer called its MLP with, of every launched layer; these layers'
-        # MLP is no MoE: no routing to compare
+        # the launch's FFN input rows (the stand-in: 1 / 128 above them) against the
+        # rows SGLang's layer called its MLP with, of every launched layer; these
+        # layers' MLP is no MoE: no routing to compare
         fed = r.built._layers[i].module.fed[:12].float()
+        mine = fed * (1 + 1 / 128)
         assert got[f"{kind}.mlp_in.rel"] == pytest.approx(
-            ((1 - fed).norm() / fed.norm().clamp_min(1e-30)).item(), rel=1e-5
+            ((mine - fed).norm() / fed.norm().clamp_min(1e-30)).item(), rel=1e-5
         )
         assert got[f"{kind}.mlp_in.bf16_diff"] == pytest.approx(
-            (fed.bfloat16() != 1).float().mean().item(), rel=1e-5, abs=1e-9
+            (mine.bfloat16() != fed.bfloat16()).float().mean().item(),
+            rel=1e-5,
+            abs=1e-9,
         )
         assert len(by_row["mlp_in.rel"]) == len(by_row["mlp_in.bf16_diff"]) == 12
         assert sum(by_row["mlp_in.bf16_diff"]) / 12 == pytest.approx(
@@ -402,7 +433,7 @@ def test_each_layer_is_logged_by_layer_and_by_row_and_not_judged(
         # SGLang's layer rolled the committed conv state (the stand-in: plus 1)
         assert by_row["committed_by_sglang.max_abs"] == pytest.approx([1], rel=0.02)
         assert len(by_row["streams.rel"]) == 12
-        assert by_row["inter_rec.rel"] == pytest.approx([1 / 64] * 12, rel=1e-5)
+        assert by_row["inter_rec.rel"] == pytest.approx([above] * 12, rel=1e-5)
         assert by_row["inter_conv.rel"] == [0] * 12
         if i == 44:
             # the last layer's streams are contracted to one
@@ -426,10 +457,126 @@ def test_each_layer_is_logged_by_layer_and_by_row_and_not_judged(
             assert got[f"{kind}.streams.bf16_diff"] == 0
             # (the cosine of two equal f32 vectors of 200,000 values is 1 to 1e-4)
             assert got[f"{kind}.streams.cosine"] == pytest.approx(1, abs=1e-3)
-    bound = flash.NUMERICS.bounds["kda.streams.cosine"]
-    assert lines[5]["kda.streams.cosine"][0] < bound
-    assert not [m for m in caplog.messages if "violation" in m]
+    # judged: each of the four layers violates the bound of its one value that is
+    # past it, in the order of the layers; no other value of the step does, and
+    # nothing else of the step is an error
+    bounds = flash.NUMERICS.bounds
+    violations = _violations(caplog)
+    assert [(what, name, bound) for what, name, _, bound in violations] == [
+        ("layer 1", "dense.inter_rec.rel", bounds["dense.inter_rec.rel"]),
+        ("layer 5", "kda.streams.cosine", bounds["kda.streams.cosine"]),
+        ("layer 9", "kda.inter_rec.rel", bounds["kda.inter_rec.rel"]),
+        ("layer 44", "kda.streams.cosine", bounds["kda.streams.cosine"]),
+    ]
+    values = [value for _, _, value, _ in violations]
+    assert values[0] == pytest.approx(1 / 64, rel=1e-5)
+    assert values[2] == pytest.approx(1 / 64, rel=1e-5)
+    cosine = bounds["kda.streams.cosine"]
+    assert values[1] == lines[5]["kda.streams.cosine"][0] < cosine
+    assert values[3] == lines[44]["kda.streams.cosine"][0] < cosine
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert len(errors) == 4 and all(re.match(VIOLATION, m) for m in errors)
+
+
+def test_a_step_inside_its_bounds_has_no_violation(flash, monkeypatch, caplog):
+    r = _checked_step(flash, monkeypatch, 2)
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    lines = _logged(caplog, LAYER)
+    assert sorted(lines) == LAUNCHED
+    # the values of the step that have a bound: what a verify step's launch writes
+    # (the streams, the verify scratch), what it must leave (the committed state)
+    # and a dense layer's MLP; each is inside its bound
+    bounds = flash.NUMERICS.bounds
+    judged = {name for line in lines.values() for name in line if name in bounds}
+    assert judged == {
+        "dense.streams.rel",
+        "dense.inter_rec.rel",
+        "dense.inter_conv.rel",
+        "dense.committed.max_abs",
+        "dense.x_vs_fp32.rel",
+        "dense.mlp_in.rel",
+        "kda.streams.cosine",
+        "kda.inter_rec.rel",
+        "kda.inter_conv.rel",
+        "kda.committed.max_abs",
+    }
+    assert _violations(caplog) == []
     assert not [rec for rec in caplog.records if rec.levelname == "ERROR"]
+
+
+def test_what_a_verify_step_s_own_outputs_are_held_to(flash):
+    # the verify scratch to the bounds of the dense launches' state on decode steps;
+    # the committed state, and the routing of the launch's own FFN input rows, to none
+    bounds = flash.NUMERICS.bounds
+    for kind in ("kda", "dense"):
+        assert bounds[f"{kind}.inter_rec.rel"] == bounds["dense.state.rel"]
+        assert bounds[f"{kind}.inter_conv.rel"] == bounds["dense.conv.rel"]
+        assert bounds[f"{kind}.committed.max_abs"] == 0
+    assert bounds["kda.route_same_input_missed.max_abs"] == 0
+
+
+def test_a_value_past_its_bound_is_a_violation(flash, caplog):
+    # gfx942's values are judged against the spec's bounds, as gfx950's are
+    check = importlib.import_module(f"{PACKAGE}.check")
+    bounds = flash.NUMERICS.bounds
+    kda, dense = "layer 4 (kda, 6 rows, positions 34..39)", "layer 1 (dense, 12 rows)"
+    at_bound = (
+        "streams.cosine",
+        "inter_rec.rel",
+        "inter_conv.rel",
+        "committed.max_abs",
+        "route_same_input_missed.max_abs",
+    )
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        # a value at its bound is inside it
+        check._report(kda, {f"kda.{name}": bounds[f"kda.{name}"] for name in at_bound})
+        check._report(dense, {"dense.committed.max_abs": 0.0, "dense.mlp_in.rel": 0.0})
+        check._report("tail (6 rows)", {"head.logits.rel": bounds["head.logits.rel"]})
+    assert len(caplog.messages) == 3 and _violations(caplog) == []
+    caplog.clear()
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        check._report(
+            kda,
+            {
+                "kda.streams.cosine": 0.94,
+                "kda.inter_rec.rel": 0.0036,
+                "kda.inter_conv.rel": 0.0031,
+                # the committed state differs in a bit only (``_moved``)
+                "kda.committed.max_abs": float("inf"),
+                # one of the router's 8 experts left out of a row
+                "kda.route_same_input_missed.max_abs": 1.0,
+                # values without a bound: logged only
+                "kda.streams.rel": 0.5,
+                "kda.route.differ": 1.0,
+            },
+        )
+        check._report(
+            dense,
+            {"dense.committed.max_abs": 1e-9, "dense.inter_rec.rel": float("nan")},
+        )
+        check._report("tail (6 rows)", {"head.logits_vs_fp32.rel": 0.07})
+
+    def said(what, name, value, bound):
+        return f"monokernel check violation: {what} {name} = {value}, bound {bound}"
+
+    violations = [m for m in caplog.messages if "violation" in m]
+    assert sorted(violations) == sorted(
+        [
+            said("layer 4", "kda.streams.cosine", "0.94", "0.95"),
+            said("layer 4", "kda.inter_rec.rel", "0.0036", "0.0035"),
+            said("layer 4", "kda.inter_conv.rel", "0.0031", "0.003"),
+            said("layer 4", "kda.committed.max_abs", "inf", "0"),
+            said("layer 4", "kda.route_same_input_missed.max_abs", "1", "0"),
+            said("layer 1", "dense.committed.max_abs", "1e-09", "0"),
+            said("layer 1", "dense.inter_rec.rel", "nan", "0.0035"),
+            said("tail", "head.logits_vs_fp32.rel", "0.07", "0.06"),
+        ]
+    )
+    # each violation is an error, and the three lines of values are logged as before
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert sorted(errors) == sorted(violations)
+    assert len(caplog.messages) == 3 + len(violations)
 
 
 def test_a_committed_state_the_launch_moved_is_an_error(flash, monkeypatch, caplog):
@@ -437,10 +584,13 @@ def test_a_committed_state_the_launch_moved_is_an_error(flash, monkeypatch, capl
     with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
         r.forward()
     errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
-    assert errors == [
+    moved = (
         "monokernel check: layer 8: the launch changed the committed KDA state in a "
         "verify step (max_abs 1)"
-    ]
+    )
+    # and rank 0's value of it is past its bound, which is 0
+    judged = "monokernel check violation: layer 8 kda.committed.max_abs = 1, bound 0"
+    assert errors == [moved, judged]
     # the check leaves what the launch did
     assert not _same(r.caches[8].bits()[1:2], r.before[8][1:2])
     assert _logged(caplog, LAYER)[8]["kda.committed.max_abs"] == [1]
@@ -648,19 +798,27 @@ def test_a_moe_layer_s_routing_is_logged_by_layer_and_by_row(
     assert "kda.mlp_in.rel" in got and len(rows[8]["mlp_in.rel"]) == 12
     # no other layer has a routing line
     assert not [i for i in LAUNCHED if i != 8 and "kda.route.differ" in lines[i]]
-    assert not [rec for rec in caplog.records if rec.levelname == "ERROR"]
     # the 8th and the 9th key of each row SGLang's layer routed (its own logits, as
     # they were when its top-k returned them: the MoE has overwritten them since)
     assert rows[8]["route.gap89"] == pytest.approx([GAP89] * 12, rel=1e-4)
     # SGLang's router was asked once more, for the launch's FFN input rows (the
-    # stand-in: 1 everywhere), as the forward calls it for a text step, with the
-    # check's hooks off
+    # stand-in: 1 / 128 above the rows SGLang's layer called its MoE with), as the
+    # forward calls it for a text step, with the check's hooks off
     assert len(mlp.asked) == 1
-    assert torch.equal(mlp.asked[0]["rows"], torch.ones(12, 4096))
+    fed = r.built._layers[8].module.fed[:12] * (1 + 1 / 128)
+    assert torch.equal(mlp.asked[0]["rows"], fed)
     assert mlp.asked[0]["rest"] == (None, None, False) and mlp.asked[0]["hooks"] == 0
     # on its own rows the launch routes as that router does in eleven rows of twelve
     assert got["kda.route_same_input.differ"] == pytest.approx(1 / 12, rel=1e-5)
     assert got["kda.route_same_input.rel"] == 0
+    # the other row leaves out one of the router's 8 experts: the step's one value
+    # past its bound, which is none, and its one error
+    assert got["kda.route_same_input_missed.max_abs"] == 1
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check violation: layer 8 kda.route_same_input_missed.max_abs = 1, "
+        "bound 0"
+    ]
     assert rows[8]["route_same_input.missed"] == [0] * 5 + [1] + [0] * 6
     share = rows[8]["route_same_input.missed_weight"]
     assert share[5] == pytest.approx(3 / 36, rel=1e-5) and sum(share) == share[5]

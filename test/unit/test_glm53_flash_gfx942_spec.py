@@ -161,9 +161,9 @@ def test_what_the_gfx942_launches_serve():
     # the MoE is expert-major at both widths, under expert parallel, and no TP size
     # is held below the widest launch
     assert A.GROUPED_FROM == 6 and A.EXPERT_PARALLEL and A.TP_MAX_ROWS == {}
-    # no wide launch; the launch checks run on verify steps and are not judged
+    # no wide launch; the launch checks run on verify steps
     assert not A.WIDE and A.NO_WIDE == REPLAYSSM_SPEC
-    assert A.CHECK_VERIFY and not A.CHECK_JUDGED
+    assert A.CHECK_VERIFY
     # no MLA cache type among the server args the launches are held to
     assert set(A.NARROW_ARGS) == {"enable_linear_replayssm", "enable_hisparse"}
 

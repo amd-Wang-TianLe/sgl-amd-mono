@@ -27,7 +27,6 @@ WIDE = True
 # the launch checks (``SGLANG_AMD_MONO_CHECK``) run on decode steps only, and judge
 # their values against the spec's bounds (``spec.NUMERICS``)
 CHECK_VERIFY = False
-CHECK_JUDGED = True
 # the narrow launches' server args (the wide launch does not need them)
 NARROW_ARGS = {
     "kv_cache_dtype": ("auto", "bfloat16", "fp8_e4m3"),

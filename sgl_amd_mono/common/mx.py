@@ -3,8 +3,6 @@
 # Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6, MIT License,
 # Copyright (C) 2026, Advanced Micro Devices, Inc.:
 # atom/mono/device/mx.py
-# Adapted from vllm-project/vllm#60731 at 5f0a1dd04d (Apache-2.0):
-# vllm/models/deepseek_v41/amd/mono/common/mx.py (the gfx942 value of ``FP8_MAX``)
 """FP8 / MX arithmetic shared by the mono kernels."""
 
 import flydsl.expr as fx
@@ -12,20 +10,18 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
 
-from sgl_amd_mono.common.arch import GFX942
 from sgl_amd_mono.common.ops import CM_NT, not_on_gfx942
 
-# what a block's largest magnitude is quantized to: E4M3's largest value, and on gfx942
-# (FNUZ, where a byte stands for half its E4M3 value) the value of that same byte, as
-# SGLang's ``fp8_max``
-FP8_MAX = 224.0 if GFX942 else 448.0
+FP8_MAX = 448.0
 # the f8f6f4 MFMA's operand formats (cbsz / blgp)
 FP8, FP4 = 0, 4
 UNIT_SCALE = 127  # the E8M0 code of 1.0
 
 
 def clamp_fp8(v):
-    """``v`` clamped to the quantization range, +-``FP8_MAX``."""
+    """``v`` clamped to the E4M3 range. gfx942's FP8 is FNUZ, whose range is another
+    (``ops.FNUZ_MAX``): a gfx942 kernel that asks for this clamp is stopped."""
+    not_on_gfx942("E4M3 clamp (its FP8 is FNUZ)")
     return fx.max(fx.min(v, fx.Float32(FP8_MAX)), fx.Float32(-FP8_MAX))
 
 
