@@ -161,6 +161,7 @@ from .config import (
     DIV_DOWN,
     EPS,
     FP8_BLOCK,
+    GLOBAL_INTER,
     HC_EPS,
     HC_MULT,
     HC_POST_MULT,
@@ -526,6 +527,23 @@ def build_flash_kernel(key: FlashBuild):
     SHARED_INTER = key.shared_inter or key.inter
     assert not EP_MOE or (N_EXPERTS % N_LOCAL == 0 and SHARED_INTER % 128 == 0), (
         "expert parallel: whole experts a rank"
+    )
+    # the ranks' experts are the model's: N_LOCAL whole ones a rank from rank *
+    # N_LOCAL, or (N_LOCAL = N_EXPERTS) every rank's 1 / tp slice of each of them,
+    # ``inter`` wide. Whole experts on every rank would be added once a rank
+    sliced = N_LOCAL == N_EXPERTS and key.inter * W == GLOBAL_INTER
+    assert not EP_MOE or N_LOCAL * W == N_EXPERTS or sliced, (
+        "expert parallel: a rank holds N_EXPERTS / tp whole experts or a slice of all"
+    )
+    # the down stage takes a mid's K blocks max(1, blocks // WAVES) a wave, on WAVES
+    # waves: every block where a mid has at most WAVES of them or a whole number a
+    # wave. The mid quant gives a thread 4 values of the shared expert's mid
+    mid_blocks = [k // ACT_BLOCK for k in (key.inter, SHARED_INTER)]
+    assert not EP_MOE or all(n <= WAVES or n % WAVES == 0 for n in mid_blocks), (
+        "expert parallel: the down stage would leave K blocks of a mid out"
+    )
+    assert not EP_MOE or SHARED_INTER <= 4 * THREADS, (
+        "expert parallel: the shared expert's mid is wider than a CTA quantizes"
     )
     assert EP_MOE or dense or head, NO_TP_MOE
     GROUPED = key.grouped
@@ -2938,6 +2956,8 @@ def build_flash_kernel(key: FlashBuild):
         G_PAIRS = S * VOCAB // 2
         G_PER = (G_PAIRS + G - 1) // G
         assert VR % HEAD_TILE == 0 and N_ROW_TILES <= 2 * 64
+        # every CTA runs its first tile before it asks whether there is another
+        assert N_VT >= G, "the tail: fewer tiles of vocabulary rows a rank than CTAs"
 
         def run_head():
             r_x, r_res = _rsrc(attn_part), _rsrc(res_in)
@@ -3500,6 +3520,9 @@ def build_flash_kernel(key: FlashBuild):
             RUG_W, RUG_S = expert_bytes(2 * R_INTER, HIDDEN)
             RDN_W, RDN_S = expert_bytes(HIDDEN, R_INTER)
             SDN_W, SDN_S = expert_bytes(HIDDEN, S_INTER)
+            # the rank's first expert: rank * N_LOCAL where a rank holds whole experts
+            # (below N_EXPERTS, by the builder's assertion), 0 where every rank holds
+            # a slice of each expert (N_LOCAL = N_EXPERTS)
             first = _uniform(rank * N_LOCAL % N_EXPERTS)
 
             def slot_expert(s, slot, is_sh):
@@ -3764,6 +3787,7 @@ def build_flash_kernel(key: FlashBuild):
             # the shared expert's units: the rows in order, CAP a unit
             SH_UNITS = (S + CAP - 1) // CAP
             SH_TASKS = SH_UNITS * SH_TILES
+            # as in ``run_moe_rows``: 0 where every rank holds a slice of each expert
             first = _uniform(rank * N_LOCAL % N_EXPERTS)
             rti = fx.recast_iter(fx.Int32, xs)
 
