@@ -20,7 +20,8 @@ f32(1 / 240)), and the FP8 bytes and scales the launch makes of its FFN input ro
 mids are AITER's on the same rows. The same inputs twice give the same bytes, and a
 row's (a request's) outputs and writes do not change when the other rows change or the
 rows are permuted; a request's rows come out the same bytes at both widths; the
-recorded outputs (``glm53_flash/recorded``) are reproduced.
+recorded outputs (``glm53_flash/recorded``) are reproduced, and a launch recorded
+into an empty table gets the entry the committed table holds.
 
 The MoE runs under expert parallel only (``--ep``: SGLang's ``--ep-size 4`` on MI300X,
 a rank holding 72 whole routed experts and its slice of the shared one; gfx942 has no
@@ -51,6 +52,7 @@ The CI nodes are MI355X: run by hand on four MI300X and attach the results. gfx9
 has no sparse-attention launch (the step runs SGLang's own layer for those layers), so
 there is no test of one here."""
 
+import json
 import os
 import re
 import socket
@@ -76,8 +78,9 @@ def _gfx942_gpus() -> int:
 CHECK = Path(__file__).with_name("glm53_flash") / "check_layer_gfx942.py"
 # digests of launch outputs and state writes on the check's fixed inputs, recorded on
 # four MI300X (gfx942_tp4.json: a launch's outputs, the same on every rank, and each
-# rank's writes): what a version that keeps the arithmetic reproduces. The tests only
-# compare; the table is written by hand, with the check's --record-digest
+# rank's writes): what a version that keeps the arithmetic reproduces. The tests
+# compare with it and never write it (the one that records does so into a table of its
+# own); the table is written by hand, with the check's --record-digest
 RECORDED = Path(__file__).with_name("glm53_flash") / "recorded" / "gfx942_tp4"
 TP = 4
 WIDTHS = (6, 12)
@@ -444,6 +447,21 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
             ("--kind", "head", "--rows", "6"),
         ):
             self._run(*shape, "--digest", str(RECORDED))
+
+    def test_a_launch_recorded_anew_gets_the_committed_entry(self):
+        # --record-digest, the way the committed table was written: a launch recorded
+        # into an empty table compares equal with that table, and the entry it wrote
+        # is the committed table's of the same name
+        shape = ("--kind", "ffn", "--rows", "6", "--ep")
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "recorded"
+            self._run(*shape, "--digest", str(table), "--record-digest")
+            self._run(*shape, "--digest", str(table))
+            recorded = json.loads(table.with_suffix(".json").read_text())
+        committed = json.loads(RECORDED.with_suffix(".json").read_text())
+        self.assertEqual(len(recorded), 1, sorted(recorded))
+        for name, entry in recorded.items():
+            self.assertEqual(entry, committed.get(name), name)
 
     # ---- the expert-major MoE stages: every row the row-major stages' bytes
     def test_expert_major_equals_row_major_on_steered_routings(self):
