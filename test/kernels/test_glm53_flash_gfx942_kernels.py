@@ -5,8 +5,10 @@ layouts there (FP8 as FNUZ, block-FP8 experts), under torchrun at TP4
 (6: one EAGLE request of 6 rows; 12: two requests): each launch kind
 finishes on every rank with no error word and the same output, fits a resident
 workgroup (64 KB of LDS, 256 vector registers, no stack), and writes exactly its valid
-rows' state; a graph of several launches of each kind replays the eager step bitwise;
-the dense launch's MLP output is within the spec's bound of an f32 MLP on its own FFN
+rows' state; a graph of several launches of each kind, and one of each verify launch
+a server builds, gives in every replay the bytes an eager step makes of the same
+inputs, which change from replay to replay; the dense launch's MLP output is within
+the spec's bound of an f32 MLP on its own FFN
 input, on shuffled and row-major FP8 alike; the launch from the step's tokens equals
 the dense launch on the gathered embedding rows; a verify launch of 6 rows a request
 equals its draft tokens' decode launches bitwise; a launch on a bf16 recurrent state
@@ -279,8 +281,18 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         self._widths("--kind", "dense", "--compare-shuffled")
 
     def test_graph_replays_equal_the_eager_step(self):
+        # every replay on inputs of its own, against an eager step on the same
         for kind, layers in (("dense", 2), ("embed", 1), ("head", 4)):
             self._widths("--kind", kind, "--layers", str(layers), "--replays", "20")
+
+    def test_graph_replays_of_a_verify_launch_equal_the_eager_step(self):
+        # the verify launches a server's graphs hold: the KDA layer with the
+        # expert-major MoE, a dense layer and the launch from the tokens on
+        # AITER-shuffled dense FP8, each with a head shared out as a server's is
+        replays = ("--verify", "6", "--replays", "20")
+        self._widths("--kind", "kda", "--ep", "--expert-major", *replays)
+        self._widths("--kind", "dense", "--shuffled", *replays)
+        self._widths("--kind", "embed", "--shuffled", *replays)
 
     def test_dense_mlp_matches_an_fp32_mlp(self):
         self._widths("--kind", "dense", "--check-dense")

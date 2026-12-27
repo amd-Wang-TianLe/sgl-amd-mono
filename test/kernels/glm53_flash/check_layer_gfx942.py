@@ -25,8 +25,10 @@ checkpoint holds them; ``--check-dense``: the dense MLP's output
 against an f32 MLP on the launch's own FFN input; ``--check-embed``: the launch from
 the tokens equals the dense launch on the gathered embedding rows, and writes the
 spec's step tables (with ``--verify`` L: both in their verify form); ``--check-head``: the tail's logits against a torch tail and an
-f32 tail; ``--replays N``: a graph of ``--layers`` launches replays the eager step
-bitwise; ``--verify L`` (``kda``): an MTP verify launch of L rows a request
+f32 tail; ``--replays N``: a graph of ``--layers`` launches (with ``--verify`` L: of
+one verify launch) gives, in each of N replays on inputs of its own, the bytes an
+eager step makes of those inputs; ``--verify L`` (``kda``): an MTP verify launch of
+L rows a request
 equals its tokens' L decode launches bitwise; ``--chain N`` (with ``--verify L``,
 ``kda`` or ``dense``): N such steps in a row, every request committing a random
 1 .. L accepted rows after a step, against a decode chain of the same tokens: the
@@ -57,7 +59,8 @@ a NaN; ``--check-band`` (``kda``, ``dense``): pre-activations next to that overf
 where 1 + exp(-x) is finite and its reciprocal is below the smallest normal f32 (-88.5,
 -88, -87.5): the KDA conv SiLU, the beta gate, the output gate and both mHC post gates
 are the bits SGLang's own functions make of the launch's inputs (``band_gfx942.py``);
-``--shuffled`` (``--check-band`` on ``dense``; ``--check-embed`` with ``--verify`` L):
+``--shuffled`` (``--check-band`` on ``dense``; ``--check-embed`` with ``--verify`` L;
+``--replays`` with ``--verify`` L on ``dense`` or ``embed``):
 the check's dense launches take AITER-shuffled FP8 weights, the layout a server's
 dense launches read (``FlashBuild.dense_shuffled``; without it they are row-major);
 ``--report-kda`` (``kda``, ``dense``): a report that judges nothing, how many head
@@ -935,40 +938,129 @@ def run_step(kind, launches, ins):
     return h if isinstance(h, tuple) else (h,)
 
 
-def check_replays(args, rank, tp, group, device) -> bool:
-    """A step of ``--layers`` launches of one kind on one runtime (each layer its own
-    state, inputs chained), captured in a graph after an eager step: from the
-    same state, each of ``--replays`` replays gives the eager step's outputs and writes
-    bitwise, with no error word set, and every rank the same output. A step of tails
-    runs them back to back (each tail's logits in the other slot of the last)."""
-    from sgl_amd_mono.common import guard
-
-    rt, launches, held, ins = build(
-        args, args.kind, rank, tp, group, device, args.layers
+def _verify_replay_step(args, rank, tp, group, device):
+    """``check_replays``' step with ``--verify`` L: one verify launch of ``--kind``
+    (``kda``, ``dense``; ``embed``: the launch from the step's tokens) at ``--rows``
+    rows, whole requests of L rows. Returns (the runtime, [(op, launch arguments)],
+    the tensors the launch writes, the committed state it must leave as it is, the
+    inputs)."""
+    kind, W, L = args.kind, args.rows, args.verify
+    if args.layers != 1 or args.pad_rows or W % L:
+        raise SystemExit(
+            "--replays --verify L takes one launch of whole requests: no --layers, "
+            "no --pad-rows"
+        )
+    U = W // L
+    if kind != "embed":
+        rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+        ins, kw, held = _unit_args(kind, W, L, tp, device, list(range(U)))
+        state = kw["state"]
+        return rt, [(op, kw)], held, [state.conv_state, state.rec_state], ins
+    n = args.step_rows or W
+    if n % L or not 0 < n <= W:
+        raise SystemExit("--replays --verify L takes whole requests of L rows")
+    emb, _ = embedding(rank, tp, device)
+    rt, op = _dense_verify_runtime(args, W, L, emb, rank, tp, group, device)
+    state = _verify_scratch(kda_state(U, tp, device)[0], U, L, tp, device)
+    step = step_inputs(n, W, tp, device)
+    # a request's committed state slot, for each of its rows
+    idx = torch.arange(1, n // L + 1, dtype=torch.int32, device=device)
+    kw = {
+        "state": state,
+        "state_idx": idx.repeat_interleave(L).contiguous(),
+        "step": step,
+    }
+    # layer 0's input besides its tokens (``check_embed_verify``)
+    ins = (
+        torch.zeros(W, HIDDEN, dtype=torch.bfloat16, device=device),
+        torch.zeros(W, HC_MULT, HIDDEN, dtype=torch.bfloat16, device=device),
+        torch.ones(W, HC_MULT, 1, dtype=torch.float32, device=device),
+        torch.zeros(W, HC_MULT, HC_MULT, dtype=torch.float32, device=device),
     )
+    held = [state.inter_rec, state.inter_conv, step["slots"], step["rows"]]
+    return rt, [(op, kw)], held, [state.conv_state, state.rec_state], ins
+
+
+def check_replays(args, rank, tp, group, device) -> bool:
+    """A step captured in a graph after an eager step, then ``--replays`` replays of
+    it, each on inputs of its own. Before a replay the inputs are drawn anew into
+    the tensors the graph captured (a launch from the tokens gets other tokens) and
+    an eager step makes of them what the replay must give; the replay then runs from
+    the same state, with the tensors the step writes as they were before it and the
+    runtime's output buffers overwritten (NaN), so that a replay that launched
+    nothing, or read the inputs of the capture, shows. Its outputs and writes are the
+    eager step's bytes, other inputs give another output, no error word is set and
+    every rank has the same output. A replay that differs is counted and the replays
+    go on: every rank runs the same steps.
+
+    Without ``--verify``: ``--layers`` launches of one kind on one runtime (each
+    layer its own state, inputs chained; a step of tails runs them back to back,
+    each tail's logits in the other slot of the last). With ``--verify`` L (``kda``,
+    ``dense``, ``embed``): one verify launch of L rows a request, a (request, head)
+    shared out as ``--kda-parts`` says; its verify scratch is the writes, and the
+    committed state is as it was after the last replay. ``--shuffled`` (``dense``,
+    ``embed``, with ``--verify``): on AITER-shuffled dense FP8, the layout a server's
+    dense launches read."""
+    kind, W = args.kind, args.rows
+    verify = args.verify > 1
+    if verify and kind not in ("kda", "dense", "embed"):
+        raise SystemExit("--replays --verify L takes --kind kda, dense or embed")
+    if verify:
+        rt, launches, held, committed, ins = _verify_replay_step(
+            args, rank, tp, group, device
+        )
+    else:
+        rt, launches, held, ins = build(
+            args, kind, rank, tp, group, device, args.layers
+        )
+        committed = []
     saved = [t.clone() for t in held]
+    kept = [t.clone() for t in committed]
+    buffers = [rt.logits] if rt.logits is not None else [t for o in rt.outs for t in o]
 
     def restore():
         for t, v in zip(held, saved):
             t.copy_(v)
 
     def step():
-        out = run_step(args.kind, launches, ins)
+        out = run_step(kind, launches, ins)
         rt.advance_step()
         return out
 
+    def redraw(n):
+        """Replay ``n``'s inputs, in place: the step's tokens, or its layer inputs."""
+        if kind == "embed":
+            ids = launches[0][1]["step"]["ids"]
+            g = _gen(500 + n, device)
+            ids.copy_(
+                torch.randint(0, tp * EMBED_ROWS, ids.shape, generator=g, device=device)
+            )
+            return
+        for i, (t, v) in enumerate(zip(ins, layer_inputs(W, device, seed=500 + n))):
+            # the FFN launch takes this rank's unreduced attention share
+            t.copy_(v / tp if kind == "ffn" and i == 0 else v)
+
     # eager first: the launch loads its code outside the capture
-    want = [t.clone() for t in step()]
+    step()
     torch.cuda.synchronize()
-    want_held = [t.clone() for t in held]
+    fits = resident(rt, rank)
     restore()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         got = step()
-    ok = True
+    differ, moved, last = [], True, None
     times = []
     for n in range(args.replays):
+        redraw(n)
         restore()
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        want = [t.clone() for t in step()]
+        torch.cuda.synchronize()
+        want_held = [t.clone() for t in held]
+        restore()
+        for t in buffers:
+            t.fill_(float("nan"))
         torch.cuda.synchronize()
         # the ranks start a replay together (a launch waits on its peers)
         dist.barrier(group=group)
@@ -976,20 +1068,31 @@ def check_replays(args, rank, tp, group, device) -> bool:
         graph.replay()
         torch.cuda.synchronize()
         times.append(time.perf_counter() - t0)
-        same = all(torch.equal(a, b) for a, b in zip(got, want)) and all(
-            torch.equal(a, b) for a, b in zip(held, want_held)
+        same = all(_same_bytes(a, b) for a, b in zip(got, want)) and all(
+            _same_bytes(a, b) for a, b in zip(held, want_held)
         )
         if not same:
-            print(f"rank {rank} replay {n}: differs from the eager step", flush=True)
-            ok = False
-            break
-    words = rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+            differ.append(n)
+        # this replay's inputs gave another output than the last one's
+        moved = moved and (last is None or not _same_bytes(want[0], last))
+        last = want[0]
+    words = _error_words(rt)
+    untouched = all(_same_bytes(a, b) for a, b in zip(committed, kept))
     xs = [None] * tp
     dist.all_gather_object(xs, got[0].cpu())
-    agree = all(torch.equal(xs[0], t) for t in xs)
+    agree = all(_same_bytes(xs[0], t) for t in xs)
+    what = (
+        f"a {kind} verify launch of {args.verify} rows a request"
+        if verify
+        else f"{args.layers} {kind} launches"
+    )
     print(
-        f"rank {rank}: {args.replays} replays of {args.layers} {args.kind} launches "
-        f"equal the eager step {ok}, error words {words}, ranks agree {agree}",
+        f"rank {rank}: {args.replays} replays of {what}, each on inputs of its own, "
+        f"equal the eager step {not differ}"
+        f"{f' (not: replays {differ[:8]})' if differ else ''}; other inputs give "
+        f"another output {moved}; "
+        f"{f'the committed state untouched {untouched}; ' if verify else ''}"
+        f"error words {words}, ranks agree {agree}",
         flush=True,
     )
     # a diagnostic, not a measurement: random weights, the ranks start a replay
@@ -1003,7 +1106,7 @@ def check_replays(args, rank, tp, group, device) -> bool:
             flush=True,
         )
     rt.close()
-    return ok and not any(words) and agree
+    return fits and not differ and moved and untouched and not any(words) and agree
 
 
 def timeline_step(args, rank, tp, group, device, timeline: bool):
@@ -2346,6 +2449,63 @@ def check_act(args, rank, tp, group, device, saturated: bool = False) -> bool:
     return ok and close and exact
 
 
+def _verify_scratch(state, requests: int, L: int, tp: int, device):
+    """``state`` with SGLang's verify scratch of ``requests`` requests of ``L`` rows:
+    the recurrent cells NaN and the conv windows zero, so that a cell nothing wrote
+    shows."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+
+    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    return replace(
+        state,
+        inter_rec=torch.full(
+            (requests + 1, L, H, D, D),
+            float("nan"),
+            dtype=torch.float32,
+            device=device,
+        ),
+        inter_conv=torch.zeros(
+            requests + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
+        ),
+    )
+
+
+def _dense_verify_runtime(args, W, L, emb, rank, tp, group, device):
+    """A dense verify launch of ``L`` rows a request at ``W`` rows (its runtime and
+    op), on AITER-shuffled dense FP8 with ``--shuffled``. With ``emb`` (this rank's
+    embedding rows): the launch from the step's tokens, a (request, head) shared out
+    as ``--kda-parts`` says. Without: the launch on given rows, built unsplit."""
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
+
+    tokens = emb is not None
+    key = FlashBuild(
+        rows=W,
+        tp=tp,
+        launches_per_step=1,
+        inter=GLOBAL_INTER // tp,
+        kda=True,
+        dense=True,
+        dense_shuffled=args.shuffled,
+        tokens=tokens,
+        verify=L,
+        kda_parts=args.kda_parts if tokens else 1,
+        stop=False,
+    )
+    rt = FlashRuntime(key, rank, group, device)
+    rt.set_deadline(args.deadline)
+    op = FlashLayerOp(
+        rt,
+        dense_weights(rank, tp, device, args.shuffled),
+        0,
+        kda=kda_weights(rank, tp, device),
+        embedding=emb,
+    )
+    return rt, op
+
+
 def check_embed_verify(args, rank, tp, group, device) -> bool:
     """The launch from the step's tokens in its verify form (``--verify`` L rows a
     request: what a server runs for layer 0 of an MTP verify step) against the dense
@@ -2356,62 +2516,24 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
     writes equal the spec's. Another token in one row changes the output (negative
     control). With ``--shuffled`` both launches take AITER-shuffled dense FP8
     weights, the layout a server's dense launches read."""
-    from msgspec.structs import replace
-
-    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
-    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
-    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
-
     W, L = args.rows, args.verify
     U = W // L
     n = args.step_rows or U * L
     if n % L or not 0 < n <= U * L:
         raise SystemExit("--check-embed --verify L takes whole requests of L rows")
-    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
     emb, table = embedding(rank, tp, device)
     step = step_inputs(n, W, tp, device)
     # a request's committed state slot, for each of its rows
     idx = torch.arange(1, n // L + 1, dtype=torch.int32, device=device)
     idx = idx.repeat_interleave(L).contiguous()
 
-    def scratch(state):
-        return replace(
-            state,
-            inter_rec=torch.full(
-                (U + 1, L, H, D, D), float("nan"), dtype=torch.float32, device=device
-            ),
-            inter_conv=torch.zeros(
-                U + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
-            ),
-        )
-
     def make(tokens):
-        key = FlashBuild(
-            rows=W,
-            tp=tp,
-            launches_per_step=1,
-            inter=GLOBAL_INTER // tp,
-            kda=True,
-            dense=True,
-            dense_shuffled=args.shuffled,
-            tokens=tokens,
-            verify=L,
-            kda_parts=args.kda_parts if tokens else 1,
-            stop=False,
+        return _dense_verify_runtime(
+            args, W, L, emb if tokens else None, rank, tp, group, device
         )
-        rt = FlashRuntime(key, rank, group, device)
-        rt.set_deadline(args.deadline)
-        op = FlashLayerOp(
-            rt,
-            dense_weights(rank, tp, device, args.shuffled),
-            0,
-            kda=kda_weights(rank, tp, device),
-            embedding=emb if tokens else None,
-        )
-        return rt, op
 
     def run(rt, op, x, **kw):
-        state = scratch(kda_state(U, tp, device)[0])
+        state = _verify_scratch(kda_state(U, tp, device)[0], U, L, tp, device)
         out = op.launch(x, res, post, comb, state=state, **kw)
         rt.advance_step()
         torch.cuda.synchronize()
@@ -4389,11 +4511,11 @@ def run_check(argv, rank, tp, group, device) -> int:
     ACT_GAIN = args.act_gain
     if tp == 1:
         raise SystemExit("one process cannot run a check: the launches take 4 ranks")
-    # --shuffled is taken by two checks, and only as the check that runs (the first of
+    # --shuffled is taken by three checks, and only as the check that runs (the first of
     # the table below that was asked for): with any other, or with none, it is refused
     shuffled_with = (
-        "--shuffled goes with --check-band on --kind dense and with --check-embed "
-        "--verify L"
+        "--shuffled goes with --check-band on --kind dense, with --check-embed "
+        "--verify L and with --replays --verify L on --kind dense or embed"
     )
     for flag, check in (
         (args.timeline, check_timeline),
@@ -4425,6 +4547,11 @@ def run_check(argv, rank, tp, group, device) -> int:
             if args.shuffled and not (
                 (check is check_band and args.kind == "dense")
                 or (check is check_embed and args.verify > 1)
+                or (
+                    check is check_replays
+                    and args.verify > 1
+                    and args.kind in ("dense", "embed")
+                )
             ):
                 raise SystemExit(shuffled_with)
             return 0 if check(args, rank, tp, group, device) else 1
