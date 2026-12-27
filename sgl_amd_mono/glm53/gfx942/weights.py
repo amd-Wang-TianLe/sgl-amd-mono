@@ -748,7 +748,9 @@ def _cos_sin(rotary):
 
 def rope_tables(layers: list, copies: dict):
     """The bf16 cos and sin tables [positions, 32] both rotaries of every covered
-    layer read, from the first layer's MLA rotary; each indexer's must equal it."""
+    layer read, from the first layer's MLA rotary; each indexer's must equal it. A
+    table the rotary holds in bf16 (AITER's) is read where it is; one made here, of
+    SGLang's f32 table, is a copy, recorded in ``copies``."""
     cos, sin = _cos_sin(layers[0].self_attn.rotary_emb)
     for layer in layers:
         indexer = layer.self_attn.indexer
@@ -763,11 +765,14 @@ def rope_tables(layers: list, copies: dict):
         raise ValueError(
             f"needs rotary tables [positions, {PE_DIM // 2}], got {tuple(cos.shape)}"
         )
-    cos = cos.to(torch.bfloat16).contiguous()
-    sin = sin.to(torch.bfloat16).contiguous()
-    copies["rotary cos / sin bf16", "cos"] = cos
-    copies["rotary cos / sin bf16", "sin"] = sin
-    return cos, sin
+    tables = []
+    for name, table in (("cos", cos), ("sin", sin)):
+        bf16 = table.to(torch.bfloat16).contiguous()
+        # the same memory: the table was bf16 and contiguous, and nothing was copied
+        if bf16.data_ptr() != table.data_ptr():
+            copies["rotary cos / sin bf16", name] = bf16
+        tables.append(bf16)
+    return tuple(tables)
 
 
 def _vocab_shard(name: str, module, tp: int, rank: int) -> int:

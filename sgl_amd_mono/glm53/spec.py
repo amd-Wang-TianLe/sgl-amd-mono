@@ -25,7 +25,8 @@ the watchdog timeout as their deadline; every other wait keeps the framework's.
 The kernels read SGLang's weights in place, except the copies logged at startup:
 W_UK and W_UV packed from SGLang's per-tensor FP8 w_kc and w_vc, the router and the
 indexer's weights_proj packed for the MFMA tiles, the indexer's k LayerNorm in f32,
-one bf16 rotary table, and the dense layers' MLPs as expert-shaped slices.
+one bf16 rotary table (not on gfx942 where the rotary's own tables are bf16: those
+it reads in place), and the dense layers' MLPs as expert-shaped slices.
 
 On gfx942 (MI300X) the launches run at TP8 on the FP8 checkpoint and up to 8 rows
 (``gfx942/admission.py``, ``mixed.py``). Every layer is a launch where a launch can

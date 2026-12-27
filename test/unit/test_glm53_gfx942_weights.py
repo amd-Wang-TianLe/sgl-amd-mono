@@ -125,9 +125,17 @@ def test_a_layer_that_reuses_a_top_k_reads_its_tensors_in_place():
     assert w.w_ug is layer.mlp.experts.w13_weight
     assert sorted({k[0] for k in copies}) == ["W_UK / W_UV packed", "router packed"]
     assert W.unshuffled_projections(layer) == []
-    cos, sin = W.rope_tables([layer], {})
+    tables = {}
+    cos, sin = W.rope_tables([layer], tables)
     table = attn.rotary_emb.cos_sin_cache.to(torch.bfloat16)
     assert torch.equal(cos, table[:, :32]) and torch.equal(sin, table[:, 32:])
+    # the bf16 tables of SGLang's f32 one are copies, and listed as such
+    assert sorted(tables) == [
+        ("rotary cos / sin bf16", "cos"),
+        ("rotary cos / sin bf16", "sin"),
+    ]
+    assert tables["rotary cos / sin bf16", "cos"] is cos
+    assert tables["rotary cos / sin bf16", "sin"] is sin
 
 
 def _aiter_rotary(seed=1):
@@ -146,7 +154,8 @@ def test_aiters_rotary_tables_are_read_where_the_rotary_holds_them():
     rotary = _aiter_rotary()
     layer = _moe_layer(None)
     layer.self_attn.rotary_emb = rotary
-    for cos, sin in (W._cos_sin(rotary), W.rope_tables([layer], {})):
+    copies = {}
+    for cos, sin in (W._cos_sin(rotary), W.rope_tables([layer], copies)):
         # [positions, 32] over the rotary's own tables: they are bf16 and contiguous
         # as they are, so nothing is copied
         assert cos.shape == sin.shape == (16, W.PE_DIM // 2)
@@ -158,9 +167,11 @@ def test_aiters_rotary_tables_are_read_where_the_rotary_holds_them():
         cos_cache=rotary.cos_cache.clone(), sin_cache=rotary.sin_cache.clone()
     )
     layer.self_attn.indexer = SimpleNamespace(rotary_emb=same)
-    cos, sin = W.rope_tables([layer], {})
+    cos, sin = W.rope_tables([layer], copies)
     assert cos.data_ptr() == rotary.cos_cache.data_ptr()
     assert sin.data_ptr() == rotary.sin_cache.data_ptr()
+    # tables read in place are not among the copies the startup log lists
+    assert copies == {}
     layer.self_attn.indexer = SimpleNamespace(rotary_emb=_aiter_rotary(seed=2))
     with pytest.raises(ValueError, match="indexer's rotary table to equal the MLA"):
         W.rope_tables([layer], {})
