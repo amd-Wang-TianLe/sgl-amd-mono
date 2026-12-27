@@ -538,7 +538,10 @@ class TestMonokernelRouting(CustomTestCase):
     def setUpClass(cls):
         cls.batches = list(range(1, 2 * COVERED + 1))
         cls.logs = _logs()
-        cls.process = _launch(
+        # (not named ``process``: the base class watches a test's ``process`` and ends
+        # the whole run when that server exits with an error, the later classes unrun;
+        # a server that dies here fails this class's tests, as any other class's does)
+        cls.server = _launch(
             ARGS_C2,
             extra_env={"HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"},
             extra_args=[
@@ -552,8 +555,8 @@ class TestMonokernelRouting(CustomTestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if getattr(cls, "process", None) is not None:
-            terminate_and_kill_process_tree(cls.process)
+        if getattr(cls, "server", None) is not None:
+            terminate_and_kill_process_tree(cls.server)
         for log in getattr(cls, "logs", ()):
             log.close()
 
