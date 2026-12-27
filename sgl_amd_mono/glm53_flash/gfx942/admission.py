@@ -90,6 +90,17 @@ NO_WIDE = (
 # the launches serve, and judge their values against the spec's bounds
 # (``spec.NUMERICS``)
 CHECK_VERIFY = True
+# the bounds of those checks that are this ISA's own, on top of the ones the spec
+# holds every ISA to. What an expert reads as FP8 these launches quantize as SGLang
+# does, so the streams a KDA launch writes and the FFN input rows it routes stay far
+# closer to SGLang's than the bound every ISA's streams are held to allows (a cosine,
+# set where gfx950's kernel quantizes otherwise). Each is 3x the largest relative
+# distance this check measured in serving on MI300X (as the dense bounds are of
+# theirs), rounded up to two digits
+BOUNDS = {
+    "kda.streams.rel": 0.23,
+    "kda.mlp_in.rel": 9.5e-3,
+}
 # the launches' server args. No gfx942 launch reads the MLA cache (the sparse-attention
 # layers run SGLang's own layer), so its dtype is SGLang's to choose: --kv-cache-dtype
 # is not among them

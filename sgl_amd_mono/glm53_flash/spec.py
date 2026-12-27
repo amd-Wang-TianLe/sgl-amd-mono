@@ -248,14 +248,18 @@ SGLANG_READS = {
 # the ranks' distances is judged). The committed state it leaves as it found it,
 # to the bit (``committed``), and on its own FFN input rows a launch routes every
 # row to the experts SGLang's gate and top-k pick (``route_same_input_missed``: the
-# most of those 8 a row leaves out). gfx950's check reports none of these four.
+# most of those 8 a row leaves out, on the rank that leaves out most: with expert
+# parallel every rank routes for itself). gfx950's check reports none of these four.
 #
 # What an expert reads as FP8 the gfx942 launches quantize as SGLang does there: the
 # layer input and a routed expert's intermediate by AITER's per_1x128 (one f32 scale
 # a 128-wide block, its largest magnitude x f32(1 / 240)), the shared expert's
 # intermediate as AITER's fused clamp + SiLU + multiply makes it (the f32 product,
 # the scale its block's largest magnitude / 240). Their dense MLP runs on bf16
-# activations, as gfx950's (``gfx942/kernel.py``).
+# activations, as gfx950's (``gfx942/kernel.py``). So a gfx942 KDA launch's streams
+# and FFN input rows stay much closer to SGLang's than gfx950's, and gfx942 holds
+# them to bounds of its own on top of the ones below (``gfx942/admission.py``:
+# ``BOUNDS``); gfx950 states no such table and has none of its own.
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
@@ -296,6 +300,9 @@ NUMERICS = Numerics(
         # distance in excess of SGLang's, relative to SGLang's (median 1.7e-5, max
         # 1.95e-2 over 270 inputs)
         "head.logits_vs_fp32.rel": 0.06,
+        # the bounds an ISA has of its own (``BOUNDS`` in its ``admission.py``); an
+        # ISA without that table has none
+        **getattr(admission, "BOUNDS", {}),
     },
 )
 
