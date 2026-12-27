@@ -728,12 +728,17 @@ def _verify_step(
     own=OWN,
     topk=None,
     capture=None,
+    scratch_by_unit=False,
+    scratch_rows=None,
 ):
     """One routed verify step of ``requests`` requests of 6 rows as gfx942 runs it,
     on fake launches (``_Launch``) and, for the layers ``own``, SGLang's layer
     (``_OwnLayer``). ``bind_kda``: what binds a KDA layer's state (nothing, without
     it); ``topk``: the top-k an own layer hands on, by layer; ``capture``: the
-    step's ``capture_hidden_mode.need_capture()`` (the final norm doubles its rows)."""
+    step's ``capture_hidden_mode.need_capture()`` (the final norm doubles its rows).
+    ``scratch_by_unit``, ``scratch_rows``: how SGLang addresses the KDA verify
+    scratch, as its state pool says and as the step carries it (without them: by
+    batch position, as on the pool the launches are served with)."""
     import contextlib
 
     import sglang.srt.layers.layer_boundary as boundary
@@ -783,7 +788,10 @@ def _verify_step(
     # request r: KDA slot 5 + 4 r, request row 7 + r
     slots = (5 + 4 * torch.arange(requests)).int()
     linear = SimpleNamespace(
-        forward_metadata=SimpleNamespace(mamba_cache_indices=slots),
+        forward_metadata=SimpleNamespace(
+            mamba_cache_indices=slots, verify_scratch_rows=scratch_rows
+        ),
+        state_pool=SimpleNamespace(verify_scratch_by_request_unit=scratch_by_unit),
         accept_count=accept_count,
         track_mamba_state_decode=lambda *args: tracked.append(args),
     )
@@ -1065,3 +1073,16 @@ def test_a_verify_step_is_refused_before_its_first_launch(flash, monkeypatch):
     with pytest.raises(RuntimeError, match="layer 8: KDA state"):
         r.forward()
     assert bound == [0, 1, 2, 4, 5, 6, 8] and r.calls == []
+    # a verify scratch that SGLang addresses by request unit (its state pool says
+    # so, or the step carries the scratch rows of one): a launch writes a request's
+    # at its position in the step, rows SGLang's commit would not read. The step
+    # stops before a layer is bound
+    for how in (
+        {"scratch_by_unit": True},
+        {"scratch_rows": torch.zeros(1, dtype=torch.int32)},
+    ):
+        bound.clear()
+        r = _verify_step(flash, monkeypatch, 1, bind_kda=bind_kda, **how)
+        with pytest.raises(RuntimeError, match="verify scratch by request unit"):
+            r.forward()
+        assert bound == [] and r.calls == []
