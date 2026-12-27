@@ -413,6 +413,9 @@ def test_the_spec_refuses_what_the_launches_cannot_read_after_the_weights_load(
         logits_processor=_lp(),
     )
     assert flash.SPEC.model_disable_reasons(model, FLASH, {}) == []
+    # layer 1, a dense layer, has sparse attention (with its indexer): a dense layer
+    # runs as a launch, and no launch here runs sparse attention
+    layers[1] = _spec_layer(False)
     # layer 4's experts were not converted to FNUZ, layer 5 holds every expert at a
     # TP slice's width (--ep-size 1), layer 6 holds another card's
     layers[4] = _spec_layer(True, dtype=OCP)
@@ -425,9 +428,18 @@ def test_the_spec_refuses_what_the_launches_cannot_read_after_the_weights_load(
     )
     layers[11] = _spec_layer(False, dtype=torch.uint8, shuffled=False)
     reasons = flash.SPEC.model_disable_reasons(model, FLASH, {})
-    assert [r.split(":")[0] for r in reasons] == ["layer 4", "layer 5", "layer 6"]
-    assert "E4M3FNUZ" in reasons[0] and "72 whole routed experts" in reasons[1]
-    assert "global ids 72 to 143" in reasons[2]
+    assert [r.split(":")[0] for r in reasons] == [
+        "layer 1",
+        "layer 4",
+        "layer 5",
+        "layer 6",
+    ]
+    assert reasons[0] == (
+        "layer 1: a dense layer with sparse attention; the launches run a dense "
+        "layer with KDA attention only"
+    )
+    assert "E4M3FNUZ" in reasons[1] and "72 whole routed experts" in reasons[2]
+    assert "global ids 72 to 143" in reasons[3]
 
 
 def _kind(key):
@@ -848,6 +860,16 @@ def test_a_verify_step_runs_the_launches_with_sglang_s_layers_between_them(
     check_verify_step(r, requests, flash._width(6 * requests))
 
 
+def test_a_verify_step_is_not_held_to_the_dsa_backend_s_page_table(flash, monkeypatch):
+    # no launch here reads the page table (SGLang's own layer runs the sparse
+    # attention), so the step does not check how the DSA backend repeats a request's
+    # row in it, as the other ISA's sparse-attention launch needs: with another row
+    # for each row of the request the step runs as it does with a repeated one
+    page_table = torch.arange(6 * 4, dtype=torch.int32).reshape(6, 4)
+    r = _verify_step(flash, monkeypatch, 1, page_table=page_table)
+    check_verify_step(r, 1, 6)
+
+
 @pytest.mark.parametrize("requests", [1, 2])
 def test_a_verify_step_hands_the_draft_its_final_norm_s_rows(
     flash, monkeypatch, requests
@@ -1027,12 +1049,6 @@ def test_a_verify_step_is_refused_before_its_first_launch(flash, monkeypatch):
     # SGLang's fused accept leaves the KDA state a verify launch reads uncommitted
     r = _verify_step(flash, monkeypatch, 1, accept_count=torch.zeros(4))
     with pytest.raises(RuntimeError, match="committed KDA state"):
-        r.forward()
-    assert r.calls == []
-    # a page table that does not repeat a request's row
-    page_table = torch.arange(6 * 4, dtype=torch.int32).reshape(6, 4)
-    r = _verify_step(flash, monkeypatch, 1, page_table=page_table)
-    with pytest.raises(RuntimeError, match="no longer repeats"):
         r.forward()
     assert r.calls == []
     # a KDA state the launches were not built for: on gfx942 every launched layer

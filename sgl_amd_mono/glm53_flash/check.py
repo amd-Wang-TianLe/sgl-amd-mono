@@ -36,9 +36,10 @@ launch's experts against what SGLang's own gate and top-k give for the LAUNCH's 
 input rows (the layer's MoE called a second time, routing only: ``gate_and_topk``),
 which is 0 rows for a launch that routes as SGLang does; the most of that router's
 8 experts a row of the step leaves out is judged (``route_same_input_missed``, which
-must be 0). With both comes the distance between the 8th and the 9th key of a row
-(``gap89``): a row routed elsewhere with a wide gap is a rule that differs, one with
-a narrow gap an input that does."""
+must be 0; where that router gives no answer for a MoE layer of a verify step it is
+not a number, which is a miss as well). With both comes the distance between the
+8th and the 9th key of a row (``gap89``): a row routed elsewhere with a wide gap is
+a rule that differs, one with a narrow gap an input that does."""
 
 from __future__ import annotations
 
@@ -442,9 +443,10 @@ def _route_again(L, fed: torch.Tensor, ref: dict):
     trace: the layer's own call had keyword arguments (hash ids, split-K partials),
     a waterfill balancer expands the picks, or the expert distribution recorder's
     hooks would count the rows twice. The hooks of ``reference`` are off by now. A
-    call that raises is logged as an error once and leaves the step's other checks
-    as they are: this comparison is the only one that calls into SGLang after the
-    launch."""
+    call that raises, or one that returns no picks, is logged as an error of its
+    layer, each time, and leaves the step's other checks as they are: this
+    comparison is the only one that calls into SGLang after the launch. Without an
+    answer the layer's ``route_same_input_missed`` is not a number (``compare``)."""
     mlp = L.module.mlp
     topk = getattr(mlp, "topk", None)
     why = None
@@ -471,20 +473,30 @@ def _route_again(L, fed: torch.Tensor, ref: dict):
     try:
         out = mlp.gate_and_topk(fed, None, None, False)
     except Exception as exc:  # noqa: BLE001 (whatever SGLang's router raises)
-        why = f"its call raised {type(exc).__name__}: {str(exc)[:200]}"
-        if why not in _NOT_AGAIN:
-            _NOT_AGAIN.add(why)
-            logger.error(
-                "monokernel check: SGLang's router could not be run on the launch's "
-                "FFN input rows (route_same_input): %s",
-                why,
-            )
+        logger.error(
+            "monokernel check: layer %d: SGLang's router could not be run on the "
+            "launch's FFN input rows (route_same_input): its call raised %s: %s",
+            L.i,
+            type(exc).__name__,
+            str(exc)[:200],
+        )
         return None
     ids = getattr(out, "topk_ids", None)
     weights = getattr(out, "topk_weights", None)
     if ids is None or weights is None:
+        logger.error(
+            "monokernel check: layer %d: SGLang's router returned no picks for the "
+            "launch's FFN input rows (route_same_input)",
+            L.i,
+        )
         return None
     return ids, weights, getattr(out, "router_logits", None)
+
+
+def _routes(L) -> bool:
+    """Whether the layer's FFN is a MoE with a router: its ``mlp`` has a top-k (the
+    one ``reference`` hooks)."""
+    return getattr(getattr(L.module, "mlp", None), "topk", None) is not None
 
 
 def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
@@ -511,7 +523,8 @@ def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
 # step's KDA state: the verify scratch (``inter_rec``, ``inter_conv``) and how far
 # the launch moved the committed state (``committed``, which must be 0); of a MoE's
 # routing of the launch's own FFN input rows, the most of SGLang's 8 experts a row
-# leaves out (``route_same_input_missed``, which must be 0)
+# leaves out (``route_same_input_missed``, which must be 0, and is not a number
+# where SGLang's router gives no answer)
 REPORTED = {
     "kda": (
         "streams",
@@ -665,7 +678,9 @@ def compare(
     if get_parallel().tp_rank != 0:
         return
     outputs = _outputs("streams", streams, ref["streams"])
-    outputs["streams"]["bf16_diff"] = _bf16_differ(streams, ref["streams"])[0]
+    if verify > 1:
+        # a verify step's line; a decode step's names the three distances only
+        outputs["streams"]["bf16_diff"] = _bf16_differ(streams, ref["streams"])[0]
     regions = _regions(L, forward_batch, S, state_idx, verify)
     for name, (t, idx) in regions.items():
         outputs.update(_outputs(name, t[idx], ref[name]))
@@ -704,8 +719,8 @@ def compare(
                 more["route_same_input.gap89"] = gap
                 theirs = again[0].long().sort(dim=1).values
                 ours = mine[0].long().sort(dim=1).values
-                for s, missed in enumerate(rows["route.missed"]):
-                    if missed:
+                for s, left_out in enumerate(rows["route.missed"]):
+                    if left_out:
                         logger.info(
                             "monokernel check layer %d row %d: on its own FFN input the "
                             "launch routes to %s, SGLang's router to %s; SGLang's keys "
@@ -719,6 +734,24 @@ def compare(
                             k9[s].item(),
                             e9[s].item(),
                         )
+    if verify > 1 and _routes(L) and "route_same_input_missed" not in outputs:
+        # no answer of SGLang's router for the launch's rows (``_route_again`` says
+        # why), no picks of the layer's own top-k to begin with, or no FFN input
+        # rows of the layer to ask the router with: not a number, which is past the
+        # value's bound. The bound is not skipped in silence
+        if "route" not in ref:
+            logger.error(
+                "monokernel check: layer %d: the top-k of SGLang's layer returned no "
+                "picks: the launch's routing is not compared",
+                L.i,
+            )
+        elif fed is None:
+            logger.error(
+                "monokernel check: layer %d: the FFN input rows of SGLang's layer "
+                "were not seen: its router is not asked for the launch's rows",
+                L.i,
+            )
+        outputs["route_same_input_missed"] = {"max_abs": float("nan")}
     values = {
         f"{L.kind}.{out}.{metric}": v
         for out, ms in outputs.items()

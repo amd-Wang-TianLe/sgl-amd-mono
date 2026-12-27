@@ -17,10 +17,12 @@ routed a row to (read from its scratch) against the ones SGLang's top-k picked, 
 row's 8 as a set. SGLang's layer routes its own FFN input rows; what its gate and
 top-k give for the LAUNCH's rows is asked of the layer's MoE a second time
 (``gate_and_topk``, after the check's hooks are off), unless that call would not be
-the forward's own or would leave a trace. The f32 MLP the dense launches are held
-against reads its FP8 weights as gfx942 holds them (E4M3FNUZ)."""
+the forward's own or would leave a trace; without its answer the value that is
+judged of it is not a number, which misses its bound. The f32 MLP the dense launches
+are held against reads its FP8 weights as gfx942 holds them (E4M3FNUZ)."""
 
 import importlib
+import math
 import re
 from types import SimpleNamespace
 
@@ -607,6 +609,30 @@ def test_the_share_of_values_that_differ_as_bf16(flash):
     assert check._bf16_differ(a[:, :0], b[:, :0], 2) == [0.0, 0.0]
 
 
+def test_a_decode_step_s_line_has_no_share_of_bf16_values(flash, monkeypatch, caplog):
+    # the share of values that differ as bf16 is a verify step's: a decode step's
+    # line, the other ISA's, names the streams' three distances as it did
+    import sglang.srt.runtime_context as runtime_context
+
+    check = importlib.import_module(f"{PACKAGE}.check")
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
+    )
+    monkeypatch.setattr(check, "_regions", lambda *args: {})
+    L = SimpleNamespace(i=4, kind="kda", module=None)
+    streams = torch.arange(8.0).view(2, 4)
+    ref, positions = {"streams": streams + 1}, torch.tensor([5, 6])
+    names = {}
+    for verify in (1, 2):
+        caplog.clear()
+        with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+            check.compare(L, ref, streams, None, positions, None, 2, None, verify)
+        names[verify] = list(_logged(caplog, LAYER)[4])
+    distances = ["kda.streams.cosine", "kda.streams.rel", "kda.streams.max_abs"]
+    assert names[1] == distances
+    assert names[2] == distances + ["kda.streams.bf16_diff"]
+
+
 def test_a_committed_state_is_held_to_the_bit(flash):
     check = importlib.import_module(f"{PACKAGE}.check")
     state = torch.zeros(4, 2)
@@ -866,9 +892,19 @@ def test_sglang_s_router_is_not_asked_again_where_that_is_not_its_own_call(
     lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
     # the layer's own picks are compared as before; its router is not asked again
     assert "kda.route.differ" in lines[8] and "route.missed" in rows[8]
-    assert not [n for n in list(lines[8]) + list(rows[8]) if "route_same_input" in n]
     assert mlp.asked == []
-    said = [m for m in caplog.messages if "route_same_input" in m]
+    # so the one value that is judged of that comparison is not a number, which is
+    # past its bound: the bound is not skipped in silence. Nothing else of it is there
+    same_input = [n for n in list(lines[8]) + list(rows[8]) if "route_same_input" in n]
+    assert same_input == ["kda.route_same_input_missed.max_abs"]
+    assert math.isnan(lines[8]["kda.route_same_input_missed.max_abs"][0])
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check violation: layer 8 kda.route_same_input_missed.max_abs = "
+        "nan, bound 0"
+    ]
+    # and why is said, once
+    said = [m for m in caplog.messages if m.startswith("monokernel check: ")]
     assert said == [
         "monokernel check: SGLang's router is not run on the launch's FFN input "
         f"rows (route_same_input): {why}"
@@ -895,17 +931,24 @@ def test_a_router_that_raises_when_asked_again_is_an_error_of_its_own(
     with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
         r.forward()
     lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
-    # both layers' other values are there, the comparison is not; the error is said
-    # once, not a layer
+    # both layers' other values are there; of the comparison only the value that is
+    # judged, which is not a number. The error is said of each layer, and each
+    # layer's value is past its bound
+    want = []
     for i in (8, 9):
         assert "kda.route.differ" in lines[i] and "kda.streams.rel" in lines[i]
-        assert not [n for n in list(lines[i]) + list(rows[i]) if "same_input" in n]
+        same_input = [n for n in list(lines[i]) + list(rows[i]) if "same_input" in n]
+        assert same_input == ["kda.route_same_input_missed.max_abs"]
+        assert math.isnan(lines[i]["kda.route_same_input_missed.max_abs"][0])
+        want += [
+            f"monokernel check: layer {i}: SGLang's router could not be run on the "
+            "launch's FFN input rows (route_same_input): its call raised "
+            "RuntimeError: no such kernel for 12 rows",
+            f"monokernel check violation: layer {i} "
+            "kda.route_same_input_missed.max_abs = nan, bound 0",
+        ]
     errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
-    assert errors == [
-        "monokernel check: SGLang's router could not be run on the launch's FFN "
-        "input rows (route_same_input): its call raised RuntimeError: no such kernel "
-        "for 12 rows"
-    ]
+    assert errors == want
 
 
 def test_a_top_k_that_returns_no_ids_is_not_compared(flash, monkeypatch, caplog):
@@ -915,8 +958,53 @@ def test_a_top_k_that_returns_no_ids_is_not_compared(flash, monkeypatch, caplog)
     monkeypatch.setattr(r.check, "moe_slots", lambda L, W, S: pytest.fail("not read"))
     with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
         r.forward()
-    assert not [name for name in _logged(caplog, LAYER)[8] if "route" in name]
+    # no routing is compared, which is said; the one value of it that has a bound is
+    # not a number, past that bound
+    line = _logged(caplog, LAYER)[8]
+    judged = "kda.route_same_input_missed.max_abs"
+    assert [name for name in line if "route" in name] == [judged]
+    assert math.isnan(line[judged][0])
     assert not [name for name in _logged(caplog, BY_ROW)[8] if "route" in name]
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check: layer 8: the top-k of SGLang's layer returned no picks: "
+        "the launch's routing is not compared",
+        f"monokernel check violation: layer 8 {judged} = nan, bound 0",
+    ]
+
+
+def test_a_routing_whose_ffn_input_rows_were_not_seen_is_not_judged_in_silence(
+    flash, monkeypatch, caplog
+):
+    # the layer's own picks came back, the rows its MoE was called with did not: the
+    # picks are compared, the router is not asked for the launch's rows, and the
+    # value that is judged of that comparison is not a number
+    import sglang.srt.runtime_context as runtime_context
+
+    check = importlib.import_module(f"{PACKAGE}.check")
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
+    )
+    monkeypatch.setattr(check, "_regions", lambda *args: {})
+    theirs, mine = _routing()
+    monkeypatch.setattr(check, "moe_slots", lambda L, W, S: mine)
+    # (a stand-in layer whose MoE has a router; no state rows to compare)
+    module = SimpleNamespace(mlp=SimpleNamespace(topk=object()))
+    L = SimpleNamespace(i=8, kind="kda", kda=False, module=module)
+    streams = torch.arange(48.0).view(12, 4)
+    ref = {"streams": streams + 1, "route": theirs}
+    out, positions = (torch.zeros(12, 1),), torch.arange(12)
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        check.compare(L, ref, streams, out, positions, None, 12, None, 6)
+    line = _logged(caplog, LAYER)[8]
+    judged = "kda.route_same_input_missed.max_abs"
+    assert "kda.route.differ" in line and math.isnan(line[judged][0])
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check: layer 8: the FFN input rows of SGLang's layer were not "
+        "seen: its router is not asked for the launch's rows",
+        f"monokernel check violation: layer 8 {judged} = nan, bound 0",
+    ]
 
 
 def test_a_row_s_experts_are_compared_as_a_set(flash):
