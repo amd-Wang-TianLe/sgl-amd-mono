@@ -239,6 +239,28 @@ def _steps(log: str) -> list:
     return [sorted(s) for s in steps]
 
 
+# the server's line once its warm-up request is answered
+READY = "The server is fired up and ready to roll!"
+# its line of a decode step (it logs one step in 40 unless told otherwise)
+DECODE = re.compile(r"Decode batch, #running-req: (\d+), ")
+
+
+def _crossings(log: str) -> tuple:
+    """Of the decode steps a server logged once it was ready: how many were of 1 to
+    ``COVERED`` requests (the launches') and how many of more (SGLang's forward), and
+    how often two that follow each other went from more to the launches', and back."""
+    ready = log.find(READY)
+    requests_of = DECODE.findall(log[ready:]) if ready >= 0 else []
+    ours = [int(n) <= COVERED for n in requests_of]
+    pairs = list(zip(ours, ours[1:]))
+    return (
+        sum(ours),
+        len(ours) - sum(ours),
+        pairs.count((False, True)),
+        pairs.count((True, False)),
+    )
+
+
 # ---------------------------------------------------------------- against stock
 def _per_question(run_dir: Path) -> dict:
     """{question id: answered right}, from sgl-eval's per-sample dump, as the CI's
@@ -471,6 +493,18 @@ class _AgainstStock:
         # steps of 1 and of 2 requests on every rank, and of no other rows
         self.assertEqual(_steps(on), [MIXED_STEPS] * RANKS)
         self.assertNotIn("monokernel glm53_flash", self.arms[False]["log"])
+        if self.THREADS > COVERED:
+            # with more requests at a time than the launches cover, the batch stepped
+            # past them and back while the arm was measured: of the steps the server
+            # logged, some were the launches' and some SGLang's, and it went from
+            # one to the other both ways
+            crossed = _crossings(on)
+            print(
+                f"decode steps logged, {self.THREADS} requests at a time: {crossed[0]} "
+                f"of 1 to {COVERED} requests, {crossed[1]} of more; from more to those "
+                f"{crossed[2]} times, back {crossed[3]} times"
+            )
+            self.assertGreater(min(crossed), 0, crossed)
 
     def test_gsm8k_question_by_question(self):
         (m_off, off), (m_on, on) = self._both("gsm8k")
@@ -981,8 +1015,6 @@ FAULT_AFTER = 400
 # the request that meets the stall: a verify step gives a request ``VERIFY_ROWS``
 # tokens at most, so this many are more than ``FAULT_AFTER`` steps of its width
 FAULT_TOKENS = 4096
-# the server's line once its warm-up request is answered
-READY = "The server is fired up and ready to roll!"
 # a GPU fault's address, as ROCm prints it
 FAULT = re.compile(r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))")
 EARLY = (
