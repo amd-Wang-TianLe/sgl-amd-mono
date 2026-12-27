@@ -59,8 +59,8 @@ a NaN; ``--check-band`` (``kda``, ``dense``): pre-activations next to that overf
 where 1 + exp(-x) is finite and its reciprocal is below the smallest normal f32 (-88.5,
 -88, -87.5): the KDA conv SiLU, the beta gate, the output gate and both mHC post gates
 are the bits SGLang's own functions make of the launch's inputs (``band_gfx942.py``);
-``--shuffled`` (``--check-band`` on ``dense``; ``--check-embed`` with ``--verify`` L;
-``--replays`` with ``--verify`` L on ``dense`` or ``embed``):
+``--shuffled`` (``--check-band`` and ``--digest`` on ``dense``; ``--check-embed``
+with ``--verify`` L; ``--replays`` with ``--verify`` L on ``dense`` or ``embed``):
 the check's dense launches take AITER-shuffled FP8 weights, the layout a server's
 dense launches read (``FlashBuild.dense_shuffled``; without it they are row-major);
 ``--report-kda`` (``kda``, ``dense``): a report that judges nothing, how many head
@@ -72,7 +72,9 @@ against SGLang's function on the launch's own values (``boundary_gfx942.py``);
 ``--digest FILE``: compares the digests of a
 launch's outputs and writes on fixed inputs with the ones recorded in FILE.json
 (what a later version that keeps the arithmetic must reproduce); a launch that is
-not in the table fails, and ``--record-digest`` records it.
+not in the table fails, and ``--record-digest`` records it; with ``--stop`` the
+launch is built with the stop a server's has, with ``--shuffled`` a dense one takes
+AITER-shuffled FP8, and either must give the digests recorded under its name.
 
 ``--timeline N``: where a launch's time goes, stage by stage. A step of ``--layers``
 launches of one kind in the form a server builds (``--verify`` L rows a request,
@@ -3412,31 +3414,37 @@ def check_widths(args, rank, tp, group, device) -> bool:
     """The units (a request's rows; a row) the two widths of ``--check-widths A,B``
     share come out the same bytes at both, on the same inputs and state (drawn once,
     for the larger width): a row's result does not depend on how many rows share the
-    step. The launch's four outputs are reported apart (x, residual, post, comb)."""
+    step. The launch's four outputs are reported apart (x, residual, post, comb). So
+    do what those units write: a request's verify scratch rows, a row's state slot."""
     kind, L = args.kind, max(args.verify, 1)
     if kind in ("ffn", "head"):
         L = 1
     widths = [int(v) for v in args.check_widths.split(",")]
     n = min(widths) // L * L
-    outs, ok = [], True
+    outs, writes, ok = [], [], True
     for W in widths:
         rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
         order = list(range(W // L))
-        out, _, words = _run_units(
+        out, held, words = _run_units(
             rt, op, kind, W, L, tp, device, order, pool=max(widths)
         )
         ok = ok and not any(words)
         outs.append([t[:n] for t in out])
+        # a request's scratch rows are at its place in the step; a row's state is in
+        # the slot after the padding slot's
+        writes.append([t[: n // L] if L > 1 else t[1 : n + 1] for t in held])
         rt.close()
-    same = [torch.equal(a, b) for a, b in zip(*outs)]
+    same = [_same_bytes(a, b) for a, b in zip(*outs)]
+    wrote = [_same_bytes(a, b) for a, b in zip(*writes)]
     diff = [_max_diff(a, b) for a, b in zip(*outs)]
     rows = [sum(int(torch.equal(a[r], b[r])) for r in range(n)) for a, b in zip(*outs)]
     print(
         f"rank {rank}: {kind} rows 0 .. {n - 1} at widths {args.check_widths}: outputs "
-        f"the same bytes {same} (rows equal {rows} of {n}; largest difference {diff})",
+        f"the same bytes {same} (rows equal {rows} of {n}; largest difference {diff}); "
+        f"their writes the same bytes {wrote}",
         flush=True,
     )
-    return ok and all(same)
+    return ok and all(same) and all(wrote)
 
 
 # ``--check-saturated``: where ``saturated_weights`` puts the decay gate
@@ -4055,12 +4063,23 @@ def check_entry(args, rank, tp, group, device) -> bool:
     x). The outputs are the same bytes; the transposed permutation's are not. A -0.0
     handed in gives the bytes +0.0 gives (the seam's sum starts from +0.0). The MoE
     launch alone (``ffn``) returns its seam's streams as its ``residual`` output:
-    there the streams handed in come back bit for bit, a -0.0 as +0.0."""
+    there the streams handed in come back bit for bit, a -0.0 as +0.0.
+
+    With ``--verify`` L (``kda``, ``dense``): the same of the verify launch, which is
+    what a server's step runs after such a layer. The row of the edge values is then
+    the last row of the last request: a request's rows share its recurrent state,
+    and what overflows in one row reaches the rows after it."""
     kind, W = args.kind, args.rows
     if kind not in ("ffn", "kda", "dense"):
         raise SystemExit("--check-entry takes --kind ffn, kda or dense")
-    rt, op = _unit_runtime(args, kind, W, 1, rank, tp, group, device)
-    order = list(range(W))
+    L = max(args.verify, 1) if kind != "ffn" else 1
+    if W % L:
+        raise SystemExit("--check-entry --verify L takes whole requests of L rows")
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    order = list(range(W // L))
+    # the row that spans the whole exponent range, and the rows that must stay finite
+    edge = W - 1 if L > 1 else 0
+    rest = [r for r in range(W) if r != edge]
     p = [1, 2, 3, 0]
     assert HC_MULT == len(p)
     eye = torch.eye(HC_MULT, device=device)
@@ -4068,17 +4087,18 @@ def check_entry(args, rank, tp, group, device) -> bool:
     tiny = torch.finfo(torch.bfloat16).tiny
 
     def planted(res, zero=0.0):
-        """``res`` with every value's exponent redrawn (row 0: over the whole range;
-        the other rows: +-40), no subnormal; row 0's streams start with the edge
-        values; every stream holds +0.0 in column 4 and ``zero`` in column 5."""
+        """``res`` with every value's exponent redrawn (the edge row: over the whole
+        range; the other rows: +-40), no subnormal; the edge row's streams start with
+        the edge values; every stream holds +0.0 in column 4 and ``zero`` in column
+        5."""
         g = _gen(23, device)
         e = torch.randint(-40, 41, res.shape, generator=g, device=device)
-        e[0] = torch.randint(-100, 101, res.shape[1:], generator=g, device=device)
+        e[edge] = torch.randint(-100, 101, res.shape[1:], generator=g, device=device)
         r = (res.float() * torch.exp2(e.float())).clamp(-big, big)
         low = (r != 0) & (r.abs() < tiny)
         r = torch.where(low, torch.copysign(torch.full_like(r, tiny), r), r)
         for c, v in enumerate((big, -big, tiny, -tiny)):
-            r[0, :, c] = v
+            r[edge, :, c] = v
         r[:, :, 4] = 0.0
         r[:, :, 5] = zero
         return r.bfloat16()
@@ -4124,7 +4144,7 @@ def check_entry(args, rank, tp, group, device) -> bool:
             entry("entry x", lambda x, res: x[:, None, :].expand(-1, HC_MULT, -1)),
         ),
     ):
-        out, _, words = _run_units(rt, op, kind, W, 1, tp, device, order, shape=shape)
+        out, _, words = _run_units(rt, op, kind, W, L, tp, device, order, shape=shape)
         ok = ok and not any(words)
         runs[name] = out
     ok = ok and resident(rt, rank)
@@ -4133,9 +4153,10 @@ def check_entry(args, rank, tp, group, device) -> bool:
         return all(_same_bytes(u, v) for u, v in zip(runs[a], runs[b]))
 
     as_perm = same("entry", "permuting")
-    # the rows past row 0 tell the two permutations apart, on finite outputs
+    # the rows other than the edge row tell the two permutations apart, on finite
+    # outputs
     control = not all(
-        _same_bytes(u[1:], v[1:]) for u, v in zip(runs["entry"], runs["transposed"])
+        _same_bytes(u[rest], v[rest]) for u, v in zip(runs["entry"], runs["transposed"])
     )
     neg_zero = same("entry", "entry -0")
     as_post = same("entry x", "post only")
@@ -4143,14 +4164,14 @@ def check_entry(args, rank, tp, group, device) -> bool:
         bool(torch.isfinite(t.float()).all())
         for name in ("entry x", "post only")
         for t in runs[name]
-    ) and all(bool(torch.isfinite(t[1:].float()).all()) for t in runs["entry"])
+    ) and all(bool(torch.isfinite(t[rest].float()).all()) for t in runs["entry"])
     print(
-        f"rank {rank}: {kind} at {W} rows: the entry (x 0, post 1, comb I) on streams "
-        f"R[p(j)] over the exponent range (row 0: the largest, the smallest normal; "
-        f"+0.0 in every stream) equals the launch of post 0 and a permuting comb "
-        f"{as_perm} (the transposed permutation differs {control}); a -0.0 handed in "
-        f"gives the bytes of +0.0 {neg_zero}; on streams x equals the launch of post "
-        f"1 and comb 0 {as_post}; the rows past row 0 finite {finite}",
+        f"rank {rank}: {kind} at {W} rows (verify {L}): the entry (x 0, post 1, comb "
+        f"I) on streams R[p(j)] over the exponent range (row {edge}: the largest, the "
+        f"smallest normal; +0.0 in every stream) equals the launch of post 0 and a "
+        f"permuting comb {as_perm} (the transposed permutation differs {control}); a "
+        f"-0.0 handed in gives the bytes of +0.0 {neg_zero}; on streams x equals the "
+        f"launch of post 1 and comb 0 {as_post}; the other rows finite {finite}",
         flush=True,
     )
     ok = ok and as_perm and control and neg_zero and as_post and finite
@@ -4189,7 +4210,13 @@ def check_digest(args, rank, tp, group, device) -> bool:
     run that meant to compare and found nothing to compare with). A later version of the launch
     that keeps the arithmetic reproduces every digest; a change of any sum's order
     or rounding does not. With ``--pad-rows`` the trailing requests they reach into
-    are pad requests (an entry of its own in the table)."""
+    are pad requests (an entry of its own in the table).
+
+    The table's launches are built without the stop and its dense ones on row-major
+    FP8. ``--stop`` builds the launch with the stop, as a server's is (a failed wait
+    then faults in place of setting an error word), and ``--shuffled`` (``dense``)
+    takes AITER-shuffled FP8, the layout a server's dense launches read: neither is
+    another entry, the launch must give the digests recorded under its name."""
     import json
 
     kind, W, L = args.kind, args.rows, max(args.verify, 1)
@@ -4197,7 +4224,7 @@ def check_digest(args, rank, tp, group, device) -> bool:
         raise SystemExit("--digest takes --kind ffn, kda, dense or head")
     if kind in ("ffn", "head"):
         L = 1
-    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device, stop=args.stop)
     units = W // L - (args.pad_rows + L - 1) // L
     out, held, words = _run_units(rt, op, kind, W, L, tp, device, list(range(units)))
     ok = resident(rt, rank) and not any(words)
@@ -4428,6 +4455,11 @@ def run_check(argv, rank, tp, group, device) -> int:
         help="with --digest: record a launch that is not in the table yet",
     )
     ap.add_argument(
+        "--stop",
+        action="store_true",
+        help="with --digest: the launch built with the stop, as a server's is",
+    )
+    ap.add_argument(
         "--ep",
         action="store_true",
         help="expert parallel: 288 / tp whole routed experts a rank and its slice of "
@@ -4509,17 +4541,20 @@ def run_check(argv, rank, tp, group, device) -> int:
             "--timeline-off, --timeline-out, --shared-weights, --no-stop, --twin and "
             "--pool go with --timeline N"
         )
+    if not args.digest and (args.record_digest or args.stop):
+        raise SystemExit("--record-digest and --stop go with --digest FILE")
     EP, EP_LOCAL, MAJOR = args.ep, args.ep_local, args.expert_major
     assert not (EP and EP_LOCAL)
     assert not MAJOR or EP or EP_LOCAL, "--expert-major takes --ep (or --ep-local)"
     ACT_GAIN = args.act_gain
     if tp == 1:
         raise SystemExit("one process cannot run a check: the launches take 4 ranks")
-    # --shuffled is taken by three checks, and only as the check that runs (the first of
+    # --shuffled is taken by four checks, and only as the check that runs (the first of
     # the table below that was asked for): with any other, or with none, it is refused
     shuffled_with = (
-        "--shuffled goes with --check-band on --kind dense, with --check-embed "
-        "--verify L and with --replays --verify L on --kind dense or embed"
+        "--shuffled goes with --check-band and --digest on --kind dense, with "
+        "--check-embed --verify L and with --replays --verify L on --kind dense or "
+        "embed"
     )
     for flag, check in (
         (args.timeline, check_timeline),
@@ -4549,7 +4584,7 @@ def run_check(argv, rank, tp, group, device) -> int:
     ):
         if flag:
             if args.shuffled and not (
-                (check is check_band and args.kind == "dense")
+                (check in (check_band, check_digest) and args.kind == "dense")
                 or (check is check_embed and args.verify > 1)
                 or (
                     check is check_replays
@@ -4561,11 +4596,18 @@ def run_check(argv, rank, tp, group, device) -> int:
             return 0 if check(args, rank, tp, group, device) else 1
     if args.shuffled:
         raise SystemExit(shuffled_with)
+    # the state a launch writes is its KDA layer's: the MoE alone and the tail have
+    # none, and no pad rows that this check would see
+    if (args.writes or args.pad_rows) and args.kind not in ("kda", "dense", "embed"):
+        raise SystemExit(
+            "--writes and --pad-rows take a launch with a KDA state here: --kind "
+            "kda, dense or embed"
+        )
     rt, launches, _, ins = build(args, args.kind, rank, tp, group, device)
     op, extra = launches[0]
     outs, written = [], True
     for n in range(args.launches):
-        if args.writes and n == 0 and args.kind in ("kda", "dense"):
+        if args.writes and n == 0:
             from msgspec.structs import asdict
 
             held = asdict(extra["state"])
@@ -4578,7 +4620,7 @@ def run_check(argv, rank, tp, group, device) -> int:
         print(f"rank {rank} launch {n}: error words {words}", flush=True)
         if any(words):
             return 1
-        if args.writes and n == 0 and args.kind in ("kda", "dense"):
+        if args.writes and n == 0:
             written = writes_only_its_rows(extra, before)
             print(f"rank {rank}: writes only its rows {written}", flush=True)
     xs = [torch.zeros_like(outs[-1][0]) for _ in range(tp)]

@@ -21,9 +21,10 @@ rule on gfx942: one f32 scale a 128-value block, its largest magnitude times
 f32(1 / 240)), and the FP8 bytes and scales the launch makes of its FFN input rows and
 mids are AITER's on the same rows. The same inputs twice give the same bytes, and a
 row's (a request's) outputs and writes do not change when the other rows change or the
-rows are permuted; a request's rows come out the same bytes at both widths; the
-recorded outputs (``glm53_flash/recorded``) are reproduced, and a launch recorded
-into an empty table gets the entry the committed table holds.
+rows are permuted; a request's rows and what they write come out the same bytes at
+both widths; the recorded outputs (``glm53_flash/recorded``) are reproduced, also by
+launches built as a server's are (with the stop; the dense layer on shuffled FP8),
+and a launch recorded into an empty table gets the entry the committed table holds.
 
 The MoE runs under expert parallel only (``--ep``: SGLang's ``--ep-size 4`` on MI300X,
 a rank holding 72 whole routed experts and its slice of the shared one; gfx942 has no
@@ -277,9 +278,11 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
             self._run(*args, "--rows", str(w))
 
     def test_each_launch_kind(self):
-        # the last row a pad row
-        for kind in ("dense", "embed", "head"):
+        # the last row a pad row: the launch writes its valid rows' state and no other
+        for kind in ("dense", "embed"):
             self._widths("--kind", kind, "--pad-rows", "1", "--writes")
+        # the tail has no state to write and no pad rows
+        self._widths("--kind", "head")
 
     def test_shuffled_fp8_projections_match_row_major(self):
         self._widths("--kind", "dense", "--compare-shuffled")
@@ -384,8 +387,9 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         self._widths("--kind", "ffn", *major, "--act-gain", "4", *fused)
 
     def test_expert_parallel_launches(self):
-        for kind in ("ffn", "kda"):
-            self._widths("--kind", kind, "--ep", "--pad-rows", "1", "--writes")
+        # the MoE alone has no state; the KDA layer's last row a pad row
+        self._widths("--kind", "ffn", "--ep")
+        self._widths("--kind", "kda", "--ep", "--pad-rows", "1", "--writes")
         self._widths("--kind", "ffn", "--ep", "--check-routing")
         self._widths("--kind", "kda", "--ep", "--verify", "6")
         self._widths("--kind", "kda", "--ep", "--layers", "4", "--replays", "20")
@@ -479,6 +483,15 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         for name, entry in recorded.items():
             self.assertEqual(entry, committed.get(name), name)
 
+    def test_a_servers_forms_reproduce_the_recorded_outputs(self):
+        # the table's launches are built without the stop, its dense ones on
+        # row-major FP8. A server's have the stop and read AITER-shuffled dense FP8:
+        # the KDA layer with the expert-major MoE and the dense layer, built so, give
+        # the digests recorded under their names
+        served = ("--verify", "6", "--stop", "--digest", str(RECORDED))
+        self._widths("--kind", "kda", "--ep", "--expert-major", *served)
+        self._widths("--kind", "dense", "--shuffled", *served)
+
     # ---- the expert-major MoE stages: every row the row-major stages' bytes
     def test_expert_major_equals_row_major_on_steered_routings(self):
         # every row the same experts, all on one rank, pairs, a pool, none shared
@@ -507,8 +520,8 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
     def test_expert_major_launches(self):
         major = ("--ep", "--expert-major")
         self._widths("--kind", "ffn", *major, "--check-moe")
-        for kind in ("ffn", "kda"):
-            self._widths("--kind", kind, *major, "--pad-rows", "1", "--writes")
+        self._widths("--kind", "ffn", *major)
+        self._widths("--kind", "kda", *major, "--pad-rows", "1", "--writes")
         self._widths("--kind", "kda", *major, "--verify", "6")
         self._widths("--kind", "kda", *major, "--layers", "4", "--replays", "20")
         self._widths("--kind", "ffn", *major, "--check-twice")
@@ -522,6 +535,9 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         self._run("--kind", "kda", *major, "--verify", "6", "--check-widths", pair)
         self._run("--kind", "ffn", *major, "--check-widths", pair)
         self._widths("--kind", "kda", *major, "--check-entry")
+        # and of the verify launch, which is what a server's step runs after a layer
+        # outside the launches
+        self._widths("--kind", "kda", *major, "--verify", "6", "--check-entry")
 
     def test_the_entry_after_a_layer_outside_the_launches(self):
         # the mixed step: x = 0, post = 1, comb = I and the streams of SGLang's layer
