@@ -705,56 +705,97 @@ class TestMonokernelEager(CustomTestCase):
 
 
 # ---------------------------------------------------------------- the launch checks
-# rank 0's line of a launched layer's check (the layer, its step's rows, its values)
-# and of the tail's (``check.py``)
+# rank 0's line of a launched layer's check (the layer, its kind, its step's rows, its
+# values) and of the tail's (``check.py``). A value ends before the stamp of another
+# rank's line, which may stand behind it on the same line of the log
 CHECK_LAYER = re.compile(
-    r"monokernel check layer (\d+) \((?:kda|dense), (\d+) rows, positions "
-    r"\d+\.\.\d+\): (.*)"
+    r"monokernel check layer (\d+) \((kda|dense), (\d+) rows, positions "
+    r"\d+\.\.\d+\): ([^\n\[]*)"
 )
-CHECK_TAIL = re.compile(r"monokernel check tail \((\d+) rows\): (.*)")
-# the values of a verify step that ``spec.NUMERICS`` bounds: what a launch writes
-# (the streams, the verify scratch), the committed state it must leave, its routing
-# of its own FFN input rows, a dense layer's MLP, and the tail's logits
-JUDGED = {
-    "kda.streams.cosine",
-    "kda.inter_rec.rel",
-    "kda.inter_conv.rel",
-    "kda.committed.max_abs",
-    "kda.route_same_input_missed.max_abs",
-    "dense.streams.rel",
-    "dense.inter_rec.rel",
-    "dense.inter_conv.rel",
-    "dense.committed.max_abs",
-    "dense.x_vs_fp32.rel",
-    "dense.mlp_in.rel",
-    "head.logits.rel",
-    "head.logits_vs_fp32.rel",
-}
+CHECK_TAIL = re.compile(r"monokernel check tail \((\d+) rows\): ([^\n\[]*)")
 
 
-def _checked(log: str) -> dict:
+def _numerics() -> dict:
+    """The bounds of ``spec.NUMERICS`` by name, read in a process of its own, as
+    ``_devices`` asks for the cards: importing the spec asks for the device, and this
+    process holds no GPU context while its servers fill the cards."""
+    code = (
+        "import json\n"
+        "from sgl_amd_mono.glm53_flash.spec import NUMERICS\n"
+        "print(json.dumps(dict(NUMERICS.bounds)))"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    if run.returncode != 0:
+        raise AssertionError(f"spec.NUMERICS could not be read: {run.stderr[-2000:]}")
+    return json.loads(run.stdout.strip().splitlines()[-1])
+
+
+def _judged(bounds: dict) -> dict:
+    """{the kind of a check line: {a value's name: its bound}}: the bounds of
+    ``spec.NUMERICS`` a mixed step's lines are held to. A KDA layer's, a dense layer's
+    and the tail's (``head``): gfx942 builds no sparse-attention launch. Not those of
+    the state a decode step writes (``conv``, ``state``): a verify step writes the
+    scratch instead (``inter_rec``, ``inter_conv``)."""
+    judged = {"kda": {}, "dense": {}, "head": {}}
+    for name, bound in bounds.items():
+        kind, out, _ = name.split(".")
+        if kind in judged and out not in ("conv", "state"):
+            judged[kind][name] = bound
+    return judged
+
+
+def _inside(name: str, value: float, bound: float) -> bool:
+    """As ``check.py`` judges a value: a cosine at least its bound, any other at most
+    its bound; one that is not a number is past it."""
+    return value >= bound if name.endswith(".cosine") else value <= bound
+
+
+def _worst(name: str, values: list) -> float:
+    """The worst of a name's values: one that is not a number where there is one,
+    else the smallest of a cosine and the largest of any other."""
+    for value in values:
+        if value != value:
+            return value
+    return min(values) if name.endswith(".cosine") else max(values)
+
+
+def _checked(log: str, bounds: dict) -> dict:
     """What a server's log says of its launch checks: the layers checked, by the rows
     of their step; the rows of the steps whose tail was checked; every value, by its
-    name; the violations; and the check's own lines (an error of the check, or a
-    comparison it could not make)."""
-    layers, tails, values = {}, set(), {}
-    lines = log.splitlines()
-    for line in lines:
-        layer = CHECK_LAYER.search(line)
-        tail = None if layer else CHECK_TAIL.search(line)
-        if layer:
-            layers.setdefault(int(layer.group(2)), set()).add(int(layer.group(1)))
-        elif tail:
-            tails.add(int(tail.group(1)))
+    name; the lines that lack a value ``bounds`` holds for their kind (``_judged``),
+    with the names they lack; the values past their bound; the violations the server
+    logged; and the check's own lines (an error of the check, or a comparison it
+    could not make)."""
+    judged = _judged(bounds)
+    layers, tails, values, lacking, outside = {}, set(), {}, [], []
+    found = [
+        (kind, f"layer {layer}", int(rows), fields)
+        for layer, kind, rows, fields in CHECK_LAYER.findall(log)
+    ]
+    found += [("head", "tail", int(rows), f) for rows, f in CHECK_TAIL.findall(log)]
+    for kind, what, rows, fields in found:
+        if kind == "head":
+            tails.add(rows)
         else:
-            continue
-        fields = layer.group(3) if layer else tail.group(2)
-        for name, value in re.findall(r"(\S+)=(\S+)", fields):
-            values.setdefault(name, []).append(float(value))
+            layers.setdefault(rows, set()).add(int(what.split()[1]))
+        got = {name: float(v) for name, v in re.findall(r"(\S+)=(\S+)", fields)}
+        for name, value in got.items():
+            values.setdefault(name, []).append(value)
+        missing = sorted(judged[kind].keys() - got.keys())
+        if missing:
+            lacking.append((what, rows, missing))
+        for name, bound in judged[kind].items():
+            if name in got and not _inside(name, got[name], bound):
+                outside.append((what, rows, name, got[name], bound))
+    lines = log.splitlines()
     return {
         "layers": {rows: sorted(found) for rows, found in layers.items()},
         "tails": tails,
         "values": values,
+        "lacking": lacking,
+        "outside": outside,
         "violations": [x for x in lines if "monokernel check violation: " in x],
         "own": [x for x in lines if "monokernel check: " in x],
     }
@@ -767,7 +808,9 @@ class TestMonokernelCheck(CustomTestCase):
         # norm and logits; a value past its bound is logged as a violation. Two
         # requests together (steps of 12 rows; of 2 and 5 pages, so their rows
         # differ), then one alone (steps of 6 rows)
+        bounds = _numerics()  # (first: a spec that cannot be read costs no start)
         para = "The river valley archive lists the flood height of every year. "
+        repeated = [f"Record {i}. " + para * (40 + 60 * i) for i in range(COVERED)]
         logs = _logs()
         process = _started(
             logs,
@@ -775,13 +818,13 @@ class TestMonokernelCheck(CustomTestCase):
             extra_args=["--disable-decode-cuda-graph"],
         )
         try:
-            for texts in (
-                [f"Record {i}. " + para * (40 + 60 * i) for i in range(COVERED)],
-                ["Record 9. " + para * 40],
+            for prompts in (
+                {"text": repeated},
+                {"text": ["Record 9. " + para * 40]},
             ):
                 _post(
                     {
-                        "text": texts,
+                        **prompts,
                         "sampling_params": {
                             "max_new_tokens": 32,
                             "temperature": 0,
@@ -795,20 +838,26 @@ class TestMonokernelCheck(CustomTestCase):
             log = _text(logs)
             for f in logs:
                 f.close()
-        got = _checked(log)
+        got = _checked(log, bounds)
         for name, values in sorted(got["values"].items()):
-            worst = min(values) if name.endswith(".cosine") else max(values)
-            print(f"{name}: worst {worst:.6g} of {len(values)}")
+            print(f"{name}: worst {_worst(name, values):.6g} of {len(values)}")
         # every launched layer and the tail, in steps of one request and of two
         launched = [i for i in range(45) if i not in OWN_LAYERS]
         self.assertEqual(got["layers"], {rows: launched for rows in WIDTHS})
         self.assertEqual(got["tails"], set(WIDTHS))
-        # the check made every comparison (its own lines say where it could not: a
-        # MoE's routing only where SGLang's router can be asked a second time), so
-        # each value that has a bound was reported; and none is past its bound
+        # the check made every comparison: its own lines say where it could not, and
+        # every line of a layer and of the tail holds every value of its kind that
+        # ``spec.NUMERICS`` bounds (each of the three kinds has such values)
         self.assertEqual(got["own"], [])
-        self.assertLessEqual(JUDGED, set(got["values"]))
+        self.assertEqual(
+            {kind for kind, held in _judged(bounds).items() if held},
+            {"kda", "dense", "head"},
+        )
+        self.assertEqual(got["lacking"], [], got["lacking"][:20])
+        # and none is past its bound: by the server's own lines, and by the lines'
+        # values against the same bounds
         self.assertEqual(got["violations"], [], "\n".join(got["violations"][:20]))
+        self.assertEqual(got["outside"], [], got["outside"][:20])
 
 
 # ---------------------------------------------------------------- bf16 KDA state
