@@ -33,8 +33,8 @@ import pytest
 ROOT = Path(find_spec("sglang").origin).resolve().parent
 
 # (file under the sglang package, definition) -> (sha256 prefix of its source, "new|old"
-# where the launch stands in for the definition as either SGLang version has it; what in
-# sgl_amd_mono/deepseek_v4 stands in for it or follows it)
+# where the launch stands in for the definition as each of those SGLang versions has
+# it; what in sgl_amd_mono/deepseek_v4 stands in for it or follows it)
 PINNED = {
     ("srt/models/deepseek_v4_platform_stage.py", "NonCudaDecoderMixin.forward"): (
         "41cbbdddd8cb7288",
@@ -43,9 +43,11 @@ PINNED = {
         "attention, the rest of the layer in the post launch)",
     ),
     # SGLang #60271: the switch in front of the fused verify store is gone; it was on by
-    # default, and that branch is the one that stays
+    # default, and that branch is the one that stays. SGLang #48093: the BF16 verify
+    # branch keeps kv as the strided slice of qkv_a on gfx1250 alone; on gfx950 the
+    # method runs the statements it ran
     ("srt/models/deepseek_v4.py", "MQALayer._forward_prepare"): (
-        "10f331281471fa25|241684749d7c188c",
+        "564bb2885f17f9ef|10f331281471fa25|241684749d7c188c",
         "the pre launch (the front and the compressors) and "
         "layer_launch.LayerForward._attention_after_pre, which runs the indexer's "
         "scoring as this method calls it",
@@ -54,9 +56,11 @@ PINNED = {
     # cp_decode_attn_mode is "dp". SGLang grants that mode to DeepSeek-V4.1 on SM90
     # alone (arg_groups/model_hook.py), so a routed step does not take the branch;
     # without it the same statements run. SGLang #60271: the error raised with the fused
-    # verify store switched off is gone, with the switch
+    # verify store switched off is gone, with the switch. SGLang #59149: the NPU's half
+    # of enable_multi_stream is a method call, made on the NPU alone; elsewhere the
+    # condition has the value it had
     ("srt/models/deepseek_v4.py", "MQALayer.forward"): (
-        "04cdfeed9bc0a3f3|f0bef75e07064fb1",
+        "d3d029efaefe8b9a|04cdfeed9bc0a3f3|f0bef75e07064fb1",
         "layer_launch.LayerForward._attention and _arm (the order: the prepare, the "
         "sparse attention on the pre launch's packed Q, wo_a, wo_b)",
     ),
@@ -130,9 +134,11 @@ PINNED = {
     ),
     # SGLang #56874: the shared experts on a second stream next to the routed ones,
     # for Mistral Large 4 on SM100 with the shared experts not fused; a served layer
-    # has them fused (layer_state.moe_blockers) and never takes that branch
+    # has them fused (layer_state.moe_blockers) and never takes that branch.
+    # SGLang #61552: the condition of the scale on the experts' output gains
+    # "not _is_mlu"; on HIP it has the value it had
     ("srt/models/deepseek_v2.py", "DeepseekV2MoE.forward_normal"): (
-        "8b0229e30fda227f",
+        "dcc015421930338e|8b0229e30fda227f",
         "the post launch's FFN half (the router, the experts, a hash-routed layer's "
         "scale, then the ranks' sum)",
     ),
