@@ -9,17 +9,18 @@ requests runs SGLang's forward.
 
 - Against stock, the same server without the flag, one after the other on this host
   (AGENTS.md, "The comparison protocol"): GSM8K question by question, the draft's
-  accept length on the same greedy prompts, their tokens of covered steps scored
-  again by the prefill path (KL consistency), and the same for a second turn whose
-  prefill starts from the KDA states the first turn's verify steps wrote. Once with
-  every verify step covered, once with up to 4 requests at a time, which steps
-  past the launches and back.
+  accept length on the same greedy prompts, and their tokens of covered steps scored
+  again by the prefill path (KL consistency). A second turn, whose prefill starts
+  from the KDA states the first turn's verify steps wrote, is scored the same way
+  and held to that KL's bound alone: a guard that it started from such a state and
+  is not broken, not a comparison with stock. Once with every verify step covered,
+  once with up to 4 requests at a time, which steps past the launches and back.
 - Every rank's startup lines name the launched layers, the widths and the routed
   steps, and its line for the first mixed step of each width shows steps of one
   and of two requests and of no other rows; the decode graphs of 1 to 4 requests
   each replay, past the two the launches cover and back.
-- Eager verify steps of one and of two requests on every rank, where a step checks
-  that each request's page-table row is repeated.
+- Eager verify steps of one and of two requests on every rank, where every step runs
+  the host's checks of a step, which a decode graph replays without.
 - The launches' numerics on eager verify steps of one and of two requests
   (SGLANG_AMD_MONO_CHECK): each launched layer against SGLang's own layer on the
   launch's input and the tail against SGLang's final norm and logits, every value
@@ -28,7 +29,8 @@ requests runs SGLang's forward.
 - The hidden states a verify step returns give the tokens it emitted, through the LM
   head of the checkpoint on this host: its directory or the local Hugging Face cache
   (nothing is fetched; the test skips where the head is in neither).
-- A fault on one rank stops the server before any token of the failed step is sent.
+- A stall on one rank stops the server: the request that met it comes back without
+  text, and every GPU fault the server logs is at the null page.
 
 The first server the file starts is stock: on a cold kernel cache SGLang compiles
 its own kernels there, before a launch waits on a rank that still does (README.md).
@@ -110,7 +112,8 @@ ACCEPT_REQUESTS = 48
 # a regression below it, a multiple of stock's on the same prompts. Two measurements
 # of stock differ from each other, so the multiple leaves room for that. A second
 # turn's is small in both arms and varies tenfold from run to run, so it has the
-# bound only
+# bound only: there the bound guards against a broken state and compares nothing
+# with stock
 KL_BOUND, KL_RATIO = 0.06, 3
 # the prompts a KL is the mean over (each decoded in batches of 1, then of 2), and a
 # second turn's
@@ -610,7 +613,10 @@ class TestMonokernelRouting(CustomTestCase):
                 self.assertEqual(out["meta_info"]["completion_tokens"], NEW_TOKENS)
                 self.assertGreater(out["meta_info"]["spec_verify_ct"], 0)
             self.assertGreater(len(replay.findall(_text(self.logs))), before, n)
-        # the steps of 3 and of 4 requests were no rank's mixed step
+        # no rank has logged a mixed step it had not logged at its start. (A step of
+        # 3 or of 4 requests is not a mixed step by SGLang's dispatch, which keeps a
+        # step that is not served on its own forward: in a mixed step, which has no
+        # width for its rows, the requests above would have failed)
         self.assertEqual(_steps(_text(self.logs)), [MIXED_STEPS] * RANKS)
 
 
@@ -625,10 +631,10 @@ class TestMonokernelPastTheLaunches(_AgainstStock, CustomTestCase):
 # ---------------------------------------------------------------- eager steps
 class TestMonokernelEager(CustomTestCase):
     def test_eager_verify_steps_of_one_and_two_requests(self):
-        # no decode graph: every verify step runs eagerly, where layer 0's launch
-        # checks that the DSA backend repeats a request's page-table row for each of
-        # its rows (a graph replays unchecked). 2 requests of 2 and 5 pages, so the
-        # rows differ between them; then one alone
+        # no decode graph: every verify step runs eagerly, with the host's checks of
+        # a step (each launched layer's KDA state is the one its launch was built
+        # for; a verify step reads the committed state), which a graph replays
+        # without. 2 requests of 2 and 5 pages, so their rows differ; then one alone
         para = "The river valley archive lists the flood height of every year. "
         logs = _logs()
         process = _launch(
@@ -973,7 +979,9 @@ class TestMonokernelFault(CustomTestCase):
                     texts.extend(item.get("text") for item in r.json())
             except requests.RequestException:
                 pass
-            self.assertFalse(any(texts), "a failed step's tokens reached the client")
+            # (the request is not streamed: this sees only that it did not come back
+            # with text, as it would have where no stall met it)
+            self.assertFalse(any(texts), "the request was answered: no stall met it")
             deadline = time.time() + 300
             while process.poll() is None and time.time() < deadline:
                 time.sleep(2)
