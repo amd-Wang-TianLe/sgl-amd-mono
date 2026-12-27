@@ -59,16 +59,19 @@ a NaN; ``--check-band`` (``kda``, ``dense``): pre-activations next to that overf
 where 1 + exp(-x) is finite and its reciprocal is below the smallest normal f32 (-88.5,
 -88, -87.5): the KDA conv SiLU, the beta gate, the output gate and both mHC post gates
 are the bits SGLang's own functions make of the launch's inputs (``band_gfx942.py``);
-``--shuffled`` (``--check-band`` and ``--digest`` on ``dense``; ``--check-embed``
-with ``--verify`` L; ``--replays`` with ``--verify`` L on ``dense`` or ``embed``):
-the check's dense launches take AITER-shuffled FP8 weights, the layout a server's
-dense launches read (``FlashBuild.dense_shuffled``; without it they are row-major);
-``--report-kda`` (``kda``, ``dense``): a report that judges nothing, how many head
-outputs of the launch's KDA step are the bits of SGLang's whole KDA step on the same
-inputs;
-``--report-boundary`` (``ffn``, ``kda``, ``dense``): the same kind of report for
-the mHC boundaries (the owed post, the attention input, the FFN boundary), each
-against SGLang's function on the launch's own values (``boundary_gfx942.py``);
+``--shuffled`` (``--check-band``, ``--check-kda-step``, ``--check-boundary`` and
+``--digest`` on ``dense``; ``--check-embed`` with ``--verify`` L; ``--replays`` with
+``--verify`` L on ``dense`` or ``embed``): the check's dense launches take
+AITER-shuffled FP8 weights, the layout a server's dense launches read
+(``FlashBuild.dense_shuffled``; without it they are row-major);
+``--check-kda-step`` (``kda``, ``dense``): the launch's KDA step on weights, inputs
+and a state as drawn, three draws, against SGLang's whole KDA step on the same
+inputs: every row of the head outputs within a bound (``bounds_gfx942.py``), the
+state the step writes within the spec's bounds for it;
+``--check-boundary`` (``ffn``, ``kda``, ``dense``): the same for the mHC boundaries
+(the owed post, the attention input, the FFN boundary), every row of each value
+handed over against SGLang's layer on the launch's own values, and SGLang's layer
+answering with the kernels a server's has (``boundary_gfx942.py``);
 ``--digest FILE``: compares the digests of a
 launch's outputs and writes on fixed inputs with the ones recorded in FILE.json
 (what a later version that keeps the arithmetic must reproduce); a launch that is
@@ -182,6 +185,23 @@ SEED_SHIFT = 0
 
 def _gen(seed: int, device) -> torch.Generator:
     return torch.Generator(device=device).manual_seed(seed + SEED_SHIFT)
+
+
+# the draws of its inputs and state that a check against SGLang on values as drawn
+# takes in one run
+DRAWS = 3
+
+
+def _drawn(draw: int, make):
+    """``make()`` with every generator's seed moved for draw ``draw`` (0: the draw
+    every other check takes): another draw of whatever it draws."""
+    global SEED_SHIFT
+    was = SEED_SHIFT
+    SEED_SHIFT = was + 1000 * draw
+    try:
+        return make()
+    finally:
+        SEED_SHIFT = was
 
 
 def _fp8_experts(g, E: int, rank: int, tp: int, device):
@@ -3753,14 +3773,17 @@ def check_band(args, rank, tp, group, device) -> bool:
     return ok and fits and not any(words_a) and not any(words_b)
 
 
-def report_kda(args, rank, tp, group, device) -> bool:
-    """A report, not a test: how many of the head outputs of a ``kda`` or ``dense``
-    launch's KDA step (with ``--verify`` L a verify launch), on weights and a state as
-    drawn, are the bits of SGLang's whole KDA step (its conv, the recurrence of the
-    step's form, its gated output norm: ``band_gfx942.sglang_refs``) on the launch's
-    own projections and the same committed state. The two steps round apart in the
-    order of their sums and in the last place of an exp or a reciprocal square root;
-    nothing is judged but that the launch ran."""
+def check_kda_step(args, rank, tp, group, device) -> bool:
+    """The KDA step of a ``kda`` or ``dense`` launch (with ``--verify`` L a verify
+    launch; a ``dense`` one with ``--shuffled`` on AITER-shuffled FP8 weights) on
+    weights, inputs and a state as drawn, against SGLang's whole KDA step (its
+    conv, the recurrence of the step's form, its gated output norm:
+    ``band_gfx942.sglang_refs``) on the launch's own projections and the same
+    committed state, on ``DRAWS`` draws of the inputs and the state. The two steps
+    round apart in the order of their sums and in the last place of an exp or a
+    reciprocal square root: on each draw every row of the head outputs is held to
+    a bound and the state the step writes to the spec's bounds for it
+    (``band_gfx942.kda_step``), and no draw leaves an error word."""
     import band_gfx942 as band
     from msgspec.structs import replace
 
@@ -3769,95 +3792,118 @@ def report_kda(args, rank, tp, group, device) -> bool:
 
     kind, W, L = args.kind, args.rows, max(args.verify, 1)
     if kind not in ("kda", "dense"):
-        raise SystemExit("--report-kda takes --kind kda or dense")
+        raise SystemExit("--check-kda-step takes --kind kda or dense")
     U = W // L
     n = U * L
     P, H, KD = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
     rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
-    what = f"rank {rank}: {kind} at {W} rows (verify {L})"
     # SGLang holds the output norm's weight in the model's dtype
     attn = replace(op.kda, w_on=op.kda.w_on.bfloat16().to(op.kda.w_on.dtype))
-    ins, kw, _ = _unit_args(kind, W, L, tp, device, list(range(U)))
-    state = kw["state"]
-    conv0, rec0 = state.conv_state.clone(), state.rec_state.clone()
-    FlashLayerOp(rt, op.w, 0, kda=attn).launch(*ins, **kw)
-    rt.advance_step()
-    torch.cuda.synchronize()
-    words = _error_words(rt)
+    step = FlashLayerOp(rt, op.w, 0, kda=attn)
 
     def box(name, per_row, dtype):
         # a mailbox's value words (a slot is a word and its flag word)
         w = rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * W * per_row : 2]
         return w.contiguous().view(dtype).view(W, -1).clone()
 
-    proj = box("proj", 3 * P + H + 2 * KD, torch.float32)
-    gates = box("gates", 2 * P, torch.float32)
-    after = state.inter_rec[0, 0] if L > 1 else state.rec_state[1]
-    band.kda_report(
-        dict(
-            state=after.float().cpu(),
-            y=box("o_in", P // 2, torch.bfloat16)[:n].cpu(),
-            ref=band.sglang_refs(
-                L=L,
-                U=U,
-                x=proj[:n, : 3 * P].bfloat16(),
-                a=gates[:n, :P].bfloat16(),
-                b=proj[:n, 3 * P : 3 * P + H].bfloat16(),
-                g2=gates[:n, P:].bfloat16(),
-                conv0=conv0,
-                rec0=rec0,
-                idx=kw["state_idx"],
-                attn=attn,
+    ok = True
+    for draw in range(DRAWS):
+        what = f"rank {rank}: {kind} at {W} rows (verify {L}), draw {draw}"
+        ins, kw, _ = _drawn(
+            draw, lambda: _unit_args(kind, W, L, tp, device, list(range(U)))
+        )
+        state, idx = kw["state"], kw["state_idx"]
+        conv0, rec0 = state.conv_state.clone(), state.rec_state.clone()
+        step.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = _error_words(rt)
+        proj = box("proj", 3 * P + H + 2 * KD, torch.float32)
+        gates = box("gates", 2 * P, torch.float32)
+        if L > 1:
+            # the scratch rows of the step's requests, at their places in the step
+            writes = {
+                "inter_rec": state.inter_rec[:U],
+                "inter_conv": state.inter_conv[:U],
+            }
+        else:
+            req = idx[:n].long()
+            writes = {"state": state.rec_state[req], "conv": state.conv_state[req]}
+        same = band.kda_step(
+            dict(
+                y=box("o_in", P // 2, torch.bfloat16)[:n].cpu(),
+                writes={name: t.cpu() for name, t in writes.items()},
+                ref=band.sglang_refs(
+                    L=L,
+                    U=U,
+                    x=proj[:n, : 3 * P].bfloat16(),
+                    a=gates[:n, :P].bfloat16(),
+                    b=proj[:n, 3 * P : 3 * P + H].bfloat16(),
+                    g2=gates[:n, P:].bfloat16(),
+                    conv0=conv0,
+                    rec0=rec0,
+                    idx=idx,
+                    attn=attn,
+                ),
             ),
-        ),
-        what,
-    )
-    print(f"{what}: error words {words}", flush=True)
+            what,
+            kind,
+        )
+        print(f"{what}: error words {words}", flush=True)
+        ok = ok and same and not any(words)
     fits = resident(rt, rank)
     rt.close()
-    return fits and not any(words)
+    return ok and fits
 
 
-def report_boundary(args, rank, tp, group, device) -> bool:
-    """A report, not a test (``boundary_gfx942.py``): the mHC boundaries of an
-    ``ffn``, ``kda`` or ``dense`` launch under torchrun (with ``--verify`` L a verify
-    launch), on weights and inputs as drawn, against SGLang's own functions given
-    the launch's own values at each hand-off: the owed post (``hc_post``), the
-    attention input (``hc_pre``) and the FFN boundary (the fused boundary SGLang's
-    layer takes at up to 16 rows). It counts, a hand-off, how many bf16 values are
-    SGLang's; nothing is judged but that the launch ran."""
+def check_boundary(args, rank, tp, group, device) -> bool:
+    """The mHC boundaries of an ``ffn``, ``kda`` or ``dense`` launch under torchrun
+    (with ``--verify`` L a verify launch; a ``dense`` one with ``--shuffled`` on
+    AITER-shuffled FP8 weights), on weights and inputs as drawn, against SGLang's
+    own layer given the launch's own values at each hand-off
+    (``boundary_gfx942.py``): the owed post (``hc_post``), the attention input
+    (``hc_pre``) and the FFN boundary (the fused boundary SGLang's layer takes at
+    up to 16 rows), on ``DRAWS`` draws of the inputs and the state. On each draw
+    every row of every value handed over is held to its bound, the launch's streams
+    are its own post of what was read, and SGLang's layer answered with the kernels
+    a server's has (``boundary_gfx942.judge``); no draw leaves an error word."""
     import boundary_gfx942 as bd
 
     kind, W = args.kind, args.rows
     if kind not in ("ffn", "kda", "dense"):
-        raise SystemExit("--report-boundary takes --kind ffn, kda or dense")
+        raise SystemExit("--check-boundary takes --kind ffn, kda or dense")
     kda = kind != "ffn"
     L = max(args.verify, 1) if kda else 1
     U = W // L
     n = U * L
     rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
-    what = f"rank {rank}: {kind} at {W} rows (verify {L})"
-    ins, kw, _ = _unit_args(kind, W, L, tp, device, list(range(U)))
-    # the peer-buffer slot the launch takes: its step counter and layer (the
-    # kernel's ``read_epoch``)
-    slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
-    out = op.launch(*ins, **kw)
-    rt.advance_step()
-    torch.cuda.synchronize()
-    words = _error_words(rt)
-    vals = {
-        name: (t[:, :n] if name == "parts" else t[:n])
-        for name, t in bd.launch_values(rt, W, slot, kda).items()
-    }
-    vals["post"], vals["comb"] = out[2][:n, :, 0].clone(), out[3][:n].clone()
-    x_attn = bd.reduce_parts(vals["parts"])
-    rows = (ins[0][:n], ins[1][:n], ins[2][:n, :, 0], ins[3][:n])
-    ref = bd.sglang_boundaries(rows, vals, x_attn, op.w, op.kda if kda else None)
-    bd.report(rows, vals, x_attn, ref, what)
-    print(f"{what}: error words {words}", flush=True)
+    ok = True
+    for draw in range(DRAWS):
+        what = f"rank {rank}: {kind} at {W} rows (verify {L}), draw {draw}"
+        ins, kw, _ = _drawn(
+            draw, lambda: _unit_args(kind, W, L, tp, device, list(range(U)))
+        )
+        # the peer-buffer slot the launch takes: its step counter and layer (the
+        # kernel's ``read_epoch``)
+        slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
+        out = op.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = _error_words(rt)
+        vals = {
+            name: (t[:, :n] if name == "parts" else t[:n])
+            for name, t in bd.launch_values(rt, W, slot, kda).items()
+        }
+        vals["post"], vals["comb"] = out[2][:n, :, 0].clone(), out[3][:n].clone()
+        x_attn = bd.reduce_parts(vals["parts"])
+        rows = (ins[0][:n], ins[1][:n], ins[2][:n, :, 0], ins[3][:n])
+        ref = bd.sglang_boundaries(rows, vals, x_attn, op.w, op.kda if kda else None)
+        same = bd.judge(rows, vals, x_attn, ref, what)
+        print(f"{what}: error words {words}", flush=True)
+        ok = ok and same and not any(words)
     fits = resident(rt, rank)
     rt.close()
-    return fits and not any(words)
+    return ok and fits
 
 
 def major_route_plans(rows: int, tp: int) -> dict:
@@ -4363,8 +4409,8 @@ CHECKS = (
     ("check_entry", check_entry),
     ("check_saturated", check_saturated),
     ("check_band", check_band),
-    ("report_kda", report_kda),
-    ("report_boundary", report_boundary),
+    ("check_kda_step", check_kda_step),
+    ("check_boundary", check_boundary),
     ("compare_shuffled", compare_shuffled),
     ("check_routing", check_routing),
     ("check_dense", check_dense),
@@ -4495,23 +4541,25 @@ def run_check(argv, rank, tp, group, device) -> int:
     ap.add_argument(
         "--shuffled",
         action="store_true",
-        help="--check-band on a dense launch, --check-embed with --verify: the dense "
-        "FP8 weights in AITER's (16, 16) layout, which a server's dense launches "
-        "read (FlashBuild.dense_shuffled)",
+        help="--check-band, --check-kda-step, --check-boundary and --digest on a "
+        "dense launch, --check-embed and --replays with --verify: the dense FP8 "
+        "weights in AITER's (16, 16) layout, which a server's dense launches read "
+        "(FlashBuild.dense_shuffled)",
     )
     ap.add_argument(
-        "--report-kda",
+        "--check-kda-step",
         action="store_true",
-        help="a report, nothing judged: how many head outputs of a kda or dense "
-        "launch's KDA step (with --verify: a verify launch) are the bits of "
-        "SGLang's whole KDA step on the same inputs",
+        help="the KDA step of a kda or dense launch (with --verify: a verify launch) "
+        "on values as drawn against SGLang's whole KDA step on the same inputs: "
+        "every row of the head outputs within a bound, the written state within the "
+        "spec's bounds",
     )
     ap.add_argument(
-        "--report-boundary",
+        "--check-boundary",
         action="store_true",
-        help="a report, nothing judged: the mHC boundaries of an ffn, kda or dense "
-        "launch (with --verify: a verify launch) against SGLang's own functions on "
-        "the launch's values",
+        help="the mHC boundaries of an ffn, kda or dense launch (with --verify: a "
+        "verify launch) on values as drawn against SGLang's own layer on the "
+        "launch's values: every row of every value handed over within its bound",
     )
     ap.add_argument(
         "--digest",
@@ -4627,17 +4675,18 @@ def run_check(argv, rank, tp, group, device) -> int:
             "one check a run (several runs: --next), and these were asked for: "
             + ", ".join("--" + n.replace("_", "-") for n in asked)
         )
-    # --shuffled is taken by four checks, and only as the check that runs: with any
+    # --shuffled is taken by six checks, and only as the check that runs: with any
     # other, or with none, it is refused
     shuffled_with = (
-        "--shuffled goes with --check-band and --digest on --kind dense, with "
-        "--check-embed --verify L and with --replays --verify L on --kind dense or "
-        "embed"
+        "--shuffled goes with --check-band, --check-kda-step, --check-boundary and "
+        "--digest on --kind dense, with --check-embed --verify L and with --replays "
+        "--verify L on --kind dense or embed"
     )
+    on_dense = (check_band, check_kda_step, check_boundary, check_digest)
     for name, check in CHECKS:
         if getattr(args, name):
             if args.shuffled and not (
-                (check in (check_band, check_digest) and args.kind == "dense")
+                (check in on_dense and args.kind == "dense")
                 or (check is check_embed and args.verify > 1)
                 or (
                     check is check_replays

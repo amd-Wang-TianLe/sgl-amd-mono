@@ -479,6 +479,27 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         self._widths("--kind", "kda", "--ep", *band)
         self._widths("--kind", "kda", "--ep", "--check-band")
 
+    def test_the_kda_step_on_values_as_drawn_is_sglangs_within_its_bounds(self):
+        # away from the probes: weights, inputs and a state as drawn, three draws.
+        # Every row of the head outputs of the launch's KDA step against SGLang's
+        # whole step (the conv, the fused chain verify, the gated output norm) on
+        # the launch's own projections, and the verify scratch the step writes
+        # against the spec's bounds for it, on the verify launches a server builds
+        step = ("--verify", "6", "--check-kda-step")
+        self._widths("--kind", "kda", "--ep", "--expert-major", *step)
+        self._widths("--kind", "dense", "--shuffled", *step)
+
+    def test_the_mhc_boundaries_are_sglangs_layer_within_their_bounds(self):
+        # the owed post, the attention input and the FFN boundary on values as
+        # drawn, three draws: every row of each value a launch hands over against
+        # SGLang's layer on the launch's own values there, with the kernels a
+        # server's layer answers with, on the launches a server builds and on the
+        # MoE alone
+        seam = ("--verify", "6", "--check-boundary")
+        self._widths("--kind", "kda", "--ep", "--expert-major", *seam)
+        self._widths("--kind", "dense", "--shuffled", *seam)
+        self._widths("--kind", "ffn", "--ep", "--check-boundary")
+
     def test_a_request_does_not_depend_on_the_width(self):
         # the same rows in a one-request step and in a two-request step
         pair = f"{WIDTHS[0]},{WIDTHS[1]}"
