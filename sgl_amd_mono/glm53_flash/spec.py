@@ -244,7 +244,8 @@ SGLANG_READS = {
 # steps only: the check runs on those and judges the values above against the same
 # bounds. A verify step does not write the state but SGLang's verify scratch, the
 # state after each draft token (``inter_rec``, ``inter_conv``), which is held to the
-# bounds of the dense launches' state. The committed state it leaves as it found it,
+# bounds of the dense launches' state on the KDA heads of every rank (the largest of
+# the ranks' distances is judged). The committed state it leaves as it found it,
 # to the bit (``committed``), and on its own FFN input rows a launch routes every
 # row to the experts SGLang's gate and top-k pick (``route_same_input_missed``: the
 # most of those 8 a row leaves out). gfx950's check reports none of these four.

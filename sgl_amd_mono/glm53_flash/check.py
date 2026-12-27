@@ -19,8 +19,10 @@ state is put back after the normal layer, the launch reads it as that layer foun
 it, and the launch is held to leaving it as it was, to the bit (``committed``). The
 values are judged as a decode step's are, the scratch rows and the committed state
 against bounds of their own, and a second line a layer gives each row's distances
-and each stream's. Besides the distances, the share of values that differ as bf16
-(``bf16_diff``) of the written streams. The layer's FFN output after
+and each stream's. A rank's scratch holds the KDA heads that rank holds, so every
+rank compares its own scratch rows and rank 0 reports the worst of the ranks; the
+second line gives each rank's. Besides the distances, the share of values that
+differ as bf16 (``bf16_diff``) of the written streams. The layer's FFN output after
 the ranks' sum is not compared: SGLang's layer hands it to its own write-back with
 no module in between, and the check reads a layer only through what its modules
 are called with and return. Two values of a verify step's layer say where its FFN
@@ -600,6 +602,54 @@ def _by_row(a: torch.Tensor, b: torch.Tensor, rows: int) -> list:
     return ((a - b).norm(dim=1) / b.norm(dim=1).clamp_min(1e-30)).tolist()
 
 
+def _gather(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as each rank of the TP group holds it, [ranks, ...] (collective: every
+    rank calls it, with a tensor of the same shape)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    p = get_parallel()
+    parts = [torch.empty_like(t) for _ in range(p.tp_size)]
+    torch.distributed.all_gather(parts, t, group=p.tp_group.device_group)
+    return torch.stack(parts)
+
+
+def _worst(values: list, least: bool = False) -> float:
+    """The largest of ``values`` (the smallest with ``least``), and not a number
+    where one of them is not one: a rank that could not compare is the worst."""
+    if any(v != v for v in values):
+        return float("nan")
+    return min(values) if least else max(values)
+
+
+def _scratch_over_ranks(regions: dict, ref: dict, S: int) -> dict:
+    """A verify step's scratch against SGLang's on every rank (collective). The KDA
+    heads are split over the TP group, and a rank's scratch holds the heads that
+    rank holds: each rank compares its own. Name -> (the worst of the ranks'
+    cosine, rel and max_abs, each row's largest rel over the ranks, each rank's
+    rel over the step's rows)."""
+    names = list(regions)
+    mine = []
+    for name in names:
+        t, idx = regions[name]
+        m = _metrics(t[idx], ref[name])
+        own = [m.get(k, float("nan")) for k in ("cosine", "rel", "max_abs")]
+        mine.append(own + _by_row(t[idx], ref[name], S))
+    # the values are f32 already: they cross the ranks as they are
+    device = regions[names[0]][0].device
+    got = _gather(torch.tensor(mine, dtype=torch.float32, device=device))
+    over = {}
+    for j, name in enumerate(names):
+        cosine, rel, max_abs = (got[:, j, k].tolist() for k in range(3))
+        worst = {
+            "cosine": _worst(cosine, least=True),
+            "rel": _worst(rel),
+            "max_abs": _worst(max_abs),
+        }
+        by_row = [_worst(row) for row in got[:, j, 3:].t().tolist()]
+        over[name] = (worst, by_row, rel)
+    return over
+
+
 def _report_rows(
     L,
     S: int,
@@ -608,6 +658,7 @@ def _report_rows(
     ref: dict,
     regions: dict,
     more: dict,
+    scratch: dict,
 ) -> None:
     """A verify step's distances by row (a request's rows are its draft tokens, in
     order), one line a layer: the written streams of each row, each of the four
@@ -615,7 +666,9 @@ def _report_rows(
     verify scratch after each row, and what SGLang's layer did to the committed
     state (which the check put back). The streams' distances come with the share
     of values that differ as bf16. ``more``: the layer's other values by row (its
-    FFN input, its routing), as they are."""
+    FFN input, its routing), as they are. ``scratch``: the verify scratch over
+    the ranks (``_scratch_over_ranks``): a row's distance is the largest of the
+    ranks', and ``rel_by_rank`` gives each rank's over the step's rows."""
     config = isa_module("config")
     HC, HIDDEN = config.HC_MULT, config.HIDDEN
     a, b = streams.float().reshape(S, -1), ref["streams"].float().reshape(S, -1)
@@ -632,7 +685,10 @@ def _report_rows(
             _bf16_differ(a[:, j], b[:, j])[0] for j in range(HC)
         ]
     for name, (t, idx) in regions.items():
-        detail[f"{name}.rel"] = _by_row(t[idx], ref[name], S)
+        if name in scratch:
+            _, detail[f"{name}.rel"], detail[f"{name}.rel_by_rank"] = scratch[name]
+        else:
+            detail[f"{name}.rel"] = _by_row(t[idx], ref[name], S)
     detail.update(more)
     if "rolled" in ref:
         # how far SGLang's layer left the committed state from where it found it
@@ -675,15 +731,26 @@ def compare(
                 L.i,
                 moved,
             )
+    # a verify step's KDA scratch: every rank compares the heads it holds, before
+    # any but rank 0 leaves (the ranks meet in one collective a layer)
+    regions, scratch = None, {}
+    if verify > 1 and L.kda:
+        regions = _regions(L, forward_batch, S, state_idx, verify)
+        scratch = _scratch_over_ranks(regions, ref, S)
     if get_parallel().tp_rank != 0:
         return
     outputs = _outputs("streams", streams, ref["streams"])
     if verify > 1:
         # a verify step's line; a decode step's names the three distances only
         outputs["streams"]["bf16_diff"] = _bf16_differ(streams, ref["streams"])[0]
-    regions = _regions(L, forward_batch, S, state_idx, verify)
+    if regions is None:
+        regions = _regions(L, forward_batch, S, state_idx, verify)
     for name, (t, idx) in regions.items():
-        outputs.update(_outputs(name, t[idx], ref[name]))
+        if name in scratch:
+            # the worst of the ranks: what is judged, and what a violation names
+            outputs[name] = scratch[name][0]
+        else:
+            outputs.update(_outputs(name, t[idx], ref[name]))
     if moved is not None:
         outputs["committed"] = {"max_abs": moved}
     more = {}
@@ -764,7 +831,7 @@ def compare(
         values,
     )
     if verify > 1:
-        _report_rows(L, S, verify, streams, ref, regions, more)
+        _report_rows(L, S, verify, streams, ref, regions, more, scratch)
 
 
 def tail_fp32(owed, g_norm, eps: float, w_head) -> torch.Tensor:

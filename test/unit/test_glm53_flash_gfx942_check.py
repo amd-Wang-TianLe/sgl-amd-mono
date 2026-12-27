@@ -9,7 +9,9 @@ what it wrote is put back (the verify scratch, and the committed conv state its
 verify step rolls the draft tokens into), so the launch finds the layer's caches as
 the step found them; a launch that moves the committed state is an error of its
 own. The values are logged, a line a layer and a line of its rows, and judged against
-their bounds. With each distance of the streams comes the share of values
+their bounds; the verify scratch on every rank's own KDA heads, the worst of the
+ranks reported by rank 0 (the ranks' collective is a stand-in here). With each
+distance of the streams comes the share of values
 that differ as bf16. Where a layer's FFN output parts from SGLang's is told by two
 values of a layer and of each of its rows: the launch's FFN input rows against the
 rows SGLang's MLP or MoE is called with, and, of a MoE, the experts the launch
@@ -172,7 +174,9 @@ class _CheckedLaunch(_Launch):
         return self.out
 
 
-def _checked_step(flash, monkeypatch, requests, off=(), moves=(), far=()):
+def _checked_step(
+    flash, monkeypatch, requests, off=(), moves=(), far=(), rank=0, others=()
+):
     """``_verify_step`` with the check on: every launched layer has SGLang's layer
     (``_SglangLayer``) and a state (``_Cache``); the tail's check, the launch's FFN
     input rows and the dense layers' f32 MLP (collective, on the launch's scratch)
@@ -181,7 +185,11 @@ def _checked_step(flash, monkeypatch, requests, off=(), moves=(), far=()):
     a dense layer's f32 MLP stand 1 / 128 above the rows SGLang's layer called its
     MLP with and the launch's MLP output. ``off``: the layers whose SGLang layer
     hands on other streams; ``moves``: those whose launch writes the committed
-    state; ``far``: those whose launch writes the recurrent state 1 / 64 above."""
+    state; ``far``: those whose launch writes the recurrent state 1 / 64 above.
+    ``rank``: the rank of the TP group the step runs as. ``others``: the group's
+    other ranks, each as how many times this rank's distances of the verify scratch
+    its own are: the stand-in of the ranks' collective (``_gather``) keeps what this
+    rank brought to it (``gathered``) and hands it back with theirs behind it."""
     import sglang.srt.model_executor.forward_context as forward_context
     import sglang.srt.runtime_context as runtime_context
 
@@ -207,9 +215,23 @@ def _checked_step(flash, monkeypatch, requests, off=(), moves=(), far=()):
     r.lm.model.embed_tokens = embed_tokens
     r.built.check_layers = True
     monkeypatch.setattr(
-        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=rank)
     )
     monkeypatch.setattr(check, "tail", lambda *args: r.tails.append(args))
+    r.gathered = []
+
+    def gather(mine):
+        # a row a region of the scratch: cosine, rel, max_abs, then a rel a row of
+        # the step. Another rank's distances are so many times this rank's
+        r.gathered.append(mine.clone())
+        parts = [mine]
+        for times in others:
+            part = mine.clone()
+            part[:, 1:] *= times
+            parts.append(part)
+        return torch.stack(parts)
+
+    monkeypatch.setattr(check, "_gather", gather)
 
     def dense_mlp_fp32(L, W, S):
         # the launch's MLP output, 1 / 128 above
@@ -437,6 +459,9 @@ def test_each_layer_is_logged_by_layer_and_by_row_and_judged(
         assert len(by_row["streams.rel"]) == 12
         assert by_row["inter_rec.rel"] == pytest.approx([above] * 12, rel=1e-5)
         assert by_row["inter_conv.rel"] == [0] * 12
+        # and by rank (here the ranks' collective holds this rank alone)
+        assert by_row["inter_rec.rel_by_rank"] == pytest.approx([above], rel=1e-5)
+        assert by_row["inter_conv.rel_by_rank"] == [0]
         if i == 44:
             # the last layer's streams are contracted to one
             assert "stream.rel" not in by_row and "stream.bf16_diff" not in by_row
@@ -505,6 +530,123 @@ def test_a_step_inside_its_bounds_has_no_violation(flash, monkeypatch, caplog):
     }
     assert _violations(caplog) == []
     assert not [rec for rec in caplog.records if rec.levelname == "ERROR"]
+
+
+def test_the_verify_scratch_is_judged_on_every_rank_s_heads(flash, monkeypatch, caplog):
+    # a rank's verify scratch holds the KDA heads that rank holds, so rank 0 reports
+    # the worst of the group's four ranks. Rank 2's recurrent state is four times as
+    # far from SGLang's as the others': 1 / 256, past the scratch's bound, where
+    # rank 0's own (1 / 1024) is inside it
+    r = _checked_step(flash, monkeypatch, 2, others=(1, 4, 1))
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
+    assert sorted(lines) == sorted(rows) == LAUNCHED
+    by_rank = [1 / 1024, 1 / 1024, 1 / 256, 1 / 1024]
+    want = []
+    for i in LAUNCHED:
+        kind = "dense" if i < 3 else "kda"
+        # the layer's line holds the worst of the ranks
+        assert lines[i][f"{kind}.inter_rec.rel"] == pytest.approx([1 / 256], rel=1e-5)
+        assert lines[i][f"{kind}.inter_conv.rel"] == [0]
+        # by row: a row's largest over the ranks, then each rank's over the rows
+        by_row = rows[i]
+        assert by_row["inter_rec.rel"] == pytest.approx([1 / 256] * 12, rel=1e-5)
+        assert by_row["inter_rec.rel_by_rank"] == pytest.approx(by_rank, rel=1e-5)
+        assert by_row["inter_conv.rel"] == [0] * 12
+        assert by_row["inter_conv.rel_by_rank"] == [0] * 4
+        want.append((f"layer {i}", f"{kind}.inter_rec.rel"))
+    # the worst is what is judged: each launched layer's is past its bound, and its
+    # violation names the value of the layer's line; nothing else is an error
+    violations = _violations(caplog)
+    assert [(what, name) for what, name, _, _ in violations] == want
+    for what, name, value, bound in violations:
+        assert value == lines[int(what.split()[1])][name][0] > bound
+    errors = [rec for rec in caplog.records if rec.levelname == "ERROR"]
+    assert len(errors) == len(LAUNCHED)
+    # the ranks met once a layer
+    assert len(r.gathered) == len(LAUNCHED)
+
+
+def test_a_rank_that_reports_nothing_still_compares_its_scratch(
+    flash, monkeypatch, caplog
+):
+    # every rank of the group brings its own distances to the scratch's collective,
+    # a layer; rank 0 alone writes the lines
+    r = _checked_step(flash, monkeypatch, 1, rank=2)
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    assert len(r.gathered) == len(LAUNCHED)
+    for mine in r.gathered:
+        # the recurrent state and the conv window, each: cosine, rel, max_abs, then
+        # a rel a row of the step. This rank's launch writes the recurrent state
+        # 1 / 1024 above SGLang's and the conv window SGLang's
+        assert mine.shape == (2, 3 + 6)
+        assert mine[0, 1].item() == pytest.approx(1 / 1024, rel=1e-5)
+        assert mine[0, 3:].tolist() == pytest.approx([1 / 1024] * 6, rel=1e-5)
+        assert mine[1, 1:].tolist() == [0] * 8
+    assert not [m for m in caplog.messages if m.startswith("monokernel check")]
+
+
+def test_a_rank_whose_scratch_could_not_be_compared_is_the_worst(
+    flash, monkeypatch, caplog
+):
+    # one rank's distances are not numbers: the layer's are not numbers either, which
+    # is past their bounds, and the line by row shows which rank it is
+    r = _checked_step(flash, monkeypatch, 1, others=(1, float("nan"), 1))
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
+    want = []
+    for i in LAUNCHED:
+        kind = "dense" if i < 3 else "kda"
+        for name in ("inter_rec", "inter_conv"):
+            assert math.isnan(lines[i][f"{kind}.{name}.rel"][0])
+            assert all(math.isnan(v) for v in rows[i][f"{name}.rel"])
+            by_rank = rows[i][f"{name}.rel_by_rank"]
+            assert [math.isnan(v) for v in by_rank] == [False, False, True, False]
+            want.append((f"layer {i}", f"{kind}.{name}.rel"))
+    violations = _violations(caplog)
+    assert [(what, name) for what, name, _, _ in violations] == want
+    assert all(math.isnan(value) for _, _, value, _ in violations)
+
+
+def test_the_worst_of_the_ranks_values(flash):
+    check = importlib.import_module(f"{PACKAGE}.check")
+    # of a distance the largest, of a cosine the smallest
+    assert check._worst([0.25, 1.5, 0.5]) == 1.5
+    assert check._worst([0.99, 0.5, 0.75], least=True) == 0.5
+    assert check._worst([float("inf"), 1.0]) == float("inf")
+    # a rank whose value is not a number is the worst, either way
+    assert math.isnan(check._worst([0.25, float("nan"), 0.5]))
+    assert math.isnan(check._worst([0.99, float("nan")], least=True))
+
+
+def test_the_ranks_values_are_gathered_over_the_tp_group(flash, monkeypatch):
+    # the collective itself, with torch's all-gather a stand-in: a part a rank of the
+    # TP group, gathered over the group's device group, stacked in the ranks' order
+    import sglang.srt.runtime_context as runtime_context
+
+    check = importlib.import_module(f"{PACKAGE}.check")
+    asked = []
+
+    def all_gather(parts, mine, group=None):
+        asked.append((len(parts), group))
+        for rank, part in enumerate(parts):
+            part.copy_(mine + rank)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather, raising=False)
+    group = SimpleNamespace(device_group="the TP group's device group")
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(tp_size=4, tp_group=group),
+    )
+    got = check._gather(torch.tensor([[1.0, 2.0]]))
+    assert got.shape == (4, 1, 2)
+    assert got[:, 0, 0].tolist() == [1, 2, 3, 4]
+    assert got[:, 0, 1].tolist() == [2, 3, 4, 5]
+    assert asked == [(4, "the TP group's device group")]
 
 
 def test_what_a_verify_step_s_own_outputs_are_held_to(flash):
@@ -619,7 +761,8 @@ def test_a_decode_step_s_line_has_no_share_of_bf16_values(flash, monkeypatch, ca
         runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
     )
     monkeypatch.setattr(check, "_regions", lambda *args: {})
-    L = SimpleNamespace(i=4, kind="kda", module=None)
+    # (a stand-in layer: no module, no state rows to compare)
+    L = SimpleNamespace(i=4, kind="kda", kda=False, module=None)
     streams = torch.arange(8.0).view(2, 4)
     ref, positions = {"streams": streams + 1}, torch.tensor([5, 6])
     names = {}
