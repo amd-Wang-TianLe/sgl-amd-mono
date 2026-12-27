@@ -41,6 +41,12 @@ rank stops the launch on every rank (no rank completes that step, every process 
 by itself with an error), and the same launches run to their end while the stall is
 not armed.
 
+The timeline build (``FlashBuild.timeline``: a launch that stores the clock at its
+stage marks, which the check's ``--timeline`` asks for and no server builds): in a
+step of such launches, captured as a graph and replayed, every CTA takes the launch's
+last mark and its marks in the kernel's order, with no error word; the same step
+built without the marks replays as well.
+
 The CI nodes are MI355X: run by hand on four MI300X and attach the results. gfx942
 has no sparse-attention launch (the step runs SGLang's own layer for those layers), so
 there is no test of one here."""
@@ -488,6 +494,28 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
         self._widths("--kind", "ffn", "--ep", "--check-entry")
         self._widths("--kind", "kda", "--ep", "--check-entry")
         self._widths("--kind", "dense", "--check-entry")
+
+    # ---- the timeline build: a step of two launches with the stage marks, captured
+    # as a graph and replayed; every CTA takes the launch's last mark, and its marks
+    # in the kernel's order, in every launch
+    def test_a_timeline_step_takes_every_mark_in_order(self):
+        step = ("--layers", "2", "--timeline", "3", "--warm", "2")
+        # the KDA layer's verify launch as a server builds it, then the same step
+        # built without the marks (the replay alone)
+        kda = ("--kind", "kda", "--ep", "--expert-major", "--verify", "6")
+        self._run(*kda, "--rows", "6", *step)
+        self._run(*kda, "--rows", "6", *step, "--timeline-off")
+        # two requests that are both the first one, every layer on one set of
+        # weights, and the marks saved: a file a rank
+        dense = ("--kind", "dense", "--verify", "6", "--rows", "12")
+        twin = ("--twin", "--shared-weights", "--timeline-out")
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run(*dense, *step, *twin, str(Path(tmp) / "marks"))
+            saved = sorted(p.name for p in Path(tmp).iterdir())
+        self.assertEqual(saved, [f"marks.rank{r}.pt" for r in range(TP)])
+        # the MoE alone, its routing kept to 72 experts, built without the stop
+        moe = ("--kind", "ffn", "--ep", "--rows", "6")
+        self._run(*moe, *step, "--pool", "72", "--no-stop")
 
     # ---- the fail-stop: a stalled wait on one rank stops the launch on every rank
     def test_no_rank_stops_while_the_stall_is_not_armed(self):
