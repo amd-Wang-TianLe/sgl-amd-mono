@@ -280,7 +280,7 @@ def _ffn(g, device, experts, fp8: bool = False, shared=None, first_expert=None):
     if shared is None:
         shared = (w_ug[N_EXPERTS], s_ug[N_EXPERTS], w_dn[N_EXPERTS], s_dn[N_EXPERTS])
     held = {}
-    if first_expert is not None and "first_expert" in FlashFfnWeights.__struct_fields__:
+    if first_expert is not None:
         held = dict(
             experts=w_ug.shape[0],
             first_expert=first_expert,
@@ -469,10 +469,16 @@ def embedding(rank: int, tp: int, device):
     return FlashEmbedding(weight=shard, start=lo, end=lo + EMBED_ROWS), table
 
 
+# what the step's tables hold before a token launch writes them: a word the launch
+# does not write keeps it
+TABLE_FILL = 77
+
+
 def step_inputs(n: int, width: int, tp: int, device) -> dict:
     """A step of ``n`` rows (int64, as SGLang's decode buffers hold them): tokens of
     every rank's shard, positions, MLA slots (row 1 SGLang's padding slot 0) and
-    request rows; the KDA slot and row tables to write, of the width."""
+    request rows; the KDA slot and row tables to write, of the width, filled with
+    ``TABLE_FILL``."""
     from sgl_amd_mono.glm53_flash.gfx942.layout import ROW_WORDS
 
     g = _gen(8, device)
@@ -487,13 +493,18 @@ def step_inputs(n: int, width: int, tp: int, device) -> dict:
         "positions": pos,
         "out_cache_loc": loc,
         "req_pool_indices": rpi,
-        "slots": torch.full((width,), 77, dtype=torch.int32, device=device),
-        "rows": torch.full((width, ROW_WORDS), 77, dtype=torch.int32, device=device),
+        "slots": torch.full((width,), TABLE_FILL, dtype=torch.int32, device=device),
+        "rows": torch.full(
+            (width, ROW_WORDS), TABLE_FILL, dtype=torch.int32, device=device
+        ),
     }
 
 
 def spec_tables(step: dict, slots: torch.Tensor, width: int):
-    """The KDA slot and row tables as the spec's own (torch) tables hold them."""
+    """The KDA slot and row tables as the spec's own (torch) tables hold them, made
+    from the step's inputs alone: a row's five words up to ``ROW_BT`` as the spec
+    fills them, the words past it as ``step_inputs`` left them (no launch writes
+    those)."""
     from sgl_amd_mono.glm53_flash.gfx942.config import KPOOL
     from sgl_amd_mono.glm53_flash.gfx942.layout import (
         ROW_BT,
@@ -506,7 +517,7 @@ def spec_tables(step: dict, slots: torch.Tensor, width: int):
     n = step["ids"].shape[0]
     kda = torch.zeros(width, dtype=torch.int32, device=slots.device)
     kda[:n] = slots[:n]
-    rows = step["rows"].clone()
+    rows = torch.full_like(step["rows"], TABLE_FILL)
     rows[:, : ROW_TAIL_SLOT + 1] = -1
     rows[:, ROW_BT] = 0
     loc = step["out_cache_loc"]
@@ -540,10 +551,11 @@ def head_weights(rank: int, tp: int, device):
 
 def compare_shuffled(args, rank, tp, group, device) -> bool:
     """One dense launch on row-major and on AITER-shuffled FP8 weights: the outputs
-    and every state write must be bitwise equal."""
+    and every state write are the same bytes, the outputs finite, no error word set
+    (two launches that failed alike would be the same bytes as well)."""
     if args.kind != "dense":
         raise SystemExit("--compare-shuffled takes --kind dense")
-    results = []
+    results, words, finite = [], [], True
     for shuffled in (False, True):
         rt, launches, held, ins = build(
             args, "dense", rank, tp, group, device, shuffled=shuffled
@@ -551,11 +563,17 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
         op, kw = launches[0]
         out = op.launch(*ins, **kw)
         torch.cuda.synchronize()
+        words += _error_words(rt)
+        finite = finite and all(bool(torch.isfinite(t.float()).all()) for t in out)
         results.append([t.clone() for t in (*out, *held)])
         rt.close()
-    same = all(torch.equal(a, b) for a, b in zip(*results))
-    print(f"rank {rank}: dense shuffled == row-major: {same}", flush=True)
-    return same
+    same = all(_same_bytes(a, b) for a, b in zip(*results))
+    print(
+        f"rank {rank}: dense shuffled == row-major: {same}; outputs finite {finite}; "
+        f"error words {words}",
+        flush=True,
+    )
+    return same and finite and not any(words)
 
 
 # --check-routing's routers (see tie_router and bias_router). The biases are f32 values
@@ -996,13 +1014,13 @@ def check_replays(args, rank, tp, group, device) -> bool:
     go on: every rank runs the same steps.
 
     Without ``--verify``: ``--layers`` launches of one kind on one runtime (each
-    layer its own state, inputs chained; a step of tails runs them back to back,
-    each tail's logits in the other slot of the last). With ``--verify`` L (``kda``,
-    ``dense``, ``embed``): one verify launch of L rows a request, a (request, head)
-    shared out as ``--kda-parts`` says; its verify scratch is the writes, and the
-    committed state is as it was after the last replay. ``--shuffled`` (``dense``,
-    ``embed``, with ``--verify``): on AITER-shuffled dense FP8, the layout a server's
-    dense launches read."""
+    layer its own state, inputs chained; a step of tails runs them back to back, each
+    on the step's input, into the runtime's one logits buffer). With ``--verify`` L
+    (``kda``, ``dense``, ``embed``): one verify launch of L rows a request, a
+    (request, head) shared out as ``--kda-parts`` says; its verify scratch is the
+    writes, and the committed state is as it was after the last replay.
+    ``--shuffled`` (``dense``, ``embed``, with ``--verify``): on AITER-shuffled dense
+    FP8, the layout a server's dense launches read."""
     kind, W = args.kind, args.rows
     verify = args.verify > 1
     if verify and kind not in ("kda", "dense", "embed"):
@@ -1267,13 +1285,10 @@ def check_timeline(args, rank, tp, group, device) -> bool:
     from sgl_amd_mono.glm53_flash.gfx942.tiles import BLOCKS
 
     # this check comes first in the table of checks: say so, rather than run without
-    # what another flag asks for
-    others = (
-        "digest check_twice check_rows check_widths check_entry compare_shuffled "
-        "check_routing check_dense check_moe check_embed check_head check_state_bf16 "
-        "check_act check_saturated check_major check_fused_moe "
-        "replays writes pad_rows step_rows"
-    ).split()
+    # what another flag asks for. Every other check of the table (``--verify`` here
+    # says which launch is timed), and the options that only other checks read
+    others = [n for n, _ in CHECKS if n not in ("timeline", "verify")]
+    others += ["writes", "pad_rows", "step_rows"]
     asked = ["--" + n.replace("_", "-") for n in others if getattr(args, n)]
     if args.act_gain != 1.0:
         asked.append("--act-gain")
@@ -1890,7 +1905,8 @@ def check_fused_moe(args, rank, tp, group, device) -> bool:
     - with one rank's routed down scales doubled, or one rank's experts one place off,
       every row that rank has a part in is further than the bound (negative controls).
 
-    Printed once: the arguments SGLang's runner hands ``aiter.fused_moe``."""
+    Printed once: the arguments SGLang's runner hands ``aiter.fused_moe``. A runner
+    that does not call it fails the check: the comparison is with that call."""
     # SGLANG_USE_AITER is the recipe's variable (a server runs with it), as in
     # ``stock_topk``: set in the check's own process before SGLang is imported
     os.environ.setdefault("SGLANG_USE_AITER", "1")
@@ -2038,6 +2054,9 @@ def check_fused_moe(args, rank, tp, group, device) -> bool:
         problems.append("the routing is not the plan's")
     if not fits:
         problems.append("the launch is not resident")
+    if not told:
+        # the spy saw no call: what was compared is not what a server's layer calls
+        problems.append("SGLang's runner did not call aiter.fused_moe")
     if rank == 0:
         shown = {
             k: (tuple(v.shape), str(v.dtype)) if isinstance(v, torch.Tensor) else v
@@ -2591,10 +2610,11 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
 def check_embed(args, rank, tp, group, device) -> bool:
     """The launch from the step's tokens against the dense launch on the gathered
     embedding rows (x = the row on every rank; post 1, comb 0, residual 0) on the same
-    weights and state: outputs and state writes bitwise equal, the width's rows past
-    the step's pads; and the step tables it writes equal the spec's torch tables.
-    With ``--verify`` L: the two launches in their verify form
-    (``check_embed_verify``)."""
+    weights and state: outputs and state writes the same bytes (the outputs finite,
+    no error word set: two launches that failed alike would be the same bytes as
+    well), the width's rows past the step's pads; and the step tables it writes
+    equal the spec's torch tables. With ``--verify`` L: the two launches in their
+    verify form (``check_embed_verify``)."""
     if args.verify > 1:
         return check_embed_verify(args, rank, tp, group, device)
 
@@ -2609,6 +2629,7 @@ def check_embed(args, rank, tp, group, device) -> bool:
     state0 = [t.clone() for t in decode_state(kw["state"])]
     out = [t.clone() for t in op.launch(*ins, **kw)]
     torch.cuda.synchronize()
+    words = _error_words(rt)
     kda, rows = spec_tables(step, kw["state_idx"], args.rows)
     tables = torch.equal(step["slots"], kda) and torch.equal(step["rows"], rows)
     ref_rt, ref_launches, _, _ = build(args, "dense", rank, tp, group, device)
@@ -2619,20 +2640,22 @@ def check_embed(args, rank, tp, group, device) -> bool:
     x[:n] = table[step["ids"]]
     ref = ref_op.launch(x, *ins[1:], state=ref_kw["state"], state_idx=kda)
     torch.cuda.synchronize()
-    same = all(torch.equal(a, b) for a, b in zip(out, ref))
+    words += _error_words(ref_rt)
+    finite = all(bool(torch.isfinite(t.float()).all()) for t in (*out, *ref))
+    same = all(_same_bytes(a, b) for a, b in zip(out, ref))
     writes = all(
-        torch.equal(a, b)
+        _same_bytes(a, b)
         for a, b in zip(decode_state(kw["state"]), decode_state(ref_kw["state"]))
     )
     print(
         f"rank {rank}: {n} of {args.rows} rows from the tokens == the dense launch on "
         f"their rows: outputs {same}, state writes {writes}; step tables == the "
-        f"spec's {tables}",
+        f"spec's {tables}; outputs finite {finite}; error words {words}",
         flush=True,
     )
     rt.close()
     ref_rt.close()
-    return same and writes and tables
+    return same and writes and tables and finite and not any(words)
 
 
 def check_head(args, rank, tp, group, device) -> bool:
@@ -2843,9 +2866,10 @@ def check_chain(args, rank, tp, group, device) -> bool:
 def check_verify(args, rank, tp, group, device) -> bool:
     """An MTP verify launch (``--verify`` rows a request, ``--rows`` wide: whole
     requests, then pad rows) against the requests' draft tokens run one decode
-    launch a token, on the same weights, inputs and state: each row's output equals
-    its token's decode output; the verify scratch after token j equals the state
-    after j + 1 decode launches and the committed state is unchanged."""
+    launch a token, on the same weights, inputs and state: each row's output is its
+    token's decode output, and the verify scratch after token j the state after
+    j + 1 decode launches, byte for byte (a zero's sign included); the committed
+    state is unchanged."""
     from msgspec.structs import replace
 
     from sgl_amd_mono.common import guard
@@ -2858,8 +2882,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
         raise SystemExit("--verify alone takes --kind kda")
     assert 2 <= L <= W
     R = W // L
-    # the decode launches at the same width (a width's tiles set its sums' order):
-    # the requests' rows, then pads
+    # the decode launches at the verify launch's width: the requests' rows, then pads
     DW = W
 
     def runtime(rows, verify):
@@ -2929,7 +2952,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
     if vout is None:
         return False
     for name in ("conv_state", "rec_state"):
-        same = torch.equal(getattr(vstate, name), getattr(state, name))
+        same = _same_bytes(getattr(vstate, name), getattr(state, name))
         ok &= same
         print(f"rank {rank}: verify keeps the committed {name}: {same}")
     for j in range(L):
@@ -2937,16 +2960,28 @@ def check_verify(args, rank, tp, group, device) -> bool:
         dout = run(dop, drt, dins, state=dstate, state_idx=didx)
         if dout is None:
             return False
+        rows = [r * L + j for r in range(R)]
         for n, (v, d) in enumerate(zip(vout, dout)):
-            diff = _max_diff(v[[r * L + j for r in range(R)]], d[:R])
-            ok &= diff == 0.0
-            if diff:
-                print(f"rank {rank}: token {j} output {n} differs by {diff}")
+            # as bytes, and as numbers: a NaN on both sides is the same bytes too
+            same, diff = _same_bytes(v[rows], d[:R]), _max_diff(v[rows], d[:R])
+            ok &= same and diff == 0.0
+            if not same or diff:
+                print(
+                    f"rank {rank}: token {j} output {n}: the same bytes {same}, "
+                    f"largest difference {diff}"
+                )
         # the request's scratch row is its batch position r (slot r + 1)
-        dr = _max_diff(inter_rec[:R, j], dstate.rec_state[1 : R + 1])
-        dc = _max_diff(inter_conv[:R, j], dstate.conv_state[1 : R + 1])
-        ok &= dr == 0.0 and dc == 0.0
-        print(f"rank {rank}: token {j} scratch state diff {dr}, conv {dc}")
+        pairs = (
+            (inter_rec[:R, j], dstate.rec_state[1 : R + 1]),
+            (inter_conv[:R, j], dstate.conv_state[1 : R + 1]),
+        )
+        same = [_same_bytes(a, b) for a, b in pairs]
+        dr, dc = (_max_diff(a, b) for a, b in pairs)
+        ok &= all(same) and dr == 0.0 and dc == 0.0
+        print(
+            f"rank {rank}: token {j} scratch state diff {dr}, conv {dc}; the same "
+            f"bytes {same}"
+        )
     print(f"rank {rank}: verify vs {L} decode launches ok {ok}", flush=True)
     return ok
 
@@ -3031,6 +3066,9 @@ def check_state_bf16(args, rank, tp, group, device) -> bool:
         if any(words):
             print(f"rank {rank}: bf16 {bf16}: error words {words}", flush=True)
             return False
+        # the bf16-state build is a kernel of its own: it must fit as well
+        if not resident(rt, rank):
+            return False
         runs[bf16] = (tuple(t.clone() for t in out), state, rt)
     (f_out, f_st, _), (b_out, b_st, _) = runs[False], runs[True]
     ok = True
@@ -3084,8 +3122,8 @@ def _kernel_name(launch) -> str:
 def resident(rt, rank: int) -> bool:
     """The runtime's compiled launch fits a resident workgroup on gfx942 (64 KB of
     LDS, 256 vector registers and accumulators, no stack): the builder's own check,
-    on the code this process loaded. Every check passes through here once its
-    launch is compiled, so this is also where a run says which kernel it built."""
+    on the code this process loaded. A check that calls it does so once its launch
+    is compiled; it is also where a run says which kernel it built."""
     from sgl_amd_mono.glm53_flash.gfx942.kernel import assert_resident
 
     try:
@@ -4231,8 +4269,10 @@ def check_digest(args, rank, tp, group, device) -> bool:
     # the launch was built with a head shared out (its scratch has their mailbox)
     split = "kda_o" in rt.sc
     rt.close()
-    how = "expert parallel" if EP else "expert-parallel stages" if EP_LOCAL else "tp"
-    name = f"{kind}, {W} rows, verify {L}, tp {tp}, experts {how}"
+    name = f"{kind}, {W} rows, verify {L}, tp {tp}"
+    if kind in ("ffn", "kda"):
+        # how the launch holds its experts (a dense launch and the tail have none)
+        name += f", experts {'expert parallel' if EP else 'expert-parallel stages'}"
     if args.pad_rows:
         name += f", {args.pad_rows} pad rows"
     got = {"outputs": [_digest(t) for t in out], "writes": [_digest(t) for t in held]}
@@ -4307,6 +4347,37 @@ def writes_only_its_rows(extra: dict, before: dict) -> bool:
             )
             ok = False
     return ok
+
+
+# The checks, each by the option that asks for it, in the order ``run_check`` looks
+# for them. A run takes one. ``--verify`` is the last: alone it is a check, and with
+# another check it says which launch that check builds
+CHECKS = (
+    ("timeline", check_timeline),
+    ("check_major", check_major),
+    ("digest", check_digest),
+    ("fail_stop", check_fail_stop),
+    ("check_twice", check_twice),
+    ("check_rows", check_rows),
+    ("check_widths", check_widths),
+    ("check_entry", check_entry),
+    ("check_saturated", check_saturated),
+    ("check_band", check_band),
+    ("report_kda", report_kda),
+    ("report_boundary", report_boundary),
+    ("compare_shuffled", compare_shuffled),
+    ("check_routing", check_routing),
+    ("check_dense", check_dense),
+    ("check_act", check_act),
+    ("check_moe", check_moe),
+    ("check_fused_moe", check_fused_moe),
+    ("check_embed", check_embed),
+    ("check_head", check_head),
+    ("check_state_bf16", check_state_bf16),
+    ("chain", check_chain),
+    ("replays", check_replays),
+    ("verify", check_verify),
+)
 
 
 def main() -> int:
@@ -4549,40 +4620,22 @@ def run_check(argv, rank, tp, group, device) -> int:
     ACT_GAIN = args.act_gain
     if tp == 1:
         raise SystemExit("one process cannot run a check: the launches take 4 ranks")
-    # --shuffled is taken by four checks, and only as the check that runs (the first of
-    # the table below that was asked for): with any other, or with none, it is refused
+    # one check a run: a second one would not run, and would not say so
+    asked = [n for n, _ in CHECKS if n != "verify" and getattr(args, n)]
+    if len(asked) > 1:
+        raise SystemExit(
+            "one check a run (several runs: --next), and these were asked for: "
+            + ", ".join("--" + n.replace("_", "-") for n in asked)
+        )
+    # --shuffled is taken by four checks, and only as the check that runs: with any
+    # other, or with none, it is refused
     shuffled_with = (
         "--shuffled goes with --check-band and --digest on --kind dense, with "
         "--check-embed --verify L and with --replays --verify L on --kind dense or "
         "embed"
     )
-    for flag, check in (
-        (args.timeline, check_timeline),
-        (args.check_major, check_major),
-        (args.digest, check_digest),
-        (args.fail_stop, check_fail_stop),
-        (args.check_twice, check_twice),
-        (args.check_rows, check_rows),
-        (args.check_widths, check_widths),
-        (args.check_entry, check_entry),
-        (args.check_saturated, check_saturated),
-        (args.check_band, check_band),
-        (args.report_kda, report_kda),
-        (args.report_boundary, report_boundary),
-        (args.compare_shuffled, compare_shuffled),
-        (args.check_routing, check_routing),
-        (args.check_dense, check_dense),
-        (args.check_act, check_act),
-        (args.check_moe, check_moe),
-        (args.check_fused_moe, check_fused_moe),
-        (args.check_embed, check_embed),
-        (args.check_head, check_head),
-        (args.check_state_bf16, check_state_bf16),
-        (args.chain, check_chain),
-        (args.replays, check_replays),
-        (args.verify, check_verify),
-    ):
-        if flag:
+    for name, check in CHECKS:
+        if getattr(args, name):
             if args.shuffled and not (
                 (check in (check_band, check_digest) and args.kind == "dense")
                 or (check is check_embed and args.verify > 1)

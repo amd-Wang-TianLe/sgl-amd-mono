@@ -8,11 +8,12 @@ workgroup (64 KB of LDS, 256 vector registers, no stack), and writes exactly its
 rows' state; a graph of several launches of each kind, and one of each verify launch
 a server builds, gives in every replay the bytes an eager step makes of the same
 inputs, which change from replay to replay; the dense launch's MLP output is within
-the spec's bound of an f32 MLP on its own FFN
-input, on shuffled and row-major FP8 alike; the launch from the step's tokens equals
+the spec's bound of an f32 MLP on its own FFN input (on row-major FP8; the launch on
+AITER-shuffled FP8 is that launch's bytes); the launch from the step's tokens equals
 the dense launch on the gathered embedding rows; a verify launch of 6 rows a request
 equals its draft tokens' decode launches bitwise; a launch on a bf16 recurrent state
-equals the f32 launch on the same values; the router's top-8 equals SGLang's router's
+(decode and verify) equals the f32 launch on the same values and fits a resident
+workgroup as well; the router's top-8 equals SGLang's router's
 and its route weights are its bits, on keys that tie and on biases as a
 checkpoint holds them, where a bias rounded to bf16 picks other experts; the tail's
 logits match a torch tail and an f32 tail; the MoE is
@@ -84,7 +85,11 @@ CHECK = Path(__file__).with_name("glm53_flash") / "check_layer_gfx942.py"
 # four MI300X (gfx942_tp4.json: a launch's outputs, the same on every rank, and each
 # rank's writes): what a version that keeps the arithmetic reproduces. The tests
 # compare with it and never write it (the one that records does so into a table of its
-# own); the table is written by hand, with the check's --record-digest
+# own); the table is written by hand, with the check's --record-digest. The check
+# draws its weights, inputs and state with the device's generator, so the table pins
+# that stream as well: a torch or ROCm that draws other numbers changes all ten
+# digests at once while the checks against a reference still pass, and that pattern
+# says the stream changed, not the arithmetic
 RECORDED = Path(__file__).with_name("glm53_flash") / "recorded" / "gfx942_tp4"
 TP = 4
 WIDTHS = (6, 12)
@@ -345,8 +350,16 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
             )
 
     def test_a_bf16_state_launch_matches_the_f32_launch(self):
+        # the decode launch, then the verify launch
         for kind in ("dense", "embed"):
             self._widths("--kind", kind, "--check-state-bf16")
+            self._widths("--kind", kind, "--verify", "6", "--check-state-bf16")
+
+    def test_two_checks_run_in_one_process(self):
+        # --next: the tail's check at both widths, one after the other on the same
+        # ranks; the run fails when either does
+        tail = ("--kind", "head", "--check-head", "--rows")
+        self._run(*tail, "6", "--next", *tail, "12")
 
     def test_the_tail_matches_a_torch_tail(self):
         self._widths("--kind", "head", "--check-head")
