@@ -6,9 +6,10 @@ refused.
 
 They are built for one setup: the block-FP8 checkpoint on four cards with expert
 parallel across them (``--tp-size 4 --ep-size 4``: a card holds 72 whole routed
-experts and its slice of the shared one), and MTP verify steps of 6 rows a request,
-of as many requests as the widest launch holds (``WIDTHS``: two). Every other step
-runs SGLang's forward.
+experts and its slice of the shared one), each expert in the slot of its own number
+(SGLang's ``trivial`` expert location, without redundant experts), and MTP verify
+steps of 6 rows a request, of as many requests as the widest launch holds
+(``WIDTHS``: two). Every other step runs SGLang's forward.
 
 A served step is mixed (``forward.py``). The layers with KDA attention run as
 launches: the dense layers 0 to 2 and the 31 KDA MoE layers; so does the tail. The
@@ -37,6 +38,9 @@ SGLANG_READS = {
         "ep_size",
         "speculative_algorithm",
         "speculative_num_draft_tokens",
+        # where SGLang places the experts (``NARROW_ARGS``, read by ``spec.py``)
+        "init_expert_location",
+        "ep_num_redundant_experts",
     ),
     # the parallel context's fields (``experts_reason``)
     "srt/runtime_context.py": ('"tp_rank"', '"tp_size"'),
@@ -92,6 +96,13 @@ NARROW_ARGS = {
     "enable_linear_replayssm": (False,),
     # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
     "enable_hisparse": (False,),
+    # a launch reads the expert its router picks from the slot of that number (card
+    # id // experts, at id - card * experts). Another initial location loads the
+    # experts into other slots, and SGLang's own top-k renames its picks to them
+    "init_expert_location": ("trivial",),
+    # redundant experts are slots beyond the model's experts, which SGLang's top-k
+    # renames its picks to as well; the launches are built for the model's alone
+    "ep_num_redundant_experts": (0,),
 }
 # FP8 on gfx942: the type SGLang holds the weights in there, and the one the ISA's
 # FP8 instructions read and write. A byte stands for half its E4M3FN value, which

@@ -74,6 +74,9 @@ def _cfg942(**kw):
             "speculative_num_steps": 5,
             "speculative_num_draft_tokens": 6,
             "linear_attn_verify_backend": "triton",
+            # SGLang's defaults: each expert in the slot of its own number
+            "init_expert_location": "trivial",
+            "ep_num_redundant_experts": 0,
             **kw,
         }
     )
@@ -164,8 +167,14 @@ def test_what_the_gfx942_launches_serve():
     # no wide launch; the launch checks run on verify steps
     assert not A.WIDE and A.NO_WIDE == REPLAYSSM_SPEC
     assert A.CHECK_VERIFY
-    # no MLA cache type among the server args the launches are held to
-    assert set(A.NARROW_ARGS) == {"enable_linear_replayssm", "enable_hisparse"}
+    # no MLA cache type among the server args the launches are held to; the experts
+    # are held to the slots of their own numbers, with no redundant ones
+    assert A.NARROW_ARGS == {
+        "enable_linear_replayssm": (False,),
+        "enable_hisparse": (False,),
+        "init_expert_location": ("trivial",),
+        "ep_num_redundant_experts": (0,),
+    }
 
 
 def test_the_moe_side_of_a_build_is_expert_parallel():
@@ -249,9 +258,15 @@ def test_the_spec_states_what_the_gfx942_launches_are_built_for(flash):
         registry.Feature.EXPERT_PARALLEL,
     }
     # no --kv-cache-dtype is required: SGLang's own layers read and write its caches.
-    # The other two arguments the narrow launches refuse stay refused
+    # The other two arguments the narrow launches refuse stay refused, and so is
+    # another placement of the experts than SGLang's default
     assert "kv_cache_dtype" not in flash.SPEC.requires.server_args
-    assert set(flash._NARROW_ARGS) == {"enable_linear_replayssm", "enable_hisparse"}
+    assert set(flash._NARROW_ARGS) == {
+        "enable_linear_replayssm",
+        "enable_hisparse",
+        "init_expert_location",
+        "ep_num_redundant_experts",
+    }
     # a step runs at its own rows: no pad rows
     assert [flash._width(r) for r in flash.ROWS] == [6, 12]
     assert flash.LAUNCHED == ("dense", "kda")
@@ -301,6 +316,35 @@ def test_the_spec_refuses_the_other_args_the_narrow_launches_do_not_serve(
     _admit(monkeypatch)
     reasons = flash.SPEC.config_disable_reasons(_cfg942(**{arg: True}), FLASH)
     assert reasons == [f"{arg} True is not one of [False]"]
+
+
+@pytest.mark.parametrize(
+    "arg, value, want",
+    [
+        # a placement file: SGLang loads the experts into other slots than their
+        # numbers, where a launch reads the expert its router picks
+        (
+            "init_expert_location",
+            "placement.json",
+            "init_expert_location 'placement.json' is not one of ['trivial']",
+        ),
+        # slots beyond the model's 288 experts
+        (
+            "ep_num_redundant_experts",
+            8,
+            "ep_num_redundant_experts 8 is not one of [0]",
+        ),
+    ],
+    ids=["an expert location", "redundant experts"],
+)
+def test_the_spec_refuses_another_placement_of_the_experts_before_the_weights_load(
+    flash, monkeypatch, arg, value, want
+):
+    _admit(monkeypatch)
+    # SGLang's default of each is served
+    assert flash.SPEC.config_disable_reasons(_cfg942(), FLASH) == []
+    reasons = flash.SPEC.config_disable_reasons(_cfg942(**{arg: value}), FLASH)
+    assert reasons == [want]
 
 
 REPLAYSSM_SPEC = (
