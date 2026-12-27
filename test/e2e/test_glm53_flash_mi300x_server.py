@@ -50,6 +50,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from math import comb
 from pathlib import Path
 from types import SimpleNamespace
@@ -1017,6 +1018,8 @@ FAULT_AFTER = 400
 FAULT_TOKENS = 4096
 # a GPU fault's address, as ROCm prints it
 FAULT = re.compile(r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))")
+# the time of a line the server stamps
+STAMP = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 EARLY = (
     "the injected stall met a launch before the server was ready: a start runs "
     f"{FAULT_AFTER} launches of one width on this tree"
@@ -1037,6 +1040,21 @@ def _not_ready(process, logs, timeout=600) -> str:
             return "the server stopped before it was ready"
         time.sleep(1)
     return f"the server did not log its ready line in {timeout} s"
+
+
+def _stalled(log: str) -> float:
+    """How long a server's last steps stood before its first GPU fault: the seconds
+    from the last decode step it logged before that fault to its first stamped line
+    after it. Not a number where the log has no such step or no such line."""
+    fault = FAULT.search(log)
+    steps = list(DECODE.finditer(log, 0, fault.start())) if fault else []
+    before = list(STAMP.finditer(log, 0, steps[-1].start())) if steps else []
+    after = STAMP.search(log, fault.end()) if fault else None
+    if not before or not after:
+        return float("nan")
+    form = "%Y-%m-%d %H:%M:%S"
+    last, then = (datetime.strptime(m.group(1), form) for m in (before[-1], after))
+    return (then - last).total_seconds()
 
 
 class TestMonokernelFault(CustomTestCase):
@@ -1107,6 +1125,9 @@ class TestMonokernelFault(CustomTestCase):
             faults = FAULT.findall(log)
             self.assertTrue(faults, log[-2000:])
             self.assertEqual(set(faults) - {"0x0", "(nil)"}, set(), faults)
+            # and they are the stalled launch's: the server's steps stood for the
+            # wait's deadline (60 s) before the first of them
+            self.assertGreaterEqual(_stalled(log), 50, log[-2000:])
         finally:
             terminate_and_kill_process_tree(process)
             for f in logs:
