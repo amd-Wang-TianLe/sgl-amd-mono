@@ -1025,15 +1025,17 @@ def _verify_replay_step(args, rank, tp, group, device):
 
 def check_replays(args, rank, tp, group, device) -> bool:
     """A step captured in a graph after an eager step, then ``--replays`` replays of
-    it, each on inputs of its own. Before a replay the inputs are drawn anew into
-    the tensors the graph captured (a launch from the tokens gets other tokens) and
-    an eager step makes of them what the replay must give; the replay then runs from
-    the same state, with the tensors the step writes as they were before it and the
-    runtime's output buffers overwritten (NaN), so that a replay that launched
-    nothing, or read the inputs of the capture, shows. Its outputs and writes are the
-    eager step's bytes, other inputs give another output, no error word is set and
-    every rank has the same output. A replay that differs is counted and the replays
-    go on: every rank runs the same steps.
+    it, each on inputs of its own, drawn into the tensors the graph captured (a
+    launch from the tokens gets other tokens). First an eager step on each replay's
+    inputs makes what that replay must give, and one more runs on inputs of no
+    replay; then the replays run one after the other, each from the same state, with
+    the tensors the step writes as they were before it and the runtime's output
+    buffers overwritten (NaN). So a replay that launched nothing, or read the inputs
+    of the capture, shows, and what a replay finds in the runtime's buffers was left
+    by a step on other inputs, not by an eager step on its own. Its outputs and
+    writes are the eager step's bytes, other inputs give another output, no error
+    word is set and every rank has the same output. A replay that differs is counted
+    and the replays go on: every rank runs the same steps.
 
     Without ``--verify``: ``--layers`` launches of one kind on one runtime (each
     layer its own state, inputs chained; a step of tails runs them back to back, each
@@ -1090,21 +1092,34 @@ def check_replays(args, rank, tp, group, device) -> bool:
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         got = step()
-    differ, moved, last = [], True, None
-    times = []
-    for n in range(args.replays):
+
+    def eager(n):
+        """An eager step on replay ``n``'s inputs from the saved state: clones of
+        its outputs and of what it wrote."""
         redraw(n)
         restore()
         torch.cuda.synchronize()
+        # the ranks start a step together (a launch waits on its peers)
         dist.barrier(group=group)
-        want = [t.clone() for t in step()]
+        out = [t.clone() for t in step()]
         torch.cuda.synchronize()
-        want_held = [t.clone() for t in held]
+        return out, [t.clone() for t in held]
+
+    # every replay's eager step first, and after them a step on inputs of no replay:
+    # what a replay then finds in the runtime's buffers was left by a step on other
+    # inputs, so a replay that left a stage out cannot pass on its own answer
+    wants = [eager(n) for n in range(args.replays)]
+    firsts = [out[0] for out, _ in wants] + [eager(args.replays)[0][0]]
+    # other inputs give another output
+    moved = all(not _same_bytes(a, b) for a, b in zip(firsts, firsts[1:]))
+    differ, times = [], []
+    for n, (want, want_held) in enumerate(wants):
+        redraw(n)
         restore()
         for t in buffers:
             t.fill_(float("nan"))
         torch.cuda.synchronize()
-        # the ranks start a replay together (a launch waits on its peers)
+        # the ranks start a replay together
         dist.barrier(group=group)
         t0 = time.perf_counter()
         graph.replay()
@@ -1115,9 +1130,6 @@ def check_replays(args, rank, tp, group, device) -> bool:
         )
         if not same:
             differ.append(n)
-        # this replay's inputs gave another output than the last one's
-        moved = moved and (last is None or not _same_bytes(want[0], last))
-        last = want[0]
     words = _error_words(rt)
     untouched = all(_same_bytes(a, b) for a, b in zip(committed, kept))
     xs = [None] * tp
