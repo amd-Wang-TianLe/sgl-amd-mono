@@ -1,20 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The bounds of ``check_layer_gfx942.py``'s checks against SGLang that no entry of
-the spec's ``NUMERICS`` covers.
+"""The bounds of ``check_layer_gfx942.py``'s checks on a row that no entry of the
+spec's ``NUMERICS`` covers.
 
-Each is a bound on a row's distance from SGLang's value, relative to SGLang's (the
-package's ``check._by_row``): a launch and SGLang round apart in the order of a sum
-and in the last place of an exp or of a reciprocal square root, a value here and
-there, so a row is judged and not a count of equal values. A bound is 3x the largest
-row its check has measured over the launches a server builds (``kda`` under expert
-parallel with expert-major stages and ``dense`` on AITER-shuffled weights, verify 6,
-at 6 and at 12 rows; for the boundaries also ``ffn``), each on the three draws of
-the inputs and the state a run of the check takes.
+Each is a bound on a row's distance from its reference, relative to the reference's
+row (the package's ``check._by_row``). Against SGLang a launch rounds apart in the
+order of a sum and in the last place of an exp or of a reciprocal square root, a
+value here and there, so a row is judged and not a count of equal values; against
+an f32 reference a bound on the rows together would let one row carry the others'
+share. A bound is 3x the largest row its check has measured: for the KDA step and
+the boundaries over the launches a server builds (``kda`` under expert parallel
+with expert-major stages and ``dense`` on AITER-shuffled weights, verify 6, at 6
+and at 12 rows; for the boundaries also ``ffn``), each on the three draws of the
+inputs and the state a run of the check takes; for the dense MLP and the tail over
+the kernel tests' commands at 6 and at 12 rows.
 
 None: no measurement stands behind the name yet. Its check prints the row it would
 judge and fails (``judge_rows``)."""
 
 import math
+
+# ``--check-dense``: a dense launch's MLP output against an f32 MLP on the launch's
+# own FFN input (the rows together are held to the spec's ``dense.x_vs_fp32.rel``)
+DENSE_X_ROW_REL = None
+
+# ``--check-head``: the tail's logits against the torch tail that rounds where
+# SGLang's does (the rows together are held to the spec's ``head.logits.rel``)
+HEAD_ROW_REL = None
 
 # ``--check-kda-step``: the head outputs of a launch's KDA step against SGLang's whole
 # step (conv, recurrence, gated output norm) on the launch's own projections and the

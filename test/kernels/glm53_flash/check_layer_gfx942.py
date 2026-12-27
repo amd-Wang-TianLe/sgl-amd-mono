@@ -1489,21 +1489,23 @@ SHARED_MID_NEAR_STEPS = 16
 SHARED_MID_TINY = 2.5e-4
 
 
-# the spec's dense.x_vs_fp32.rel
-DENSE_X_VS_FP32 = 1.2e-2
-
-
 def check_dense(args, rank, tp, group, device) -> bool:
     """A dense launch's MLP output against an f32 MLP (dequantized weights, the
-    clamped SwiGLU) on the launch's own FFN input, summed over the ranks: within the
-    spec's ``dense.x_vs_fp32.rel``. With one rank's down scales doubled the launch
-    must fail it (negative control)."""
+    clamped SwiGLU) on the launch's own FFN input, summed over the ranks: as one
+    value within the spec's ``dense.x_vs_fp32.rel`` (read from ``NUMERICS``; the
+    distance is the package's, as its check mode takes it), and every row within
+    ``bounds_gfx942.DENSE_X_ROW_REL``. With one rank's down scales doubled the
+    launch must fail the spec's bound (negative control)."""
+    import bounds_gfx942 as bounds
     import msgspec
 
+    from sgl_amd_mono.glm53_flash.check import _by_row, _metrics
     from sgl_amd_mono.glm53_flash.gfx942.config import SWIGLU_LIMIT
+    from sgl_amd_mono.glm53_flash.spec import NUMERICS
 
+    bound = NUMERICS.bounds["dense.x_vs_fp32.rel"]
     torch.backends.cuda.matmul.allow_tf32 = False
-    results = []
+    results, rows = [], []
     for control in (False, True):
         rt, launches, _, ins = build(args, "dense", rank, tp, group, device)
         op, kw = launches[0]
@@ -1519,16 +1521,24 @@ def check_dense(args, rank, tp, group, device) -> bool:
         x32 = mid @ _dequant(w.w_dn, w.s_dn, w.shuffled).T
         dist.all_reduce(x32)
         valid = args.rows - args.pad_rows
-        results.append(_rel(out[0][:valid], x32[:valid]))
+        results.append(_metrics(out[0][:valid], x32[:valid])["rel"])
+        if not control:
+            rows = _by_row(out[0][:valid], x32[:valid], valid)
         rt.close()
-    ok = results[0] <= DENSE_X_VS_FP32 < results[1]
+    ok = results[0] <= bound < results[1]
     print(
-        f"rank {rank}: dense x vs f32 MLP rel {results[0]:.3e} (bound "
-        f"{DENSE_X_VS_FP32}); one rank's down scales x2: {results[1]:.3e} (caught "
-        f"{results[1] > DENSE_X_VS_FP32})",
+        f"rank {rank}: dense x vs f32 MLP rel {results[0]:.3e} (the spec's bound "
+        f"{bound}); one rank's down scales x2: {results[1]:.3e} (caught "
+        f"{results[1] > bound})",
         flush=True,
     )
-    return ok
+    held = bounds.judge_rows(
+        f"rank {rank}: dense at {args.rows} rows",
+        "the MLP output against an f32 MLP, a row's relative L2",
+        rows,
+        bounds.DENSE_X_ROW_REL,
+    )
+    return ok and held
 
 
 def moe_slots(rt, rows: int):
@@ -1702,7 +1712,9 @@ def steer_router(a: torch.Tensor, plan: torch.Tensor) -> torch.Tensor:
 
 
 # the MoE output against an f32 MoE that quantizes its FFN input and mid as the
-# launch does, on the launch's FFN input, slots and route weights (``--check-moe``)
+# launch does, on the launch's FFN input, slots and route weights (``--check-moe``):
+# the bound of the gfx950 check this file was adapted from (``check_layer.py``),
+# kept; here every row is held to it as well as the rows together
 MOE_X_VS_REF = 7.5e-3
 
 
@@ -2436,8 +2448,9 @@ def check_act(args, rank, tp, group, device, saturated: bool = False) -> bool:
     rel = [(sq[2 * i] / max(sq[2 * i + 1], 1e-300)) ** 0.5 for i in range(3)]
     b, ds, by, dby, one, g, dg, nan, gclamp, uclamp = srv
     # the comparison is sound when AITER's GEMM is the shared expert's gate | up (the
-    # f32 GEMM a bf16 rounding apart) and every byte is a number; the launch's mid is
-    # a server's when no more than the order of the sums separates them
+    # f32 GEMM a bf16 rounding apart: a value rounded to bf16 is within 2^-8 of it,
+    # 3.9e-3, and 1e-2 is that with room) and every byte is a number; the launch's
+    # mid is a server's when no more than the order of the sums separates them
     sound = b > 0 and nan == 0 and rel[2] <= 1e-2
     close = sound and dby <= SHARED_MID_BYTES * by and rel[0] <= SHARED_MID_REL
     print(
@@ -2681,13 +2694,24 @@ def check_embed(args, rank, tp, group, device) -> bool:
 def check_head(args, rank, tp, group, device) -> bool:
     """The tail's logits against a torch tail on the same input (the four streams
     rounded to bf16 as hc_post rounds them, their mean in bf16, the RMSNorm'd rows in
-    bf16, the LM head, bf16 logits) and an f32 tail; ``--launches`` back-to-back tails give the same
-    logits; with the final norm x 1.01 the logits must move well past the launch's
-    own distance (negative control)."""
+    bf16, the LM head, bf16 logits), which stands here for SGLang's, and against an
+    f32 tail: the two values the package's check mode takes of a served tail
+    (``check.tail``), held to the spec's bounds for them (``NUMERICS``). The logits
+    as one value are within ``head.logits.rel`` of the torch tail's; no row is
+    farther from the f32 tail than the torch tail's row is by more than
+    ``head.logits_vs_fp32.rel`` of that row's distance. Every row is also within
+    ``bounds_gfx942.HEAD_ROW_REL`` of the torch tail's row. ``--launches``
+    back-to-back tails give the same logits; with the final norm x 1.01 the launch
+    must fail ``head.logits.rel`` (negative control)."""
+    import bounds_gfx942 as bounds
     import msgspec
 
+    from sgl_amd_mono.glm53_flash.check import _by_row, _metrics
     from sgl_amd_mono.glm53_flash.gfx942.config import EPS
+    from sgl_amd_mono.glm53_flash.spec import NUMERICS
 
+    b_rel = NUMERICS.bounds["head.logits.rel"]
+    b_excess = NUMERICS.bounds["head.logits_vs_fp32.rel"]
     torch.backends.cuda.matmul.allow_tf32 = False
     rt, launches, _, ins = build(args, "head", rank, tp, group, device)
     op, _ = launches[0]
@@ -2713,19 +2737,36 @@ def check_head(args, rank, tp, group, device) -> bool:
 
     ref = tail(streams.bfloat16().float().mean(1).bfloat16().float(), True)
     ref32 = tail(streams.mean(1), False)
-    rel, rel32 = _rel(outs[0], ref), _rel(outs[0], ref32)
+    got = outs[0].float()
+    rel, rel32 = _metrics(got, ref)["rel"], _metrics(got, ref32)["rel"]
+    # a row's distance to the f32 tail in excess of the torch tail's, relative to the
+    # torch tail's: the largest over the rows (``check.tail``)
+    far = ref32.norm(dim=-1)
+    eg, es = (got - ref32).norm(dim=-1) / far, (ref - ref32).norm(dim=-1) / far
+    ratio = eg / es.clamp_min(torch.finfo(torch.float32).tiny)
+    finite = bool(torch.isfinite(got).all())
+    excess = ratio.max().item() - 1 if finite else float("inf")
+    rows = _by_row(got, ref, S)
     op.w = msgspec.structs.replace(op.w, g_norm=(op.w.g_norm.float() * 1.01).bfloat16())
-    bad = _rel(op.launch(*ins), ref)
+    bad = _metrics(op.launch(*ins).float(), ref)["rel"]
     torch.cuda.synchronize()
-    caught = bad > 4 * rel
+    caught = bad > b_rel
     print(
-        f"rank {rank}: logits vs torch tail rel {rel:.3e}, vs f32 tail {rel32:.3e}; "
-        f"{args.launches} back-to-back tails equal {repeat}; final norm x1.01: rel "
-        f"{bad:.3e} (caught {caught})",
+        f"rank {rank}: logits vs torch tail rel {rel:.3e} (the spec's bound "
+        f"{b_rel}); a row's distance to the f32 tail in excess of the torch tail's "
+        f"at most {excess:.3e} (the spec's bound {b_excess}); (not judged) vs f32 "
+        f"tail {rel32:.3e}; {args.launches} back-to-back tails equal {repeat}; "
+        f"final norm x1.01: rel {bad:.3e} (caught {caught})",
         flush=True,
     )
+    held = bounds.judge_rows(
+        f"rank {rank}: head at {S} rows",
+        "the logits against the torch tail's, a row's relative L2",
+        rows,
+        bounds.HEAD_ROW_REL,
+    )
     rt.close()
-    return rel < 2e-3 and rel32 < 1e-2 and repeat and caught
+    return rel <= b_rel and excess <= b_excess and repeat and caught and held
 
 
 def _max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
