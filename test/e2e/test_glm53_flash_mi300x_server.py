@@ -165,8 +165,32 @@ def _logs():
     return tuple(tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err"))
 
 
+def _started(logs, **launch):
+    """``_launch(**launch)`` with the server's output in ``logs``. A start that fails
+    closes them: its lines are on this process's own output as well."""
+    try:
+        return _launch(log=logs, **launch)
+    except Exception:
+        for f in logs:
+            f.close()
+        raise
+
+
 def _text(files) -> str:
     return "".join(Path(f.name).read_text(errors="replace") for f in files)
+
+
+def _settled(files, timeout=30) -> str:
+    """``_text(files)`` once it has stopped growing: a server's lines reach its files
+    through SGLang's copying threads, which may still be writing when it has exited."""
+    text, deadline = _text(files), time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1)
+        again = _text(files)
+        if again == text:
+            break
+        text = again
+    return text
 
 
 def _post(json_data, timeout=1800):
@@ -178,7 +202,8 @@ def _post(json_data, timeout=1800):
 
 
 def _flush():
-    requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache").raise_for_status()
+    r = requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache", timeout=600)
+    r.raise_for_status()
 
 
 def _routed(log: str, graphs=None) -> list:
@@ -259,7 +284,7 @@ def _gsm8k(threads: int, out_dir: str):
 
 
 def _accept_length() -> float:
-    info = requests.get(DEFAULT_URL_FOR_TEST + "/get_server_info").json()
+    info = requests.get(DEFAULT_URL_FOR_TEST + "/get_server_info", timeout=600).json()
     return info["internal_states"][0]["avg_spec_accept_length"]
 
 
@@ -402,11 +427,11 @@ class _AgainstStock:
                 got[name] = e
 
         logs = _logs()
-        process = _launch(
-            cls.SERVER_ARGS,
+        process = _started(
+            logs,
+            args=cls.SERVER_ARGS,
             mono=mono,
             extra_env={"HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"},
-            log=logs,
         )
         try:
             for n in cls.batches:
@@ -637,9 +662,9 @@ class TestMonokernelEager(CustomTestCase):
         # without. 2 requests of 2 and 5 pages, so their rows differ; then one alone
         para = "The river valley archive lists the flood height of every year. "
         logs = _logs()
-        process = _launch(
+        process = _started(
+            logs,
             extra_args=["--disable-decode-cuda-graph", "--decode-log-interval", "1"],
-            log=logs,
         )
         try:
             verify = []
@@ -744,10 +769,10 @@ class TestMonokernelCheck(CustomTestCase):
         # differ), then one alone (steps of 6 rows)
         para = "The river valley archive lists the flood height of every year. "
         logs = _logs()
-        process = _launch(
+        process = _started(
+            logs,
             extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
             extra_args=["--disable-decode-cuda-graph"],
-            log=logs,
         )
         try:
             for texts in (
@@ -851,7 +876,7 @@ class TestMonokernelHiddenStates(CustomTestCase):
             "Write a haiku about the sea.",
         ]
         logs = _logs()
-        process = _launch(extra_args=["--enable-return-hidden-states"], log=logs)
+        process = _started(logs, extra_args=["--enable-return-hidden-states"])
         try:
             outs = []
             for texts in (prompts[:COVERED], prompts[COVERED:]):
@@ -986,7 +1011,7 @@ class TestMonokernelFault(CustomTestCase):
             while process.poll() is None and time.time() < deadline:
                 time.sleep(2)
             self.assertIsNotNone(process.poll(), "the server kept running")
-            log = _text(logs)
+            log = _settled(logs)
             # a launch never runs on after a failed wait: it stops with a store to
             # the null page, so the only faults are at address 0x0 (ROCm prints
             # "faulting addr: 0x0" or "on address (nil)")
