@@ -19,7 +19,8 @@ MoE layer for this rank's TP shard: with ``kda`` its attention first
 
     seam: TP sum of the attention partials -> mHC post -> R' + mix partials
       -> gate: mixes -> pre / post / comb (Sinkhorn) -> RMSNorm'd FFN input row
-      -> router GEMV (bf16) -> sigmoid scores + the rows' FP8 activation blocks
+         and its FP8 activation blocks
+      -> router GEMV (bf16) -> sigmoid scores
       -> top-8 of 288 (sigmoid + bias) -> 1 shared + 8 routed expert up/gate,
          clamped SiLU -> mid (bf16) -> mid FP8 quant -> expert down + route
          weighting -> MoE TP peer reduce -> x_out
@@ -55,6 +56,29 @@ quantization point of the result:
   many threads the width leaves free ((0 + 1) + (2 + 3) at 8 rows, in order from 12
   rows up), so there a row's ``post`` and ``comb`` depend on how many rows share the
   step; here the same rows give the same bytes in a 6-row and in a 12-row launch.
+
+Six more places take SGLang's arithmetic on gfx942 where the gfx950 launch has
+another; each says why where it is done:
+
+- The FFN side of the seam projects the streams before their rounding to bf16 and
+  takes their sum of squares there, as SGLang's fused FFN boundary does at up to 16
+  rows; the attention side reads the rounded streams (``run_seam``). The gfx950
+  launch reads the rounded streams on both sides.
+- Every division is ``div``: for an infinite divisor the quotient SGLang's operation
+  gives, for a finite one above 2^126 (its reciprocal is below the smallest normal
+  f32) the rounded quotient, and in the two mHC gates 0 there, as AITER's mHC
+  kernels flush it (``flushed``). gfx950's is ``div_rn`` on the reciprocal as the
+  instruction gives it.
+- A router score is the reciprocal of 1 + exp2(t), t the logit times -log2(e) as
+  AITER's router rounds that product (the ``router`` stage); gfx950's is the
+  reciprocal of 1 + exp(-logit).
+- The router adds its bias as the f32 the host holds (``load_bias``); the gfx950
+  launch rounds it to bf16 first.
+- A route weight is the score times the rounded quotient of the scale by the sum of
+  the picked scores, added in pick order from zero, and 0 where that sum is 0
+  (``route_top8``); gfx950 multiplies by the reciprocal of a tree's sum.
+- The KDA short conv adds its products from zero, the state's taps oldest first and
+  the new input's last (``conv_sum``); gfx950 starts from the new input's.
 
 A stage whose bf16 input rows do not fit the 64 KB of LDS next to the launch's other
 regions stages them ``layout.staged_rows`` at a time and keeps its weights in
@@ -98,7 +122,12 @@ other rows pick.
 Every stage is a list of tasks; task ``t`` of a stage runs on CTA
 ``(stage_base + t) % 256`` and every CTA walks the stages in order. There is
 no grid-wide barrier: dependencies only point to earlier stages and all CTAs
-are co-resident, so every wait makes progress. Each wait runs under the guard
+are co-resident, so every wait makes progress. One wait points into its own stage:
+where a verify step's (request, head) is shared out over ``kda_parts`` CTAs, its
+part 0 waits for the read-outs of its other parts. Those wait for nothing of that
+stage, and a CTA then holds at most one kda task (the builder shares a head out
+only where the stage has no more tasks than CTAs), so they run on CTAs of their
+own and the wait makes progress as well. Each wait runs under the guard
 (``common/guard.py``): past its deadline it flags every peer and stops the
 launch, so no rank runs on with words that never arrived.
 
@@ -316,7 +345,12 @@ class _Guard(guard.Guard):
 def launch_descriptor(launch) -> bytes:
     """The 64-byte AMDHSA kernel descriptor of a compiled launch (``launch``: the
     ``@flyc.jit`` launcher ``build_flash_kernel`` returned, after its first call or
-    its compile): the ``<kernel>.kd`` symbol of the code object FlyDSL holds."""
+    its compile): the ``<kernel>.kd`` symbol of the code object FlyDSL holds. It is
+    read through names FlyDSL does not promise to keep (the launcher's
+    ``_last_compiled``, ``jit_function._create_mlir_context``); a FlyDSL that changes
+    them fails here, when a launch is built, and in
+    ``test/kernels/test_glm53_flash_gfx942_compile.py``, which reads the descriptor
+    of every launch it compiles."""
     import struct
 
     from flydsl._mlir import ir
@@ -435,14 +469,18 @@ class FlashBuild(msgspec.Struct, frozen=True):
     kv_fp8: bool = False
     # expert parallel (SGLang's ep_size == tp_size): the routed experts this rank
     # holds whole (``inter`` is then a whole expert's width), global ids
-    # rank * experts ..; 0: every expert, a 1/TP slice of each (as gfx950)
+    # rank * experts ..; N_EXPERTS: a slice of every expert (``inter`` wide) on every
+    # rank. 0, gfx950's stages for experts sliced by TP, is refused for a MoE launch
+    # (``NO_TP_MOE``)
     experts: int = 0
     # the shared expert's intermediate width on this rank (always a TP slice);
     # 0: ``inter``
     shared_inter: int = 0
-    # a test hook (SGLANG_AMD_MONO_TIMELINE; serving never sets it): thread 0 of each
-    # CTA stores the 100 MHz clock at its stage marks (``layout.TL_MARKS``) into the
-    # scratch region ``timeline``, int64 [launches a step, CTAs, ``stamps.TL_POINTS``]
+    # a test-only build: the layer check's ``--timeline`` and the compile test ask
+    # for it, no environment variable reads it and a server never builds it. Thread 0
+    # of each CTA stores the 100 MHz clock at its stage marks (``layout.TL_MARKS``)
+    # into the scratch region ``timeline``, int64 [launches a step, CTAs,
+    # ``stamps.TL_POINTS``]
     timeline: bool = False
     # a verify step's KDA state update: the CTAs a (request, head)'s 128 state rows
     # are shared out over (1, 2 or 4; ``run_kda_verify``). A state row runs the same
@@ -587,6 +625,8 @@ def build_flash_kernel(key: FlashBuild):
     # the KDA layer reads its prologue's loads only before the first stage (the dense,
     # the token and the tail launches keep theirs)
     PRO = kda and not dense and not tokens
+    # at 4 rows or fewer; kept from the gfx950 launch. No width a server builds on
+    # gfx942 (6 and 12 rows) takes it, and no gfx942 test builds one that does
     EARLY = PRO and S <= 4
     expert_inter = key.inter
     SHARED = SHARED_EXPERT
@@ -872,9 +912,10 @@ def build_flash_kernel(key: FlashBuild):
             # is 0 x inf, a NaN, where the quotient is +-0: there a x 0 is the
             # quotient. 1 + exp(-x) is +inf for x < -88.72, where SGLang's sigmoid is
             # 0, its SiLU -0 and its KDA decay exp(lower_bound x 0) = 1. No divisor
-            # here is 0 or so small that its reciprocal overflows (a sum of at least 1
-            # or HC_EPS, a scale with a floor), the cases where ``div_rn`` is a NaN
-            # as well.
+            # here is so small that its reciprocal overflows (a sum of at least 1 or
+            # HC_EPS, a scale with a floor), and the one that can be 0, the sum of a
+            # row's picked scores, has its quotient replaced there (``route_top8``):
+            # the cases where ``div_rn`` is a NaN as well.
             # ``flushed``, for a dividend of 1: the quotient as the next operation
             # of a kernel that runs with f32 denormals flushed reads it, 0 where it
             # is below the smallest normal f32. That is every divisor above 2^126
@@ -2113,7 +2154,8 @@ def build_flash_kernel(key: FlashBuild):
 
         # ================================================= KDA attention stages
         KD = KDA_DIM
-        XW = HIDDEN // 2
+        # a staged row of the KDA stages in LDS: a bf16 pair a word
+        KXW = HIDDEN // 2
         CONV_TAPS = 4
         # 16-byte polls a thread holds at once when staging a projection's rows
         STAGE_GROUP = 8
@@ -2238,7 +2280,7 @@ def build_flash_kernel(key: FlashBuild):
             def unit_of(row0, c):
                 kc = wave * IN_CPW + c
                 return unit_rm(
-                    r_w, row0, kc, HIDDEN, IN_ROWS, n_sel(IN_PER) * XW + kc * 32
+                    r_w, row0, kc, HIDDEN, IN_ROWS, n_sel(IN_PER) * KXW + kc * 32
                 )
 
             def ahead_of(t, lo=0, hi=IN_AHEAD):
@@ -2330,10 +2372,12 @@ def build_flash_kernel(key: FlashBuild):
         # One task a (row, head). A row whose state index is not positive (padding)
         # writes no state and outputs zeros.
         QO, KO, VO, G1O, G2O, OO, DO = 0, KD, 2 * KD, 3 * KD, 4 * KD, 5 * KD, 6 * KD
-        # at 2 rows (TP4 and TP8: slower at TP2) a kda CTA runs its o_proj task right
-        # after the head's output, then stores the new states; at 8 rows the states also
-        # follow the output. The conv inputs wait in LDS words XO .. (with o_proj, past
-        # its staged rows)
+        # at 2 rows (and a TP size above 2) a decode launch's kda CTA runs its o_proj
+        # task right after the head's output, then stores the new states; above 4 rows
+        # the states also follow the output. The conv inputs wait in LDS words XO ..
+        # (with o_proj, past its staged rows). The 2-row form is kept from the gfx950
+        # launch: no width a server builds on gfx942 (6 and 12 rows) takes it, and no
+        # gfx942 test builds one that does
         OPROJ_IN_KDA = S <= 2 and W > 2 and not VERIFY
         STATES_LAST = OPROJ_IN_KDA or S > 4
         XO = X_WORDS - 3 * KD if OPROJ_IN_KDA else 7 * KD
@@ -2646,6 +2690,10 @@ def build_flash_kernel(key: FlashBuild):
                             lds_st(xs, kg_j * VB + OO + kg_v + 1, kg_o[1])
                             gpu.barrier()
                             kda_verify_out(s0, h, won)
+                # a width that is not whole requests: the rows past the last request
+                # get zeros. Kept from the gfx950 launch: a server's widths on gfx942
+                # are whole requests (6 and 12 rows of 6 a request), and no gfx942
+                # test builds another
                 if const_expr(NREQ * VL < S):
                     if s >= NREQ * VL:
                         if wave == 0:
@@ -3162,7 +3210,8 @@ def build_flash_kernel(key: FlashBuild):
                     done,
                 )
 
-            # a CTA with a kda task (at most one) runs its o_proj task inside it
+            # a CTA has at most one kda task; with ``OPROJ_IN_KDA`` it runs its o_proj
+            # task inside it
             assert S * H <= G
             if const_expr(VERIFY):
                 run_kda_verify()
@@ -3304,7 +3353,7 @@ def build_flash_kernel(key: FlashBuild):
             run_dense()
             mark("end")
             return
-        # ====== 2. router scores (one sample a CTA)
+        # ====== 2. router scores: one task a (sample, tile of ROUTER_TILE experts)
         r_wr = _rsrc(w_r)
         R_NKC = HIDDEN // 64
         R_CPW = R_NKC // WAVES // 2
@@ -3487,10 +3536,10 @@ def build_flash_kernel(key: FlashBuild):
             assert apart > 0 and apart % 8 == 0  # a pair is 8 bytes
             return mb("mid"), apart // 8 + i
 
-        UG_W_BYTES, UG_S_BYTES = expert_bytes(2 * expert_inter, HIDDEN)
         UG_KU = (HIDDEN // 128) // WAVES
         assert UG_KU == 4 and UG_RG == 4
-        XW = HIDDEN // 4
+        # a row's FP8 input in LDS: 4 values a word
+        QXW = HIDDEN // 4
 
         def run_moe_rows():
             """The MoE under expert parallel (SGLang's ep_size == tp_size): this rank
@@ -3889,15 +3938,15 @@ def build_flash_kernel(key: FlashBuild):
 
             def stage_cols(j0, j1, row_of):
                 """Rows ``row_of(j)``, j = j0 .. j1 - 1: their FP8 input into LDS
-                words j * XW .., its block scales into misc words 8 + j *
+                words j * QXW .., its block scales into misc words 8 + j *
                 XQ_BLOCKS .. (``stage_xq`` at a column)."""
                 x_staged()
-                nxw = XW // THREADS
+                nxw = QXW // THREADS
                 cols = list(range(j0, j1))
                 rows_ = [row_of(j) for j in cols]
                 got = poll(
                     [
-                        (mb("xq"), sx * XW + tid + i * THREADS, 1)
+                        (mb("xq"), sx * QXW + tid + i * THREADS, 1)
                         for sx in rows_
                         for i in range(nxw)
                     ]
@@ -3911,7 +3960,7 @@ def build_flash_kernel(key: FlashBuild):
                     for i in range_constexpr(nxw):
                         lds_st(
                             xs,
-                            j * XW + tid + i * THREADS,
+                            j * QXW + tid + i * THREADS,
                             got[jj * nxw + i][0].bitcast(fx.Float32),
                         )
                     if tid < XQ_BLOCKS:
@@ -3965,7 +4014,7 @@ def build_flash_kernel(key: FlashBuild):
                         rg,
                         kc,
                         HIDDEN,
-                        col * XW + kc * 32,
+                        col * QXW + kc * 32,
                         8 + col * XQ_BLOCKS + kc,
                     )
 
