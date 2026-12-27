@@ -3174,7 +3174,8 @@ def check_twice(args, rank, tp, group, device) -> bool:
 
 
 # --fail-stop: the first step's deadline, for a rank's first launch on buffers nothing
-# has touched; the steps after it take --deadline
+# has touched. After it the rank whose stall is armed takes --deadline, and its peers
+# keep this one: far longer than the test lets a peer take to stop
 FIRST_STEP_DEADLINE_S = 60.0
 
 
@@ -3198,12 +3199,14 @@ def check_fail_stop(args, rank, tp, group, device) -> bool:
     ``site`` stalls from step ``after`` on: its deadline passes, it flags every peer
     and the launch stops on every rank, so no rank prints that step and no process
     outlives it. The kernels are compiled and the first step runs under
-    FIRST_STEP_DEADLINE_S before the ranks take ``--deadline`` together, so that a
-    deadline times a step and never a peer's compile or first launch; a rank
-    whose stall is armed within the run takes a quarter of it, so that its peers
-    stop on its flag and not on their own deadline. Not for torchrun, which kills
-    the siblings of a worker that fails and so would hide a rank that hung: the
-    test starts one process a rank."""
+    FIRST_STEP_DEADLINE_S on every rank, so that a deadline times a step and never a
+    peer's compile or first launch. After it a rank whose stall is armed within the
+    run takes ``--deadline``, and every other rank keeps FIRST_STEP_DEADLINE_S: a
+    peer that ends soon after the stalled rank was stopped by that rank's flag, and
+    one that the flag did not reach ends on its own deadline, most of
+    FIRST_STEP_DEADLINE_S later, which the test tells apart. Not for torchrun, which
+    kills the siblings of a worker that fails and so would hide a rank that hung:
+    the test starts one process a rank."""
     from sgl_amd_mono.common import guard
 
     kind, W, L = args.kind, args.rows, args.verify
@@ -3224,7 +3227,8 @@ def check_fail_stop(args, rank, tp, group, device) -> bool:
         _, _, words = _run_units(rt, op, kind, W, L, tp, device, order)
         if n == 0:
             dist.barrier(group=group)
-            rt.set_deadline(args.deadline / 4 if armed else args.deadline)
+            if armed:
+                rt.set_deadline(args.deadline)
         print(f"rank {rank} completed {n}: error words {words}", flush=True)
         if any(words):
             return False

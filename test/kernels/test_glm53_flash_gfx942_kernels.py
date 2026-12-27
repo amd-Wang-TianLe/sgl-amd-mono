@@ -41,8 +41,9 @@ checks.
 
 The fail-stop: the KDA layer's verify launch, a process a rank; a wait stalled on one
 rank stops the launch on every rank (no rank completes that step, every process ends
-by itself with an error), and the same launches run to their end while the stall is
-not armed.
+by itself with an error, the other ranks on the stalled rank's flag: long before
+their own deadline would end them), and the same launches run to their end while the
+stall is not armed.
 
 The timeline build (``FlashBuild.timeline``: a launch that stores the clock at its
 stage marks, which the check's ``--timeline`` asks for and no server builds): in a
@@ -89,15 +90,18 @@ WIDTHS = (6, 12)
 
 # The fail-stop test. Its worker (``--fail-stop``) runs the KDA layer's verify launch
 # (expert parallel, expert-major, 6 rows a request, one request; a failed wait stops
-# the launch) for STEPS steps, with a deadline of STALL_DEADLINE_S seconds from the
-# second step on. The injection ``rank:site:after`` stalls that rank's wait at
-# ``site`` from step ``after`` on; site 1 is the launch's first guarded wait, the
-# attention-side mHC gate's wait for the streams its seam publishes. A rank may take
-# STOP_MARGIN_S (a deadline and a host margin) to end after the stalled rank has; a
-# run that has not ended after HANG_LIMIT_S is killed.
+# the launch) for STEPS steps. The injection ``rank:site:after`` stalls that rank's
+# wait at ``site`` from step ``after`` on; site 1 is the launch's first guarded wait,
+# the attention-side mHC gate's wait for the streams its seam publishes. From the
+# second step on the rank whose stall is armed waits STALL_DEADLINE_S seconds; its
+# peers keep the worker's first-step deadline, a minute. A rank may take
+# STOP_MARGIN_S (a host margin, far less than that minute) to end after the stalled
+# rank has: it was then stopped by that rank's flag, since its own deadline would
+# have ended it most of a minute later. A run that has not ended after HANG_LIMIT_S
+# is killed.
 STEPS = 6
-STALL_DEADLINE_S = 6.0
-STOP_MARGIN_S = STALL_DEADLINE_S + 15.0
+STALL_DEADLINE_S = 1.5
+STOP_MARGIN_S = 15.0
 HANG_LIMIT_S = 420.0
 FAIL_STOP_WORKER = (
     str(CHECK),
