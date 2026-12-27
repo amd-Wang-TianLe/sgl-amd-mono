@@ -159,8 +159,9 @@ class FlashRuntime:
         ensure_writable_flydsl_cache()
         self.key, self.width, self.rank = key, key.rows, rank
         # (kernel side) the launcher and its layouts: ``sc`` and ``sy`` size the
-        # scratch and the peer buffer below. A launch that does not fit gfx942's
-        # LDS or registers is refused here, at build
+        # scratch and the peer buffer below. A launch whose plan does not fit
+        # gfx942's LDS is refused here, at build; its registers and stack are known
+        # once it is compiled, and refused there (``precompile``)
         self.launch, self.sc, self.sy = build_flash_kernel(key)
         self.dispatch = partial(_run_compiled, self.launch)
         self.peer = PeerBuffer(self.sy["_bytes"], group, rank, key.tp, device)

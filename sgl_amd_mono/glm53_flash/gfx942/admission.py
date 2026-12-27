@@ -21,10 +21,12 @@ SGLang's own KV cache and index. So the launches read no MLA cache, and any
 ``spec.py`` reads the values below and the build's MoE side from its ISA's
 directory (``isa_module("admission")``); ``gfx950/admission.py`` states gfx950's.
 
-``config_reasons`` is gfx942's part of the spec's ``config_disable_reasons``.
-SGLang collects every rank's reasons before a launch is built and refuses the
-start on all ranks when one has any, so nothing here raises: a condition that does
-not hold is a reason.
+``config_reasons`` is gfx942's part of the spec's ``config_disable_reasons``, which
+SGLang asks once, while it resolves the server's arguments: before a rank runs or
+the weights load. ``experts_reason`` is part of the reasons after the weights load,
+which SGLang asks of every rank and collects before a launch is built, and it
+refuses the start on all ranks when one has any. So nothing here raises: a
+condition that does not hold is a reason.
 """
 
 from __future__ import annotations
