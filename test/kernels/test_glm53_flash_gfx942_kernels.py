@@ -93,6 +93,10 @@ CHECK = Path(__file__).with_name("glm53_flash") / "check_layer_gfx942.py"
 RECORDED = Path(__file__).with_name("glm53_flash") / "recorded" / "gfx942_tp4"
 TP = 4
 WIDTHS = (6, 12)
+# a check's run under torchrun: how long it may take, and how long torchrun gets to
+# end its ranks once it is asked to
+RUN_LIMIT_S = 1800.0
+RUN_END_S = 60.0
 
 # The fail-stop test. Its worker (``--fail-stop``) runs the KDA layer's verify launch
 # (expert parallel, expert-major, 6 rows a request, one request; a failed wait stops
@@ -130,16 +134,22 @@ FAIL_STOP_WORKER = (
 FAULT_ADDRESS = re.compile(r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))")
 
 
+def _free_port() -> str:
+    """A port nothing listens on now, for a run's ranks to meet at."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return str(sock.getsockname()[1])
+
+
 def _spawn_ranks(worker, inject: str, hang_limit: float = HANG_LIMIT_S) -> dict:
     """One process a rank, each started with its rank in the environment and the
     fault injection ``inject``, and waited for by this process: torchrun kills the
     siblings of a worker that fails, which would hide a peer that hung. A process
     still alive ``hang_limit`` seconds on is killed. Returns rank -> (the return
-    code, None for a process that was killed; the time it ended; its output)."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = str(sock.getsockname()[1])
-    procs, ended = {}, {}
+    code, None for a process that was killed; the time it ended; its output, which
+    says so at its end when the process outlived its kill)."""
+    port = _free_port()
+    procs, ended, left = {}, {}, set()
     with tempfile.TemporaryDirectory() as tmp:
         try:
             for rank in range(TP):
@@ -167,15 +177,23 @@ def _spawn_ranks(worker, inject: str, hang_limit: float = HANG_LIMIT_S) -> dict:
                         ended.setdefault(rank, time.monotonic())
                 time.sleep(0.1)
         finally:
+            # every process that is left is killed before any is waited for, and a
+            # wait that runs out is noted: it must not leave the ranks after it
+            # alive, nor lose the logs of the run that shows a rank that will not stop
             for proc in procs.values():
                 if proc.poll() is None:
                     proc.kill()
-                proc.wait(timeout=30)
+            for rank, proc in procs.items():
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    left.add(rank)
         return {
             rank: (
                 proc.returncode if rank in ended else None,
                 ended.get(rank),
-                (Path(tmp) / str(rank)).read_text(errors="replace"),
+                (Path(tmp) / str(rank)).read_text(errors="replace")
+                + ("\n[alive 30 s after its kill]" if rank in left else ""),
             )
             for rank, proc in procs.items()
         }
@@ -271,12 +289,27 @@ class TestMonoGlm53FlashGfx942Kernels(CustomTestCase):
             "-m",
             "torch.distributed.run",
             f"--nproc-per-node={TP}",
-            "--master-port=29714",
+            f"--master-port={_free_port()}",
             str(CHECK),
             *args,
         ]
-        result = subprocess.run(cmd, timeout=1800)
-        self.assertEqual(result.returncode, 0, " ".join(args))
+        # a GPU fault must not dump a core
+        env = {**os.environ, "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"}
+        proc = subprocess.Popen(cmd, env=env)
+        try:
+            code = proc.wait(timeout=RUN_LIMIT_S)
+        except BaseException:
+            # the limit, or the test itself interrupted: torchrun ends its ranks
+            # when it is asked to end; killed outright it would leave them on the
+            # cards. It is killed only when it does not end
+            proc.terminate()
+            try:
+                proc.wait(timeout=RUN_END_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise
+        self.assertEqual(code, 0, " ".join(args))
 
     def _widths(self, *args: str) -> None:
         for w in WIDTHS:
