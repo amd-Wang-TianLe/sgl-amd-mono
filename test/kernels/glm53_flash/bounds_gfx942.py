@@ -1,23 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The bounds of ``check_layer_gfx942.py``'s checks on a row that no entry of the
-spec's ``NUMERICS`` covers.
+"""The bounds of ``check_layer_gfx942.py``'s checks on what a launch computes that
+no entry of the spec's ``NUMERICS`` covers.
 
-Each is a bound on a row's distance from its reference, relative to the reference's
-row (the package's ``check._by_row``). Against SGLang a launch rounds apart in the
-order of a sum and in the last place of an exp or of a reciprocal square root, a
-value here and there, so a row is judged and not a count of equal values; against
-an f32 reference a bound on the rows together would let one row carry the others'
-share. A bound is 3x the largest row its check has measured: for the KDA step and
-the boundaries over the launches a server builds (``kda`` under expert parallel
+All but the last are bounds on a row's distance from its reference, relative to the
+reference's row (the package's ``check._by_row``). Against SGLang a launch rounds
+apart in the order of a sum and in the last place of an exp or of a reciprocal
+square root, a value here and there, so a row is judged and not a count of equal
+values; against an f32 reference a bound on the rows together would let one row
+carry the others' share. The last is a bound on a single value.
+
+The rule is one: a bound is 3x the largest value its check has measured, row by row
+or as one number as the check is built. For the KDA step and the boundaries the
+measurement is over the launches a server builds (``kda`` under expert parallel
 with expert-major stages and ``dense`` on AITER-shuffled weights, verify 6, at 6
 and at 12 rows; for the boundaries also ``ffn``), each on the three draws of the
-inputs and the state a run of the check takes; for the dense MLP and the tail over
-the kernel tests' commands at 6 and at 12 rows.
+inputs and the state a run of the check takes; for the others, over the kernel
+tests' commands of the check at 6 and at 12 rows.
 
-None: no measurement stands behind the name yet. Its check prints the row it would
-judge and fails (``judge_rows``)."""
+None: no measurement stands behind the name yet. Its check prints the value it
+would judge and fails (for a row bound: ``judge_rows``)."""
 
 import math
+
+# ``--check-moe``: a MoE launch's output against the f32 MoE that quantizes its FFN
+# input and mid as the launch does, on the launch's own FFN input, slots and route
+# weights. The negative controls must be past it
+MOE_X_ROW_REL = None
 
 # ``--check-dense``: a dense launch's MLP output against an f32 MLP on the launch's
 # own FFN input (the rows together are held to the spec's ``dense.x_vs_fp32.rel``)
@@ -48,6 +56,11 @@ BOUNDARY_ROW_REL = {
     "post": None,
     "comb": None,
 }
+
+# ``--check-saturated``: in a still channel that decays, a value of the recurrent
+# state a launch wrote against the committed value times SGLang's decay a step,
+# relative to it (one number: the largest over the values)
+STILL_DECAY_REL = None
 
 
 def judge_rows(what: str, name: str, rows: list, bound) -> bool:

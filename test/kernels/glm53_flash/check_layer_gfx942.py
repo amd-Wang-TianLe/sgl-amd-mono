@@ -603,8 +603,10 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
 TIE_GROUPS, TIE_MEMBERS = 24, 12
 TIE_DELTA = 2.0**-12
 BIAS_RANGES = ((6.18, 6.56), (12.29, 12.67))
-# a bias rounded to bf16 must change one of a row's 8 experts in at least this share of
-# a bias_router's rows
+# A demand on a negative control's power, not a tolerance: a bias rounded to bf16 must
+# change one of a row's 8 experts in at least this share of a bias_router's rows, or
+# the input cannot tell a launch that rounds the bias from one that does not. The
+# share is chosen.
 BF16_BIAS_SHARE = 0.15
 # The launch's route weights against SGLang's: no bound, the same bits. Both are the
 # same f32 operations in the same order on the 8 selected scores: their sum from 0 in
@@ -1711,29 +1713,24 @@ def steer_router(a: torch.Tensor, plan: torch.Tensor) -> torch.Tensor:
     return w.float().bfloat16().to(a.device)
 
 
-# the MoE output against an f32 MoE that quantizes its FFN input and mid as the
-# launch does, on the launch's FFN input, slots and route weights (``--check-moe``):
-# the bound of the gfx950 check this file was adapted from (``check_layer.py``),
-# kept; here every row is held to it as well as the rows together
-MOE_X_VS_REF = 7.5e-3
-
-
 def check_moe(args, rank, tp, group, device) -> bool:
     """A block-FP8 MoE launch against an f32 MoE (dequantized weights, the clamped
     SwiGLU, the input and mid through the launch's FP8 quantization) on the launch's
-    own FFN input, slots and route weights, summed over the ranks: within
-    ``MOE_X_VS_REF``; the reference's shared expert makes its mid as a server's two
+    own FFN input, slots and route weights, summed over the ranks: every row within
+    ``bounds_gfx942.MOE_X_ROW_REL`` (the rows together are no farther than their
+    farthest row); the reference's shared expert makes its mid as a server's two
     kernels do (``_mid_ref``), which ``--check-act`` holds the launch to byte by
     byte. Also printed: the distance to the unquantized f32 MoE, and to the
     FP8-input MoE whose shared expert's mid is rounded to bf16 before its
     quantization, with the distance between the two references. With one rank's
     routed down scales doubled, or the shared expert's up-row scales its gate rows',
-    the launch must fail it (negative controls).
+    the launch must be past that bound (negative controls).
 
     With ``--ep`` (expert parallel) the launch first runs once for its FFN input,
     then on a router built for that input (``ep_route_plan``): the routing must be the
     plan's, every row's output is checked alone as well, and a third control gives
     one rank its experts one place off (a wrong index among a rank's experts)."""
+    import bounds_gfx942 as bounds
     import msgspec
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -1802,11 +1799,9 @@ def check_moe(args, rank, tp, group, device) -> bool:
             plain = refs[1]
             fits = resident(rt, rank)
         rt.close()
-    ok = results[0] <= MOE_X_VS_REF < min(results[1:]) and fits
-    ok = ok and max(rows_rel) <= MOE_X_VS_REF and steered
     text = (
-        f"rank {rank}: MoE x vs the FP8-input f32 MoE rel {results[0]:.3e} (bound "
-        f"{MOE_X_VS_REF}; the worst row {max(rows_rel):.3e}; vs an unquantized f32 "
+        f"rank {rank}: MoE x vs the FP8-input f32 MoE rel {results[0]:.3e} (the "
+        f"worst row {max(rows_rel):.3e}; vs an unquantized f32 "
         f"MoE {plain:.3e}; vs the FP8-input MoE with the shared expert's mid rounded "
         f"to bf16 before its quantization {served[0]:.3e}, the two references "
         f"{served[1]:.3e} "
@@ -1820,8 +1815,21 @@ def check_moe(args, rank, tp, group, device) -> bool:
             f", one rank's experts off by one: {results[3]:.3e}; routing as steered "
             f"{steered}, rows {[f'{v:.2e}' for v in rows_rel]}{digest}"
         )
-    print(f"{text} (caught {min(results[1:]) > MOE_X_VS_REF})", flush=True)
-    return ok
+    print(text, flush=True)
+    bound = bounds.MOE_X_ROW_REL
+    held = bounds.judge_rows(
+        f"rank {rank}: MoE at {args.rows} rows",
+        "the output against the FP8-input f32 MoE, a row's relative L2",
+        rows_rel,
+        bound,
+    )
+    # a control must be past the bound the rows are held to
+    caught = bound is not None and min(results[1:]) > bound
+    print(
+        f"rank {rank}: every negative control is past the rows' bound: {caught}",
+        flush=True,
+    )
+    return held and caught and fits and steered
 
 
 # ``--check-fused-moe``: a row's routed experts, summed, against SGLang's own call for
@@ -1830,8 +1838,10 @@ def check_moe(args, rank, tp, group, device) -> bool:
 # row-major and with the expert-major stages, on FFN input rows a norm's and 4 times
 # a norm's, rounded up to two digits.
 ROUTED_X_VS_SERVED = 1.6e-2
-# The launch may be this many times as far from the f32 sum as the server is, plus what
-# the server's own runs on the same inputs differ by.
+# Not a tolerance on the launch's arithmetic but a statement against the served path:
+# the launch may be at most a tenth farther from the f32 sum than SGLang's own runner
+# is, plus what the runner's own runs on the same inputs differ by. The tenth is
+# chosen.
 ROUTED_VS_F32_SLACK = 1.1
 
 
@@ -3616,8 +3626,11 @@ def still_columns(got, init, decay, what: str) -> bool:
     128], the state after each step), with the committed state ``init`` [units, H,
     128, 128] and SGLang's decays ``decay`` [H, 128] (``saturated_weights``): a still
     channel's column is the committed column times the decay a step. Bit for bit in
-    the heads 0 and 2 modulo 4, where the decay must be 1; within 1e-4 in the heads
-    1 modulo 4, whose columns must have changed."""
+    the heads 0 and 2 modulo 4, where the decay must be 1; in the heads 1 modulo 4,
+    whose columns must have changed, every value within
+    ``bounds_gfx942.STILL_DECAY_REL`` of it, relative to it."""
+    import bounds_gfx942 as bounds
+
     H, KD = decay.shape
     dk = decay.to(got.device).view(1, H, 1, KD)
     if got.dim() == 5:
@@ -3652,13 +3665,23 @@ def still_columns(got, init, decay, what: str) -> bool:
         )
     hs = heads[heads % 4 == 1]
     a, b, c = sel(got, hs, col), sel(want, hs, col), sel(init, hs, col)
-    close = bool(torch.isclose(a, b, rtol=1e-4, atol=0.0).all())
     moved = not torch.equal(a, c)
     worst = float(((a - b).abs() / b.abs().clamp_min(1e-30)).max())
+    bound = bounds.STILL_DECAY_REL
+    if bound is None:
+        print(
+            f"{what}: still channels that decay: the state against the committed one "
+            "times SGLang's decay a step: the largest relative difference of a "
+            f"value {worst:.3e}, changed {moved}; NOT JUDGED: no bound is set for it "
+            "(bounds_gfx942.py), and the check fails",
+            flush=True,
+        )
+        return False
+    close = worst <= bound
     print(
         f"{what}: still channels that decay: the state is the committed one times "
-        f"SGLang's decay a step within 1e-4 {close} (largest relative difference "
-        f"{worst:.2e}), changed {moved}",
+        f"SGLang's decay a step within {bound:g} {close} (largest relative "
+        f"difference {worst:.3e}), changed {moved}",
         flush=True,
     )
     return ok and close and moved
