@@ -24,13 +24,17 @@ requests runs SGLang's forward.
 - The launches' numerics on eager verify steps of one and of two requests
   (SGLANG_AMD_MONO_CHECK): each launched layer against SGLang's own layer on the
   launch's input and the tail against SGLang's final norm and logits, every value
-  within its bound in ``spec.NUMERICS``.
+  within its bound in ``spec.NUMERICS``, on a repeated sentence and on real text.
 - A bf16 KDA state (``--mamba-ssm-dtype bfloat16``), against stock.
 - The hidden states a verify step returns give the tokens it emitted, through the LM
   head of the checkpoint on this host: its directory or the local Hugging Face cache
   (nothing is fetched; the test skips where the head is in neither).
 - A stall on one rank stops the server: the request that met it comes back without
   text, and every GPU fault the server logs is at the null page.
+
+The greedy prompts, which are also the check's real text, are the KL test's
+LongBench-v2 prompts: ``sglang.test.kl_test_utils`` reads them from
+``~/.cache/sglang/longbench`` and fetches them where a host has none.
 
 The first server the file starts is stock: on a cold kernel cache SGLang compiles
 its own kernels there, before a launch waits on a rank that still does (README.md).
@@ -806,11 +810,13 @@ class TestMonokernelCheck(CustomTestCase):
         # SGLANG_AMD_MONO_CHECK, eager: next to each launch of a verify step SGLang's
         # own layer runs on the launch's input, and next to the tail SGLang's final
         # norm and logits; a value past its bound is logged as a violation. Two
-        # requests together (steps of 12 rows; of 2 and 5 pages, so their rows
-        # differ), then one alone (steps of 6 rows)
+        # requests together (steps of 12 rows), then one alone (steps of 6 rows):
+        # first of one sentence repeated (of 2 and 5 pages, so their rows differ),
+        # then of real text, the long prompts the stock-against-flag classes decode
         bounds = _numerics()  # (first: a spec that cannot be read costs no start)
         para = "The river valley archive lists the flood height of every year. "
         repeated = [f"Record {i}. " + para * (40 + 60 * i) for i in range(COVERED)]
+        real = get_input_ids(tokenizer_path=MODEL, trust_remote_code=True)
         logs = _logs()
         process = _started(
             logs,
@@ -821,6 +827,8 @@ class TestMonokernelCheck(CustomTestCase):
             for prompts in (
                 {"text": repeated},
                 {"text": ["Record 9. " + para * 40]},
+                {"input_ids": real[:COVERED]},
+                {"input_ids": real[COVERED : COVERED + 1]},
             ):
                 _post(
                     {
