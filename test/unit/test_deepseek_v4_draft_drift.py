@@ -1,5 +1,5 @@
 """The SGLang methods DeepSeek-V4-Pro's DSpark draft kernels stand in for, pinned by
-source digest on SGLang 17c0bb6bf2.
+source digest on SGLang 2b9bb09cff.
 
 ``gfx950/span/draft_host.py`` runs the draft's forward
 (``draft_stage.py``: the embedding launch, the stages' launches, SGLang's final
@@ -27,6 +27,9 @@ import pytest
 
 ROOT = Path(find_spec("sglang").origin).resolve().parent
 
+# (file under the sglang package, definition) -> (sha256 prefix of its source, "new|old"
+# where the stand-in holds for the definition as each of those SGLang versions has it;
+# what in sgl_amd_mono/deepseek_v4 stands in for it)
 PINNED = {
     ("srt/models/deepseek_v4_dspark.py", "DeepseekV4ForCausalLMDSpark.forward"): (
         "04db474daad8da7e",
@@ -46,20 +49,23 @@ PINNED = {
         "f947da4040878ac8",
         "draft_embed.EmbedLaunch's four stream stores (the repeat to [S, 4, H])",
     ),
-    # SGLang #55025: refuses an --lm-head-vp-size group wider than one attention replica
-    # before it attaches the two modules; what it attaches and when are unchanged
+    # SGLang #55187: no longer refuses an --lm-head-vp-size group wider than one
+    # attention replica (SGLang #55025's refusal); what it attaches and when are
+    # unchanged
     (
         "srt/models/deepseek_v4_dspark.py",
         "DeepseekV4ForCausalLMDSpark.attach_shared_modules",
     ): (
-        "da7280dda82f1915",
+        "08aea203858aa1f9|da7280dda82f1915",
         "draft_embed.EmbedLaunch.resolve (the embedding read at the first call, after this)",
     ),
     # the shard and the group of ranks the Markov launch runs over. SGLang #55025: the
     # group is the LM head's own, an --lm-head-vp-size one included; the sampler reads
-    # both from the head and keeps SGLang's block unless that group is 8 ranks wide
+    # both from the head and keeps SGLang's block unless that group is 8 ranks wide.
+    # SGLang #55187: V4.1's NVLink gather comes from vocab_exchange where the shard
+    # group is the LM head's VP group; any other draft asks make_vocab_gather as it did
     ("srt/models/deepseek_v4_dspark.py", "DSparkV4MarkovHead.configure_tp_shard"): (
-        "2c4f6b2bec16dbcd",
+        "9fce7305e2d5fccc|2c4f6b2bec16dbcd",
         "draft_sampler.why_not and _Sampler (the shard's range and width, the group "
         "the launch's ranks hand off over)",
     ),
@@ -176,7 +182,7 @@ def test_what_the_draft_kernels_stand_in_for_has_not_drifted(file, name):
     assert name in _definitions(file), f"{file} has no {name} any more"
     want, mirror = PINNED[file, name]
     got = _digest(file, name)
-    assert got == want, (
+    assert got in want.split("|"), (
         f"{name} ({file}) changed ({want} -> {got}). sgl_amd_mono/deepseek_v4's {mirror} "
         f"stands in for it: read the diff, update the stand-in if a routed draft step is "
         f"affected, then put {got} here."
