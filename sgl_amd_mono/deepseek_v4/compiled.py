@@ -11,7 +11,7 @@ of them). AITER's ``_run_compiled`` compiles a launcher at its first call, which
 that call's launch, and dispatches the ``CompiledFunction`` it keeps on the launcher at
 every later one, with that call's arguments.
 
-The span launches do the same in their assembler (``gfx950/t1/assembler.py``,
+The span launches do the same in their assembler (``gfx950/span/assembler.py``,
 ``Built.__call__``); this is for the launches a host calls by themselves.
 """
 

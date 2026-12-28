@@ -1,4 +1,4 @@
-"""The t1 layer's launches with the TP sum (``gfx950/t1/__init__.py``: the draft's FFN),
+"""The t1 layer's launches with the TP sum (``gfx950/span/__init__.py``: the draft's FFN),
 compiled before the ranks' vote: ``precompile`` builds the down + sum launch on the
 geometry the device's peer buffer will have -- the row class and the TP size give it
 (``allreduce.sentinel_layout``) -- and compiles it and the router launches without a
@@ -17,9 +17,9 @@ pytest.importorskip("flydsl")
 
 # the template and the stage, imported here: a host without AITER cannot collect
 # this file
-T1 = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.t1")
+T1 = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.span")
 A = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.stages.allreduce")
-DS = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.t1.draft_stage")
+DS = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.span.draft_stage")
 GROUP = "the TP group's CPU group"
 TP = 8
 

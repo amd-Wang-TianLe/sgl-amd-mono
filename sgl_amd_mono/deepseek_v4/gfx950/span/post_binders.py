@@ -167,7 +167,7 @@ class RouterBinder:
         self.extra_bytes = 0
 
     def outputs(self, key):
-        from sgl_amd_mono.deepseek_v4.gfx950.t1 import experts as EX
+        from sgl_amd_mono.deepseek_v4.gfx950.span import experts as EX
 
         S = _rows(key)
         return {

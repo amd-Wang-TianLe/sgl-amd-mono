@@ -3,7 +3,7 @@
 6 rows; ``--batch 2``: two requests' blocks, 12 rows; TP8) on gfx950: the embedding launch, then
 for each of the three stages boundary A, the attention core, the tail (wo_b + TP8 sum + boundary
 B) and the FFN's launches (two at one request, one at two), then SGLang's final ``post`` -- built
-and called as a served draft step does (``gfx950/t1/draft_stage.py``, or ``t2``'s at two
+and called as a served draft step does (``gfx950/span/draft_stage.py``, or ``t2``'s at two
 requests: ``DraftStages`` and its ``forward``), on a made-up, non-zero model and steps.
 
 ``check_draft_ffn.py`` checks the FFN's launches alone. This one checks what leaves every launch

@@ -67,8 +67,8 @@ from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_back import (
     fma,
     operand,
 )
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
 
 # ---------------------------------------------------------------- shapes (one TP8 rank)
 H = 7168  # hidden
@@ -943,7 +943,7 @@ def groups(cfg: DattnCfg = DattnCfg()):
 
 def build_dattn(cfg: DattnCfg = DattnCfg(), placement=None, timeline=False):
     """A draft stage's attention core in one launch (family ``draft_attn_s<rows>``)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import assembler as L
+    from sgl_amd_mono.deepseek_v4.gfx950.span import assembler as L
 
     return L.assemble(
         groups(cfg),

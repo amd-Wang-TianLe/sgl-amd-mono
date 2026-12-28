@@ -1,7 +1,7 @@
 """The SGLang methods DeepSeek-V4-Pro's DSpark draft kernels stand in for, pinned by
 source digest on SGLang 17c0bb6bf2.
 
-``gfx950/t1/draft_host.py`` runs the draft's forward
+``gfx950/span/draft_host.py`` runs the draft's forward
 (``draft_stage.py``: the embedding launch, the stages' launches, SGLang's final
 hc_post) and ``deepseek_v4/draft_sampler.py`` the sampled Markov block, in place of
 the methods below. ``SGLANG_READS`` catches a rename; a changed branch in one of these

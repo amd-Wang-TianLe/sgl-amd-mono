@@ -262,9 +262,9 @@ class DraftStages:
         failed, mine = None, {}
         try:
             from sgl_amd_mono.deepseek_v4.gfx950.stages import mhc_boundary as MB
-            from sgl_amd_mono.deepseek_v4.gfx950.t1 import draft_attn as DA
-            from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
-            from sgl_amd_mono.deepseek_v4.gfx950.t1.draft_embed import EmbedLaunch
+            from sgl_amd_mono.deepseek_v4.gfx950.span import draft_attn as DA
+            from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
+            from sgl_amd_mono.deepseek_v4.gfx950.span.draft_embed import EmbedLaunch
             from sgl_amd_mono.deepseek_v4.layer_state import draft_blockers
 
             if len(model.stages) != 3:

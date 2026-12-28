@@ -46,7 +46,7 @@ def built():
 
 
 def test_the_glue_takes_two_requests_from_the_template_of_two_requests():
-    assert ll.TEMPLATE_OF == {1: "t1", 2: "t2"} and ll._template(2) is t2
+    assert ll.TEMPLATE_OF == {1: "span", 2: "t2"} and ll._template(2) is t2
     # what a template does not build: the glue's table is what the templates' modules say
     for batch, name in ll.TEMPLATE_OF.items():
         module = ll._template(batch)
@@ -103,9 +103,9 @@ def test_each_batch_has_its_templates_draft_kernels_and_markov_block():
         assert callable(markov.MarkovRunner)
     sources = {
         name: importlib.import_module(f"{g}.{name}.draft_markov").__file__
-        for name in ("t1", "t2")
+        for name in ("span", "t2")
     }
-    one, two = (open(sources[name]).read() for name in ("t1", "t2"))
+    one, two = (open(sources[name]).read() for name in ("span", "t2"))
     assert 'kernel_symbol("dsv4_draft_markov", ' in one
     assert 'kernel_symbol("dsv4_draft_markov_t2", ' in two
 

@@ -1743,15 +1743,15 @@ def test_a_signature_stop_is_named_in_the_pairs_line():
     ).endswith("of its 8)")
     said = f(
         [
-            "this rank: a wait ran out of time at site 31 (dsv4_t1_post_pre_bc528085: variant in-body)"
+            "this rank: a wait ran out of time at site 31 (dsv4_span_post_pre_bc528085: variant in-body)"
         ]
     )
     assert said.endswith(
-        "(dsv4_t1_post_pre_bc528085: variant in-body) -- the ranks did not launch the same kernel of the family"
+        "(dsv4_span_post_pre_bc528085: variant in-body) -- the ranks did not launch the same kernel of the family"
     )
     assert "same kernel" not in f(
         [
-            "this rank: a wait ran out of time at site 3 (dsv4_t1_post_pre_bc528085: wob ar)"
+            "this rank: a wait ran out of time at site 3 (dsv4_span_post_pre_bc528085: wob ar)"
         ]
     )
 
@@ -1761,17 +1761,17 @@ def test_a_signature_stop_is_named_in_the_pairs_line():
 # ---------------------------------------------------------------------------------
 def test_a_steps_launches_have_one_digest_a_sequence():
     a = [
-        (0, "dsv4_t1_pre_1a6c644b"),
-        (0, "dsv4_t1_post_pre_bc528085"),
-        (1, "dsv4_t1_post_pre_cc16ecc1"),
+        (0, "dsv4_span_pre_1a6c644b"),
+        (0, "dsv4_span_post_pre_bc528085"),
+        (1, "dsv4_span_post_pre_cc16ecc1"),
     ]
     assert ll.launches_digest(a) == ll.launches_digest(list(a))
     assert len(ll.launches_digest(a)) == 4 and all(
         0 <= w < 2**32 for w in ll.launches_digest(a)
     )
-    plain = a[:1] + [(0, "dsv4_t1_post_af6d593e")] + a[2:]  # one rank on the plain post
+    plain = a[:1] + [(0, "dsv4_span_post_af6d593e")] + a[2:]  # one rank on the plain post
     other = a[:2] + [
-        (1, "dsv4_t1_post_pre_7385eaf6")
+        (1, "dsv4_span_post_pre_7385eaf6")
     ]  # one rank on another kernel of the family
     assert (
         len(
@@ -1784,10 +1784,10 @@ def test_a_steps_launches_have_one_digest_a_sequence():
     )
 
     class K:  # a host names its launch by its kernel, else by its key
-        built = NS(name="dsv4_t1_post_pre_bc528085")
+        built = NS(name="dsv4_span_post_pre_bc528085")
         key = "a key"
 
-    assert ll.launched(K()) == "dsv4_t1_post_pre_bc528085"
+    assert ll.launched(K()) == "dsv4_span_post_pre_bc528085"
     assert ll.launched(NS(key=ll.SpanKey(batch=1, preset="post", ratio=4))).startswith(
         "SpanKey(batch=1, preset='post'"
     )
@@ -2350,7 +2350,7 @@ def test_the_build_says_what_it_serves(world, monkeypatch, caplog):  # noqa: F81
 def test_the_kernels_line_of_the_templates_own_hosts():
     pytest.importorskip("flydsl")
     cross_layer_host = pytest.importorskip(
-        "sgl_amd_mono.deepseek_v4.gfx950.t1.cross_layer_host"
+        "sgl_amd_mono.deepseek_v4.gfx950.span.cross_layer_host"
     )
     import re
 
@@ -2370,7 +2370,7 @@ def test_the_kernels_line_of_the_templates_own_hosts():
     try:
         line = ll.kernels_line(1, hosts)
         m = re.fullmatch(
-            r"monokernel deepseek_v4_hip: cross-layer kernels at 1 x 7 rows: ((?:dsv4_t1_post_pre_[0-9a-f]{8}(?:, )?){4}) "
+            r"monokernel deepseek_v4_hip: cross-layer kernels at 1 x 7 rows: ((?:dsv4_span_post_pre_[0-9a-f]{8}(?:, )?){4}) "
             r"\(4\); family \(\((60), (\d+)\), 1, False\)",
             line,
         )
@@ -2378,7 +2378,7 @@ def test_the_kernels_line_of_the_templates_own_hosts():
         names = m.group(1).split(", ")
         # four kernels of one family, each named by that family's span
         assert len(set(names)) == 4 and all(
-            n.startswith("dsv4_t1_post_pre_") for n in names
+            n.startswith("dsv4_span_post_pre_") for n in names
         ), line
         assert {repr(h.family) for h in hosts} == {f"((60, {m.group(3)}), 1, False)"}
         assert all(ll.launched(h) == h.built.name for h in hosts)

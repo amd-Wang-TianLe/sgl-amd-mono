@@ -184,7 +184,7 @@ def test_the_drafts_boundary_launch_is_compiled_once(monkeypatch, dispatched):
     assert dispatched == [(built[0], (*want, STREAM), False)] * 2
 
 
-def _draft_stage(monkeypatch, template="t1", fakes=None, **stages):
+def _draft_stage(monkeypatch, template="span", fakes=None, **stages):
     """A template's ``draft_stage.py``, the stage modules ``stages`` names (and the
     modules of ``fakes``) stood in for."""
     fakes = dict(fakes or {})
@@ -197,7 +197,7 @@ def _draft_stage(monkeypatch, template="t1", fakes=None, **stages):
     )
 
 
-@pytest.mark.parametrize("template, rows", [("t1", 6), ("t2", 12)])
+@pytest.mark.parametrize("template, rows", [("span", 6), ("t2", 12)])
 def test_the_drafts_tail_launch_is_compiled_once(
     monkeypatch, dispatched, template, rows
 ):
@@ -253,7 +253,7 @@ def test_the_drafts_tail_launch_is_compiled_once(
     assert dispatched == [(launcher, (*want, STREAM), False)]
 
 
-@pytest.mark.parametrize("template, rows", [("t1", 6), ("t2", 12)])
+@pytest.mark.parametrize("template, rows", [("span", 6), ("t2", 12)])
 def test_the_drafts_tail_refuses_a_peer_buffer_of_another_half(
     monkeypatch, template, rows
 ):
@@ -315,7 +315,7 @@ def test_the_two_request_drafts_ffn_launch_is_compiled_once(monkeypatch, dispatc
     assert dispatched == [(launcher, (1, 2, STREAM), False)]
 
 
-@pytest.mark.parametrize("template", ["t1", "t2"])
+@pytest.mark.parametrize("template", ["span", "t2"])
 def test_the_draft_stages_compile_every_launch_a_rank_builds_alone(
     monkeypatch, template
 ):
@@ -502,17 +502,17 @@ def test_the_markov_block_launch_is_compiled_once_a_batch(monkeypatch, dispatche
         markov_w2=NS(weight=torch.zeros(4, 2)),
     )
     model = NS(markov_head=head, lm_head=NS(num_embeddings_per_partition=4))
-    s = sampler._Sampler(model, 6, NS(key=9), None, None, None, ["t1"])
+    s = sampler._Sampler(model, 6, NS(key=9), None, None, None, ["span"])
     assert s.runners == {}  # (a rank's own reads: no runner before the exchange)
     s.exchange(1.0)
-    runner = s.runners["t1"]
+    runner = s.runners["span"]
     assert runner.args == (torch.device("cpu"), 3, 8, "the CPU group", 4, 1.0)
 
     for _ in range(2):  # the batch's one launcher behind it, whenever it is asked
         launch = runner.kernel(1)
         assert isinstance(launch, compiled.Launch)
         assert launch.launch is runner.built[1]
-    s.precompile("t1", 1)
+    s.precompile("span", 1)
     runner.run(1, 11, 12)
     runner.run(1, 13, 14)
     assert dispatched == [

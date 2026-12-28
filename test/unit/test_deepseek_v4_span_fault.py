@@ -13,7 +13,7 @@ pytest.importorskip("flydsl")
 # the templates' runtimes, imported here: a host without AITER cannot collect this file
 RUNTIMES = {
     t: importlib.import_module(f"sgl_amd_mono.deepseek_v4.gfx950.{t}.span_runtime")
-    for t in ("t1", "t2")
+    for t in ("span", "t2")
 }
 TEMPLATES = sorted(RUNTIMES)
 ENV = "SGLANG_AMD_MONO_FAULT_INJECT"
@@ -50,10 +50,10 @@ def test_a_fault_build_is_its_own_kernel(monkeypatch):
     """The injection is a build constant: in the kernel's key and name, so a fault build never takes a served
     kernel's place (nor its entry of the compile cache); the first epoch's word is past the guard's block."""
     from sgl_amd_mono.common import guard
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import assembler as L
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import cross_layer_groups as XL
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
+    from sgl_amd_mono.deepseek_v4.gfx950.span import assembler as L
+    from sgl_amd_mono.deepseek_v4.gfx950.span import cross_layer_groups as XL
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
 
     key = XL.CrossKey()
     gs = XL.cross_groups(key)

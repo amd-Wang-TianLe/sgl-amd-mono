@@ -340,7 +340,7 @@ def build_single(S: int, opts=None, stem="dsv4_ka_mhc"):
 
 # ---------------------------------------------------------------- the group of a layer launch
 try:  # the assembler's runtime (the layer launch's groups below need it)
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR  # noqa: F401
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR  # noqa: F401
 except ImportError:  # the single-launch builds above do not need it
     LR = None
 
@@ -616,7 +616,7 @@ def bnda_lds(S=7, opts=None):
 def bnda_group(key):
     """``bnda``: the boundary A alone. 231 tasks (224 slices + 7 rows), resident (slices and rows poll each other
     through the group's mailbox); no needs (its inputs come from the previous launch)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     S = key.batch * key.tokens
     opts = mhc_opts(S)
@@ -659,10 +659,10 @@ def bnda_rows(key):
 
 def register():
     """Register the boundary A with the assembler (``span_plan.register``)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_binders
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
 
     pre_binders.register_binders()
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     LA.register(LA.SEG["bndA"], LA.SEG["bndA"], lambda key: [bnda_group(key)])
 
@@ -733,7 +733,7 @@ def fit(gs):
 
 def decl_args(group, names, i32=()):
     """K1 ``Arg``s of ``group`` for its local ``names`` (shared ones under their shared name)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     sh = SHARED.get(group, {})
     out = []

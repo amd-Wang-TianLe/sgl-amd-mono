@@ -16,19 +16,19 @@ GFX950 = Path(sgl_amd_mono.__file__).parent / "deepseek_v4" / "gfx950"
 
 @pytest.mark.parametrize("name", ["span_plan.py", "span_runtime.py"])
 def test_the_two_request_plan_and_runtime_are_the_one_request_files(name):
-    one, two = ((GFX950 / t / name).read_bytes() for t in ("t1", "t2"))
+    one, two = ((GFX950 / t / name).read_bytes() for t in ("span", "t2"))
     assert one == two, (
-        f"t1/{name} and t2/{name} differ: a change of one is a change of both"
+        f"span/{name} and t2/{name} differ: a change of one is a change of both"
     )
 
 
 def test_the_two_request_assembler_differs_by_the_templates_name_in_two_lines():
     one, two = (
-        (GFX950 / t / "assembler.py").read_text().splitlines() for t in ("t1", "t2")
+        (GFX950 / t / "assembler.py").read_text().splitlines() for t in ("span", "t2")
     )
     assert len(one) == len(two)
     differ = [(a, b) for a, b in zip(one, two) if a != b]
     # the generated module's header and the kernels' name: the template's own, and nothing else
-    assert [a.replace("t1", "t2") for a, _ in differ] == [b for _, b in differ]
+    assert [a.replace("span", "t2") for a, _ in differ] == [b for _, b in differ]
     assert len(differ) == 2, differ
-    assert ".t1.assembler" in differ[0][0] and "dsv4_t1_" in differ[1][0]
+    assert ".span.assembler" in differ[0][0] and "dsv4_span_" in differ[1][0]

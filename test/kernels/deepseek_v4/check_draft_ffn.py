@@ -4,7 +4,7 @@ router, the experts and the TP8 sum in two launches) on gfx950 at TP8, against S
 rule and SGLang's experts.
 
 A draft step is one request's block of 6 rows, and each of the draft's three stages runs its MoE
-as the t1 template's FFN built for 6 rows with every FFN stage (``gfx950/t1/draft_stage.py``):
+as the t1 template's FFN built for 6 rows with every FFN stage (``gfx950/span/draft_stage.py``):
 ``run_ffn(handle, x, None, out)`` is a router + up / gate launch and a down launch that also sums
 the ranks, and ``out`` the MoE's output after the TP8 sum. ``check_ffn.py`` checks the experts'
 launch alone, on a top-k handed to it, at 7 rows; this one checks what a draft step runs: the
@@ -335,7 +335,7 @@ def guard_errors(ffn) -> list:
     them: [] where none is set."""
     if isinstance(ffn, TwoRequests):
         return ffn.error_words()
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import draft_stage
+    from sgl_amd_mono.deepseek_v4.gfx950.span import draft_stage
 
     words = draft_stage.ffn_errors(ffn)
     return [words] if words else []
@@ -379,7 +379,7 @@ def main() -> int:
     if args.batch == 2:
         from sgl_amd_mono.deepseek_v4.gfx950.t2 import draft_stage
     else:
-        from sgl_amd_mono.deepseek_v4.gfx950.t1 import draft_stage
+        from sgl_amd_mono.deepseek_v4.gfx950.span import draft_stage
 
     if draft_stage.ROWS != ROWS:
         sys.exit(

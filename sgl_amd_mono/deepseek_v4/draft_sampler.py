@@ -37,7 +37,7 @@ _LOGGER = logging.getLogger(__name__)
 
 GAMMA, DIM, TP = 6, 512, 8
 # batch -> the template whose launch serves it; any other batch: SGLang's block
-TEMPLATE_OF = {1: "t1", 2: "t2"}
+TEMPLATE_OF = {1: "span", 2: "t2"}
 BMAX = max(TEMPLATE_OF)
 COLS = 64  # draft_markov.COLS
 

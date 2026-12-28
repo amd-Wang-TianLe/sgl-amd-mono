@@ -264,7 +264,7 @@ MOE_TENSORS = {
 GATE_ROUTED = {"mlp.gate.e_score_correction_bias": ((C.N_EXPERTS,), _BF16, {})}
 HASH_ROUTED = {"mlp.topk.tid2eid": ((None, C.TOP_K), torch.int32, {})}
 LAYOUT_SAID = 3  # the tensors ``layout_blockers`` names of a layer that differs
-# A DSpark draft stage as the draft's launches read it (``gfx950/t1/draft_stage.py``):
+# A DSpark draft stage as the draft's launches read it (``gfx950/span/draft_stage.py``):
 # SGLang's platform layer with a ``DSparkAttention`` -- the rows' sliding window alone
 # (no compressor, no indexer), wq_a and wkv apart, a bf16 wo_a, the heads' sinks --
 # and the MoE of a layer routed by its gate. As a layer's where both have the tensor.

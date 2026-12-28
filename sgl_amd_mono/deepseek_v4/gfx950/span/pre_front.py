@@ -398,7 +398,7 @@ def build_single(cfg, qnw_f32, kvw_f32, tag, stem="dsv4_ka_front"):
 
 # ---------------------------------------------------------------- the groups of a layer launch
 try:  # the assembler's runtime (the layer launch's groups below need it)
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR  # noqa: F401
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR  # noqa: F401
 except ImportError:  # the single-launch builds above do not need it
     LR = None
 
@@ -412,7 +412,7 @@ from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_front import (  # noqa: E402
     ctiles,
     traced,
 )
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import (  # noqa: E402  (the shared-argument tables)
+from sgl_amd_mono.deepseek_v4.gfx950.span import (  # noqa: E402  (the shared-argument tables)
     pre_boundary as PM,
 )
 
@@ -691,7 +691,7 @@ def _stash_compp_a(c, u):
     the next group on this CTA (order compP, task u: chained bases, every group 256 tasks) and uses these registers:
     the same loads (``compp_weight_loads``: instructions, addresses, sizes, cache policy) and arithmetic, so the
     bits are the stage launch's. The CSA counterpart is front B's."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_compressor as PC
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_compressor as PC
 
     PC._STASH_C.clear()  # nothing from another kernel's trace
     key = c["key"]
@@ -716,7 +716,7 @@ def _stash_compp(c, u):
     """CSA: compP's 147 KB of weights a task (HBM-bound) are read here,
     after front B's own loads, while front B computes; compP then uses these registers (the same loads, addresses
     and arithmetic: the bits are the stage launch's)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_compressor as PC
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_compressor as PC
 
     PC._STASH_C.clear()  # nothing from another kernel's trace
     if const_expr(not _comp_stash_on(c)):
@@ -810,7 +810,7 @@ CTAS_PER_HEAD_B = BLOCKS // HEADS  # 16 front B tasks a head
 
 def frontc_groups(key):
     """``frontc`` for CSA keys with the resident stash path (else nothing: front B keeps its LASTC)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     if key.ratio != 4:
         return []
@@ -871,7 +871,7 @@ FRONT_ARGS_APC = ("pcw0",)
 def front_groups(key):
     """``fronta`` (256 tasks: token group u // 128, wqkv_a tile u % 128) and ``frontb`` (256 tasks: wq_b rows
     32 u .. 32 u + 31, head u // 16; step 4 by each head's last task). Neither is resident (no wait inside)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     S = key.batch * key.tokens
     cfg = front_cfg(S, key.ratio)
@@ -990,7 +990,7 @@ def _comp_shuf(key, state):
     Returns (copies, bytes made here: 0 when the copy already existed)."""
     from sgl_amd_mono.deepseek_v4.gfx950.stages import attn_comp as AC
     from sgl_amd_mono.deepseek_v4.gfx950.stages import attn_comp_stage as ACS
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_binders
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
 
     st = pre_binders._comp_stage(key)
     ws = {"w0": state[ACS.W0].contiguous()}
@@ -1036,7 +1036,7 @@ class _FrontbPrefetchBinder:
 
 def register():
     """Register front A / front B with the assembler (``span_plan.register``)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_binders
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
 
     pre_binders.register_binders()
     try:
@@ -1050,7 +1050,7 @@ def register():
             span_host.register_binder("frontb", _FrontbPrefetchBinder(b))
     except ImportError:
         pass
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     LA.register(LA.SEG["frontA"], LA.SEG["frontB"], front_groups)
     LA.register(LA.SEG["compT"] + 1, LA.SEG["compT"] + 1, frontc_groups)

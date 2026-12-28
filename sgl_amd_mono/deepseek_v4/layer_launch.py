@@ -15,7 +15,7 @@ enters this forward, so it runs SGLang's modules as they are. A CUDA graph recor
 launches the switched layers make: a replay runs no Python at all.
 
 A served layer runs as two spans of the template's segment table
-(``gfx950/t1/span_plan.py``: boundary A 10, front 20-35, indexer 40, sparse attention
+(``gfx950/span/span_plan.py``: boundary A 10, front 20-35, indexer 40, sparse attention
 50, wo_a 60, wo_b + sum + boundary B 70, router 80, up / gate 90, down + sum 100),
 each span one launch, with SGLang's indexer and sparse attention between them::
 
@@ -30,7 +30,7 @@ what it was handed (``Step.next_pre``). Where it does not, the post launch is th
 plain one and the next layer runs its own pre. The model's last layer makes the
 plain post launch.
 
-That is a step of one request, the template ``gfx950/t1/``. A step of two requests
+That is a step of one request, the template ``gfx950/span/``. A step of two requests
 runs the template ``gfx950/t2/`` (``TEMPLATE_OF``): the same two spans a layer, with
 no launch of the model's first layer, which runs SGLang's own layer forward inside
 the routed step, and no post launch that runs the next layer's pre
@@ -71,7 +71,7 @@ A post launch that runs the next layer's pre carries its own check that every ra
 launched the same kernel of the family (the template's ``variant`` group, built into
 every such launch: test_deepseek_v4_cross_layer_stack.py holds the template to it).
 
-The span kernels come from the step's template (``gfx950/t1/layer_host.py``: one
+The span kernels come from the step's template (``gfx950/span/layer_host.py``: one
 request a step; ``gfx950/t2/layer_host.py``: two): ``build(SpanKey) -> host``. The
 host protocol::
 
@@ -112,7 +112,7 @@ CHECK_ENV = "SGLANG_AMD_MONO_CHECK"
 # host-side checks see what a capture and an eager step launch). The t1 template
 # builds it into every such launch (its ``cross_layer_groups.VARIANT`` group)
 # The spans a served layer runs in, in the layer's order: closed intervals on the
-# template's segment table (gfx950/t1/span_plan.py SEG)
+# template's segment table (gfx950/span/span_plan.py SEG)
 PRESETS = {
     "pre": (10, 39),
     "post": (60, 109),
@@ -198,7 +198,7 @@ CHECK_BOUNDS = {"cos": 0.999, "rel": 0.05, "abs_post_comb": 2e-2}
 # the rows within the bounds above.
 ROUTED_ROW_COS = 0.9
 ROUTED_ROWS_STRICT = 0.5
-TEMPLATE_OF = {1: "t1", 2: "t2"}  # requests a step -> the span template
+TEMPLATE_OF = {1: "span", 2: "t2"}  # requests a step -> the span template
 # What a template does not build by design, as its layer_host says too (``FIRST_LAYER
 # = False``, no ``NEXT_PRE``; a unit test holds this table to the modules): the build
 # does not ask for it, and says so
@@ -212,7 +212,7 @@ HOST_MODULE = "sgl_amd_mono.deepseek_v4.gfx950.{template}.layer_host"
 # ``span_host.dump_timelines`` writes out
 TIMELINE_ENV = "SGLANG_AMD_MONO_TIMELINE"
 # The repository's fault-injection hook (the template reads it where it builds a
-# launch that waits on the ranks: gfx950/t1/span_runtime.py)
+# launch that waits on the ranks: gfx950/span/span_runtime.py)
 FAULT_ENV = "SGLANG_AMD_MONO_FAULT_INJECT"
 # the repository's hooks this model reads: what a rank's line of what it serves
 # lists (any other variable of the package -- its cache directory, its compiler --

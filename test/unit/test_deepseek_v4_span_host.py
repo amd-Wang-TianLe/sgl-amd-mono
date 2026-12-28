@@ -276,7 +276,7 @@ def test_the_modules_fit_the_launchs_group_list_before_it_is_placed(monkeypatch)
 
     pytest.importorskip("flydsl")
     pytest.importorskip("aiter")  # the template's package imports its kernels
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import layer_host
+    from sgl_amd_mono.deepseek_v4.gfx950.span import layer_host
 
     order, seen = [], []
     modules = {

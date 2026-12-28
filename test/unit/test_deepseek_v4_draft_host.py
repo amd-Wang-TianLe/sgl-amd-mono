@@ -1,4 +1,4 @@
-"""DeepSeek-V4-Pro's draft host (``gfx950/t1/draft_host.py``) on CPU: which steps the
+"""DeepSeek-V4-Pro's draft host (``gfx950/span/draft_host.py``) on CPU: which steps the
 stages' launches take -- a graph capture's and its warm-up's, never an eager step of real
 tokens -- and the first routed step's check at the warm-up, with the launches and the
 ring rows stood in for.
@@ -18,7 +18,7 @@ import torch
 import sgl_amd_mono
 
 # the template whose host is tested, and the requests a step it serves
-TEMPLATE = globals().get("TEMPLATE", "t1")
+TEMPLATE = globals().get("TEMPLATE", "span")
 REQUESTS = globals().get("REQUESTS", 1)
 
 

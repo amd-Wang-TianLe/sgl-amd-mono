@@ -765,7 +765,7 @@ def _draft_stage_module(
     refused=None,
     everywhere=False,
     differs=None,
-    template="t1",
+    template="span",
 ):
     """A template's ``draft_stage.py`` by its file, with the kernels' modules it imports
     at its build stood in for: each records what a rank did (``events[rank]``), and
@@ -946,7 +946,7 @@ EXCHANGES = ["the embedding's exchange", "the tail's exchange", "the FFN's set-u
 # does alone after ``LOCAL``; what it does for a stage before the vote; what it does
 # after the last set-up)
 DRAFT_TEMPLATES = {
-    "t1": NS(
+    "span": NS(
         batch=1,
         moe=1000,
         own=[FFN_COMPILE],
@@ -1053,7 +1053,7 @@ def test_two_healthy_ranks_build_the_draft_stages_in_one_order(stages):
             ("draft stage weight copy", i) for i in range(3)
         }
         assert len(built[r].st) == 3
-        if s.template == "t1":
+        if s.template == "span":
             # each stage's FFN launches are held compiled (compiled.Launch): a step
             # calls them through the layer's own ``run_ffn``
             for st in built[r].st:
@@ -1150,7 +1150,7 @@ def test_a_peer_buffer_laid_out_otherwise_than_the_ffn_was_compiled_for_is_raise
     from sgl_amd_mono.deepseek_v4.peer_setup import ExchangeFailed
 
     s = stages(differs=EXCHANGES[-1])
-    if s.template != "t1":
+    if s.template != "span":
         pytest.skip("two requests a step: the FFN's set-up is not a layer's attach")
     built, failed = s.group.run({r: (lambda r=r: s.build(r)) for r in (0, 1)})
     assert not built and sorted(failed) == [0, 1]

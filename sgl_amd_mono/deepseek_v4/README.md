@@ -17,7 +17,7 @@ Beside the span launches the DSpark draft model's steps of one request and of tw
 captured graphs alone ([The DSpark draft](#the-dspark-draft)); on every other server, and at an eager step, the
 draft runs its own forward.
 
-A step's request count has its template, a directory of kernels of its own (`TEMPLATE_OF`): `gfx950/t1/` for one
+A step's request count has its template, a directory of kernels of its own (`TEMPLATE_OF`): `gfx950/span/` for one
 request a step, `gfx950/t2/` for two. What follows describes a launch at one request; where two requests differ it
 says so, and [Two requests a step](#two-requests-a-step) lists the differences together.
 
@@ -26,7 +26,7 @@ says so, and [Two requests a step](#two-requests-a-step) lists the differences t
 A routed verify step runs `DeepseekV4ForCausalLM.forward` itself. For the length of that call each served decoder
 layer's `forward` is switched to this package's (`layer_launch.LayerForward`: an attribute set on the module and put
 back on exit, an exception included), which runs the layer as two launches around SGLang's indexer and sparse
-attention. A span is a closed interval of the layer's segments (`gfx950/t1/span_plan.py`) and one launch:
+attention. A span is a closed interval of the layer's segments (`gfx950/span/span_plan.py`) and one launch:
 
 | span | what it runs |
 | --- | --- |
@@ -46,7 +46,7 @@ replay runs no Python. A step SGLang does not route here never enters this forwa
 On a server on the span launches, a step that is no replay -- every step of a server without decode graphs, a graph's
 warm-up and capture, a first-step check -- calls each of these launches through one compiled dispatch. FlyDSL traces a
 plain `@flyc.jit` call again on every call: a span's launcher is compiled at its first launch and its
-`CompiledFunction` called from then on (`gfx950/t1/assembler.py`, and `t2`'s copy), and the launches a host calls by
+`CompiledFunction` called from then on (`gfx950/span/assembler.py`, and `t2`'s copy), and the launches a host calls by
 themselves -- the draft's boundary, tail and FFN launches, the Markov block, the step's metadata, and two requests'
 hand-written `post` -- go through AITER's `_run_compiled` the same way (`compiled.py`). What a trace costs has been
 measured on a build host's CPU alone, in FlyDSL's compile-only mode: 0.06 to 0.55 s for each of the six launches of
@@ -62,8 +62,8 @@ tensors, <size> MiB)`; the draft's build line: `draft stage weight copy`). Each 
 launches keep ... MiB of weight copies in <n> tensors`).
 
 A launch that sums the ranks waits on the other ranks, with the deadline SGLang hands the build: a rank that waits
-past it stops every rank with a GPU fault that names the kernel (`dsv4_t1_post_...`: a `post`;
-`dsv4_t1_post_pre_...`: a cross-layer launch), and no rank goes on with a sum that lacks a term. The ranks must
+past it stops every rank with a GPU fault that names the kernel (`dsv4_span_post_...`: a `post`;
+`dsv4_span_post_pre_...`: a cross-layer launch), and no rank goes on with a sum that lacks a term. The ranks must
 make the same launches in the same order, which a TP group's steps do. The cross-layer launch also carries its own
 check that every rank launched the same kernel of its family: a rank that launched another one, a replayed graph
 included, stops every rank the same way. The template builds that check into every such launch: no key and no
@@ -264,7 +264,7 @@ with decode CUDA graphs compares nothing ...`).
 ## The DSpark draft
 
 `draft.py` is the spec of the draft model (`DeepseekV4ForCausalLMDSpark`). Where its decision holds (below) it builds
-the draft's kernels for a step of one request, a block of 6 rows (`gfx950/t1/draft_host.py`), and for a step of two
+the draft's kernels for a step of one request, a block of 6 rows (`gfx950/span/draft_host.py`), and for a step of two
 (`gfx950/t2/draft_host.py`): the embedding in one launch, each of the draft's three stages in five launches (four at
 two requests, whose FFN is one launch: `draft_stage.py`), and the sampled Markov block in one launch
 (`draft_sampler.py`, which SGLang's draft strategy asks the built draft for). Each rank logs `draft kernels at batches
@@ -420,12 +420,12 @@ configuration, three of SGLang's switches among it, read through SGLang's `envs`
 | `compiled.py` | a launch a host calls by itself at a step, compiled once (AITER's `_run_compiled`) |
 | `peer_setup.py` | a set-up that exchanges with the other ranks: what a rank does by itself comes before it and is voted; a rank's failure inside it is raised and stops the server |
 | `gfx950/entry.py` | the entry of a layer's stage launches (one request a step) |
-| `gfx950/t1/layer_host.py`, `assembler.py`, `span_plan.py`, `span_runtime.py` | the span hosts of one request a step and the layer assembler: the segment table, the groups placed on the resident grid, the family runtime |
-| `gfx950/t1/pre_boundary.py`, `pre_front.py`, `pre_compressor.py`, `pre_binders.py`, `post_attention.py`, `post_ffn.py`, `post_groups.py`, `post_binders.py`, `boundary_stages.py`, `experts_early_exit.py` | the groups of the `pre` and `post` spans and their binders |
-| `gfx950/t1/__init__.py`, `experts.py`, `experts_6rows.py` | the experts' launches at one request (the router with the experts' up and gate; down), at 7 rows and at the draft's 6 |
-| `gfx950/t1/cross_layer_host.py`, `cross_layer_groups.py`, `cross_layer_binders.py` | the cross-layer launch: a layer's `post` and the next layer's `pre` in one |
+| `gfx950/span/layer_host.py`, `assembler.py`, `span_plan.py`, `span_runtime.py` | the span hosts of one request a step and the layer assembler: the segment table, the groups placed on the resident grid, the family runtime |
+| `gfx950/span/pre_boundary.py`, `pre_front.py`, `pre_compressor.py`, `pre_binders.py`, `post_attention.py`, `post_ffn.py`, `post_groups.py`, `post_binders.py`, `boundary_stages.py`, `experts_early_exit.py` | the groups of the `pre` and `post` spans and their binders |
+| `gfx950/span/__init__.py`, `experts.py`, `experts_6rows.py` | the experts' launches at one request (the router with the experts' up and gate; down), at 7 rows and at the draft's 6 |
+| `gfx950/span/cross_layer_host.py`, `cross_layer_groups.py`, `cross_layer_binders.py` | the cross-layer launch: a layer's `post` and the next layer's `pre` in one |
 | `gfx950/stages/` | the stage functions the spans' groups and the draft's launches are built from: the attention's front, compressor and back, the mHC boundaries, the router, the sum over the ranks, a launch's epoch read once a workgroup |
-| `draft.py`, `draft_sampler.py`, `gfx950/t1/draft_*.py` | the DSpark draft: its spec, the sampled Markov block, the draft host and its launches |
+| `draft.py`, `draft_sampler.py`, `gfx950/span/draft_*.py` | the DSpark draft: its spec, the sampled Markov block, the draft host and its launches |
 | `gfx950/t2/layer_host.py`, `assembler.py`, `span_plan.py`, `span_runtime.py`, `pre_*.py`, `binders.py` | two requests a step: the span hosts, the template's own copy of the layer assembler, and the `pre` span's groups and binders |
 | `gfx950/t2/post_launch.py`, `post_ffn.py`, `post_attention.py`, `boundary_stages.py`, `experts.py`, `fault.py` | two requests a step: the `post` launch, written by hand (wo_a, wo_b with the attention's sum and boundary B, the router, the experts and their sum); `fault.py`: the test fault injection for the two launches written by hand (`post` and the draft's FFN) |
 | `gfx950/t2/draft_*.py` | two requests a step: the draft host and its launches (the FFN in one launch, `draft_ffn.py`) |

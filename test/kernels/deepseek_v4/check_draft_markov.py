@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check the DeepSeek-V4-Pro draft's sampled Markov block launch (``gfx950/t1/draft_markov.py``:
+"""Check the DeepSeek-V4-Pro draft's sampled Markov block launch (``gfx950/span/draft_markov.py``:
 the six steps of one request's draft block in one launch; ``--batch 2``:
 ``gfx950/t2/draft_markov.py``, two requests' blocks in one launch) on gfx950 at TP8, against
 SGLang's own steps.

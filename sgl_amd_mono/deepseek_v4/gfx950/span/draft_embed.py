@@ -30,7 +30,7 @@ from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import rsrc
 from sgl_amd_mono.deepseek_v4.gfx950.stages import allreduce as AR
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
 H = 7168
 WORDS = H // 2  # bf16 pairs a row
@@ -109,7 +109,7 @@ def group(cfg: EmbedCfg = EmbedCfg()):
 
 def build_embed(cfg: EmbedCfg = EmbedCfg(), placement=None, timeline=False):
     """The embedding alone (family ``draft_embed_s<rows>``): 224 tasks, resident rotation."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import assembler as L
+    from sgl_amd_mono.deepseek_v4.gfx950.span import assembler as L
 
     return L.assemble(
         [group(cfg)],
@@ -192,7 +192,7 @@ class EmbedLaunch:
 
     def exchange(self, rank, tp, group_, deadline_s):
         """The family's device state with its peer buffer: collective over ``group_``, every rank in one order."""
-        from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
+        from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
 
         self.group = group_
         self.fs = LR.FamilyState(

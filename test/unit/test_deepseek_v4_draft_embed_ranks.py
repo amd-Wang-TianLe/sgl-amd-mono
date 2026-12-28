@@ -29,7 +29,7 @@ from test_deepseek_v4_check_collectives import GROUP, TwoRanks
 import sgl_amd_mono
 
 TP, H = 8, 7168
-ROWS = {"t1": 6, "t2": 12}  # a template's draft rows a step (requests x 6)
+ROWS = {"span": 6, "t2": 12}  # a template's draft rows a step (requests x 6)
 BASE = "sgl_amd_mono.deepseek_v4.gfx950"
 VOTE = ["all_reduce[1 x int32]"]
 LAUNCH, SGLANG = "the launch", "SGLang's embedding"

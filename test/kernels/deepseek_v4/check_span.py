@@ -11,7 +11,7 @@ and a CSA layer and 7 rows (one request a step), or 14 (``--batch 2``: the stage
 for one request a step, so there they are run a request at a time, on each request's rows):
 
 1. the launch as the glue builds and calls it: ``layer_launch.host_build`` (the batch's
-   template, ``gfx950/t1/layer_host.build`` -> ``span_host.SpanHost`` over the group modules' groups and
+   template, ``gfx950/span/layer_host.build`` -> ``span_host.SpanHost`` over the group modules' groups and
    binders), ``attach`` on a family state of this rank alone (``pre`` has no sum across the
    ranks), ``compile``, ``prepare`` on the layer's tensors (SGLang's names), ``run`` on the
    step's inputs and pools as ``LayerForward`` hands them; then, each step:

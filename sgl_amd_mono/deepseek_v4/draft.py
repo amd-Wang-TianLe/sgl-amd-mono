@@ -5,7 +5,7 @@ draft's kernels.
 A routed draft step (a block of rows a request, run as a TARGET_VERIFY batch) runs
 ``_Draft.forward``, which takes and returns what ``DeepseekV4ForCausalLMDSpark.forward``
 does. Each batch's step comes from its template's draft host
-(``gfx950/t1/draft_host.py`` for one request, ``gfx950/t2/draft_host.py`` for two)::
+(``gfx950/span/draft_host.py`` for one request, ``gfx950/t2/draft_host.py`` for two)::
 
     host = build(model, hf_config, ctx, batch)   # NotImplementedError: not built
     out = host.forward(plan, input_ids, positions, forward_batch, input_embeds)
@@ -81,7 +81,7 @@ from sgl_amd_mono.deepseek_v4.gfx950.config import MAX_TOKENS
 
 _LOGGER = logging.getLogger(__name__)
 
-TEMPLATE_OF = {1: "t1", 2: "t2"}  # requests a step -> the draft template
+TEMPLATE_OF = {1: "span", 2: "t2"}  # requests a step -> the draft template
 ROWS = (
     layer_launch.TOKENS - 1
 )  # a draft block's rows a request: the verify's less the anchor

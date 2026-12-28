@@ -1321,7 +1321,7 @@ def build_single(cfg, stem="dsv4_ka_comp"):
 
 # ---------------------------------------------------------------- the group of a layer launch
 try:  # the assembler's runtime (the layer launch's groups below need it)
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR  # noqa: F401
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR  # noqa: F401
 except ImportError:  # the single-launch builds above do not need it
     LR = None
 
@@ -1329,7 +1329,7 @@ from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_comp import (  # noqa: E402
     CompConfig,
     comp_npf,
 )
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import (  # noqa: E402  (the shared-argument tables)
+from sgl_amd_mono.deepseek_v4.gfx950.span import (  # noqa: E402  (the shared-argument tables)
     pre_boundary as PM,
 )
 
@@ -1491,8 +1491,8 @@ def comp_groups_l2(key):
     (order compT, 256 tasks, resident: the reducers poll compP's partials of lower tasks, the finishers
     255 - k / 128 + k poll the reducers of any task). The carry ``comp_own`` (f32 [ng][512]) goes from compP's
     task u to compT's task u (the two groups have the same base: the same CTA, in the resident placement)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_boundary as PM
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_boundary as PM
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     S = key.batch * key.tokens
     cfg = comp_cfg(S, key.ratio, key.tokens)
@@ -1567,9 +1567,9 @@ def comp_groups_l2(key):
 
 def register():
     """Register the compressor's groups (compP | compT) with the assembler (``span_plan.register``)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_binders
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
 
     pre_binders.register_binders()
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     LA.register(LA.SEG["compP"], LA.SEG["compT"], comp_groups_l2)

@@ -320,7 +320,7 @@ def build(model, hf_config, ctx, batch: int) -> DraftHost:
 
     stages, why, copies = None, "", {}
     try:
-        from sgl_amd_mono.deepseek_v4.gfx950.t1.draft_stage import DraftStages
+        from sgl_amd_mono.deepseek_v4.gfx950.span.draft_stage import DraftStages
 
         stages = DraftStages(
             model,

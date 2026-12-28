@@ -14,7 +14,7 @@ pytest.importorskip("flydsl")
 
 from sgl_amd_mono.deepseek_v4 import layer_launch as ll  # noqa: E402
 from sgl_amd_mono.deepseek_v4 import span_host as SH  # noqa: E402
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA  # noqa: E402
 
 H, HC = 7168, 4
 # the family runtime's own arguments of a launch
@@ -112,7 +112,7 @@ def keys():
 
 def test_the_template_refuses_a_span_over_sglangs_segments():
     # SGLang's indexer and sparse attention run between a layer's two launches: no launch covers them
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import layer_host
+    from sgl_amd_mono.deepseek_v4.gfx950.span import layer_host
 
     for span in ((10, 79), (10, 109)):
         key = NS(batch=1, preset="whole", ratio=4, tokens=7, tp=8, hash_route=False, first=False,
@@ -318,7 +318,7 @@ def test_the_drafts_table_holds_the_tensors_its_launches_are_handed():
     launch's ``prepare`` takes the MoE's by the names the table holds."""
     from sgl_amd_mono.deepseek_v4 import layer_state as ls
     from sgl_amd_mono.deepseek_v4.gfx950 import t1
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import draft_stage
+    from sgl_amd_mono.deepseek_v4.gfx950.span import draft_stage
 
     stage, held = _draft_stage()
     assert ls._layout_differs(stage, {n: ls.DRAFT_TENSORS[n] for n in held}) == []

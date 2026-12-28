@@ -64,7 +64,7 @@ class LayerKey:
 
 def template_of(batch: int) -> str:
     """The template a step of ``batch`` requests runs."""
-    return {1: "t1"}[batch]
+    return {1: "span"}[batch]
 
 
 def build_layer(key: LayerKey | dict):
