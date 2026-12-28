@@ -755,7 +755,8 @@ def _launches(
     fault_site, fault_after = guard.fault_injection(rank) or (0, 0)
     kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
     context_len = process_model_config().context_len
-    # the copied table is SGLang's at build; a longer served context reads past it
+    # the table is SGLang's at build (a copy, or the rotary's own); a longer served
+    # context reads past it
     if cos.shape[0] < context_len:
         raise ValueError(
             f"GLM-5.3 monokernel: the rotary table holds {cos.shape[0]} positions, "
