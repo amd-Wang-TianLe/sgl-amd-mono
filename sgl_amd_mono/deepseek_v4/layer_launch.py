@@ -101,6 +101,10 @@ import torch
 from sgl_amd_mono.deepseek_v4 import layer_state
 from sgl_amd_mono.deepseek_v4.gfx950.entry import TOKENS
 
+# The requests a step the span launches are built for, at ``TOKENS`` rows a request
+# (the template says it; importing its package imports no kernel)
+from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES
+
 logger = logging.getLogger(__name__)
 
 NAME = "deepseek_v4_hip"
@@ -199,8 +203,6 @@ CHECK_BOUNDS = {"cos": 0.999, "rel": 0.05, "abs_post_comb": 2e-2}
 # the rows within the bounds above.
 ROUTED_ROW_COS = 0.9
 ROUTED_ROWS_STRICT = 0.5
-# The requests a step the span launches are built for, at ``TOKENS`` rows a request
-BATCHES = (1, 2)
 # The span template's host module: ``build(SpanKey) -> host`` at the key's row count.
 # What a row count does not build by design it says ahead of any build
 # (``builds_first_layer(rows)``: a launch of the model's first layer, whose boundary A
@@ -512,7 +514,7 @@ _WHY: list = []
 # The rows of the verify steps the span launches take: one request's and two
 # requests'. The spec declares the one-launch layer's widths, which hold the first;
 # the second is added where a server was decided for the span launches
-STEP_WIDTHS = (TOKENS, 2 * TOKENS)
+STEP_WIDTHS = tuple(batch * TOKENS for batch in BATCHES)
 
 
 def serving() -> bool:
@@ -2882,11 +2884,13 @@ def build(model, hf_config, ctx) -> Built:
     # what the template does not build by design at a batch's rows is not asked for:
     # the model's first layer keeps SGLang's own forward at that batch, and each layer
     # makes its plain post launch (the build says so, at INFO: nothing failed)
-    host = _host_module()
+    module = _host_module()
     no_first = [
-        b for b in batches if not _builds(host, "first_layer", b * TOKENS, True)
+        b for b in batches if not _builds(module, "first_layer", b * TOKENS, True)
     ]
-    with_pairs = [b for b in batches if _builds(host, "next_pre", b * TOKENS, False)]
+    with_pairs = [
+        b for b in batches if _builds(module, "next_pre", b * TOKENS, False)
+    ]
     # the keys every rank builds, in one order (a host's attach may be collective)
     keys = []
     for i in layers:

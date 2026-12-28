@@ -30,13 +30,14 @@ import logging
 import torch
 
 from sgl_amd_mono.deepseek_v4 import compiled
+
+# the batches (requests a block) whose launch serves them; any other batch: SGLang's block
+from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES
 from sgl_amd_mono.deepseek_v4.peer_setup import ExchangeFailed, exchanging
 
 _LOGGER = logging.getLogger(__name__)
 
 GAMMA, DIM, TP = 6, 512, 8
-# the batches (requests a block) whose launch serves them; any other batch: SGLang's block
-BATCHES = (1, 2)
 COLS = 64  # draft_markov.COLS
 
 

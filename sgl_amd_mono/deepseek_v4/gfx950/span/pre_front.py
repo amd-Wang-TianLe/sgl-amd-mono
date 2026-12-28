@@ -763,7 +763,8 @@ def _comp_stash_on(c):
 def _stash_compp(c, u):
     """CSA up to ``NARROW_MAX`` rows (``_comp_stash_on``): compP's 147 KB of weights a task (HBM-bound) are read
     here, after front B's own loads, while front B computes; compP then uses these registers (the same loads,
-    addresses and arithmetic: the bits are the stage launch's)."""
+    addresses and arithmetic: the bits are the stage launch's). Anywhere else it only empties the stash, so that
+    nothing of an earlier trace reaches compP."""
     from sgl_amd_mono.deepseek_v4.gfx950.span import pre_compressor as PC
 
     PC._STASH_C.clear()  # nothing from another kernel's trace

@@ -34,10 +34,11 @@ import logging
 
 import torch
 
+from .widths import BATCHES  # the requests a step the stages' launches are built for
+
 _LOGGER = logging.getLogger(__name__)
 
 ROWS = 6  # a draft block: gamma rows a request (sample_from_anchor)
-BATCHES = (1, 2)  # the requests a step the stages' launches are built for
 NAME = "deepseek_v4_dspark_draft_hip"
 EAGER = "an eager step of real tokens: the draft's kernels run in captured graphs alone"
 BACKEND = (

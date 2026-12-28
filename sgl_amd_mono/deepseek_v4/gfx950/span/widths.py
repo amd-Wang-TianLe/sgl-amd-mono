@@ -10,6 +10,9 @@ time, so each arrangement is written once and a kernel of one row count never ho
 Plain Python: no FlyDSL at import.
 """
 
+# the requests a step the template's launches are built for (7 rows a request, a draft stage's 6); the glue
+# and the draft's host read it here, so the request counts served are said once
+BATCHES = (1, 2)
 # rows: up to here the arrangement tuned at one request a step; above it the one tuned at two
 NARROW_MAX = 7
 

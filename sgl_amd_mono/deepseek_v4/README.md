@@ -445,8 +445,9 @@ code at either count. Where the two counts are arranged differently the choice i
 to 7 rows the arrangement tuned at one request a step, above it the one tuned at two -- on a Python value where a
 launch is built or traced, so each arrangement is written once and a kernel of one row count holds none of the
 other's code. The table's rows marked "up to 7 rows" and "above 7 rows" are the files that hold one arrangement
-alone; every other file of the directory is one copy for every row count. The glue names the request counts it
-builds (`BATCHES` in `layer_launch.py`, `draft.py` and `draft_sampler.py`: one and two) and one host module a model
+alone; every other file of the directory is one copy for every row count. The request counts the template is built
+for are said once (`BATCHES` in `gfx950/span/widths.py`: one and two; `layer_launch.py`, `draft.py`,
+`draft_sampler.py` and the draft's host read it there), and the glue names one host module a model
 (`HOST_MODULE`: `gfx950/span/layer_host.py`, `gfx950/span/draft_host.py`). `gfx950/stages/` is apart from
 `gfx950/kernels/stages/`, the one-launch layer's stages: neither imports the other.
 

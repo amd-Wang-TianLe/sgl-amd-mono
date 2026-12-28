@@ -7,7 +7,8 @@ tensor / int / None.
 
 What the stage objects did around their launches is reused where it builds something (the compressor's
 pre-shuffled weight copy: ``stages/attn_comp_stage.CompStage.prepare``); everything a binder hands over stays
-referenced by the binder (keyed by the layer), because the host keeps only addresses. Every binder checks
+referenced by the binder, keyed by the layer and the rows (one binder serves every row count its group is built
+for), beside the launch's own handle (``span_host.Handle.held``). Every binder checks
 shapes / dtypes and raises with the name, so a layout that is not the one it was written for fails the glue's
 first-step check (the layer keeps its own forward) instead of running.
 """
@@ -33,13 +34,14 @@ def _layer(meta):
 
 
 class _Keep:
-    """Tensors a binder handed over, kept alive by layer (the host stores only their addresses)."""
+    """What a binder handed over at a layer's prepare, kept alive by (layer, rows): a layer prepared at two
+    row counts keeps both."""
 
     def __init__(self):
         self.by_layer = {}
 
-    def put(self, meta, d):
-        self.by_layer[_layer(meta)] = d
+    def put(self, key, meta, d):
+        self.by_layer[_layer(meta), S_OF(key)] = d
         return d
 
 
@@ -78,7 +80,7 @@ class BndaBinder:
                 nw if nw.dtype == torch.bfloat16 else nw.to(torch.bfloat16)
             ).contiguous(),
         }
-        return self.keep.put(meta, d)
+        return self.keep.put(key, meta, d)
 
     def step(self, key, ins, pools, outs):
         S = S_OF(key)
@@ -170,7 +172,7 @@ class FrontaBinder:
             ws1.dtype == torch.float32 and tuple(ws1.shape) == (16, 56),
             f"wqkv_a scale {ws1.dtype} {tuple(ws1.shape)}",
         )
-        return self.keep.put(meta, {"w1": w1, "ws1": ws1})
+        return self.keep.put(key, meta, {"w1": w1, "ws1": ws1})
 
     def step(self, key, ins, pools, outs):
         # a span that starts at front A (the previous launch ran this layer's boundary A) gets A.x as an input
@@ -220,7 +222,7 @@ class FrontbBinder:
         else:  # an HCA build is handed wq_b there (never read); no idx.q in an HCA layer
             d["w2i"], d["ws2i"] = d["w2"], d["ws2"]
             d["idxq"] = None
-        return self.keep.put(meta, d)
+        return self.keep.put(key, meta, d)
 
     def step(self, key, ins, pools, outs):
         S = S_OF(key)
@@ -358,7 +360,7 @@ class CompBinder:
                     "ik_scale": None,
                 }
             )
-        self.keep.put(meta, d)
+        self.keep.put(key, meta, d)
         return out
 
     def step(self, key, ins, pools, outs):
