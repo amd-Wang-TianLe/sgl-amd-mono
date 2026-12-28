@@ -1045,6 +1045,18 @@ def test_a_model_loaded_another_way_keeps_the_one_launch_layer(
     assert why == (
         "layers 0-60: the sparse attention does not hand wo_a its MXFP8 output"
     )
+    # every layer's wo_a shuffled in place for SGLang's own GEMM, which marks the
+    # attention: the post launch reads the weight by rows
+
+    def shuffled_wo_a(layers):
+        for layer in layers:
+            layer.self_attn.wo_a_preshuffled = True
+
+    (why,) = kept(shuffled_wo_a)
+    assert why == (
+        "layers 0-60: wo_a's weight is shuffled in place "
+        "(SGLANG_HIP_DSV4_O_PROJ_GEMM): the post launch reads it by rows"
+    )
     # a build whose unified decode does not quantize wo_a's input
     calls = ls.sglang_calls()
     calls.decode_quants = lambda heads: False

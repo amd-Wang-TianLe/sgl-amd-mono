@@ -448,6 +448,17 @@ def blockers(layer, calls: Calls, tokens: int = TOKENS) -> list[str]:
             ),
             "the sparse attention does not hand wo_a its MXFP8 output",
         ),
+        # ... and reads wo_a's weight in place, in its rows' order. SGLang's own
+        # wo_a GEMM for gfx950 (SGLANG_HIP_DSV4_O_PROJ_GEMM) shuffles that weight in
+        # place at load, ahead of the spec's model check, and marks the attention:
+        # no shape, dtype or mark of the tensor shows it. The attribute is there
+        # from SGLang #60069 on, so SGLANG_READS does not list it: the pin of
+        # MQALayer._project_wo_a, which reads it, notices a rename
+        (
+            not getattr(attn, "wo_a_preshuffled", False),
+            "wo_a's weight is shuffled in place (SGLANG_HIP_DSV4_O_PROJ_GEMM): the "
+            "post launch reads it by rows",
+        ),
     ]
     # the front hands wq_b (and the indexer's) q LoRA with float32 scales a block
     e8m0 = getattr(attn, "_q_lora_quant_e8m0", None)
