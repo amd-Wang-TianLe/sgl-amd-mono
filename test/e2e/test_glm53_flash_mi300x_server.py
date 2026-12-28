@@ -311,7 +311,7 @@ def _gsm8k(threads: int, out_dir: str):
 
 
 def _accept_length() -> float:
-    info = requests.get(DEFAULT_URL_FOR_TEST + "/get_server_info", timeout=600).json()
+    info = requests.get(DEFAULT_URL_FOR_TEST + "/server_info", timeout=600).json()
     return info["internal_states"][0]["avg_spec_accept_length"]
 
 
