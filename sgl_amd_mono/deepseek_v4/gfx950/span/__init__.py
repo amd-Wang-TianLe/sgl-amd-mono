@@ -285,7 +285,9 @@ class StageLayer:
         if not self.reduce:
             return
         if tp_size != 8:
-            raise NotImplementedError(f"span: ffn_reduce is built for TP8, got {tp_size}")
+            raise NotImplementedError(
+                f"span: ffn_reduce is built for TP8, got {tp_size}"
+            )
         from sgl_amd_mono.common.precompile import compile_only
 
         from ..stages import allreduce as A
@@ -311,7 +313,9 @@ class StageLayer:
         import torch.distributed as dist
 
         if tp_size != 8:
-            raise NotImplementedError(f"span: ffn_reduce is built for TP8, got {tp_size}")
+            raise NotImplementedError(
+                f"span: ffn_reduce is built for TP8, got {tp_size}"
+            )
         device = torch.device(device)
         # one peer buffer + epoch a device and row class
         smax = self._smax()

@@ -69,15 +69,15 @@ from sgl_amd_mono.common.ops import (
     rsrc,
     xshfl,
 )
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
+from sgl_amd_mono.deepseek_v4.gfx950.span.widths import wide
 from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_back import (
     b_quant,
     f32x16,
     fma,
     operand,
 )
-from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
-from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
-from sgl_amd_mono.deepseek_v4.gfx950.span.widths import wide
 
 # ---------------------------------------------------------------- shapes (one TP8 rank)
 H = 7168  # hidden

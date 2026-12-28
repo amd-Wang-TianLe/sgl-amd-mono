@@ -274,8 +274,8 @@ class DraftStages:
         # inside a set-up below
         failed, mine = None, {}
         try:
-            from sgl_amd_mono.deepseek_v4.gfx950.stages import mhc_boundary as MB
             from sgl_amd_mono.deepseek_v4.gfx950.span import draft_attn as DA
+            from sgl_amd_mono.deepseek_v4.gfx950.stages import mhc_boundary as MB
 
             if wide(rows):
                 from sgl_amd_mono.deepseek_v4.gfx950.span import draft_ffn as DF

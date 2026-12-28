@@ -408,14 +408,14 @@ from aiter.ops.flydsl.kernels import buffer_ops as _bo  # noqa: E402
 from flydsl.expr import gpu as _gpu  # noqa: E402,F401
 
 from sgl_amd_mono.common.ops import rsrc as _rsrc  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import (  # noqa: E402  (the shared-argument tables)
+    pre_boundary as PM,
+)
 from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_front import (  # noqa: E402
     CTR_HEAD,
     HEADS,
     ctiles,
     traced,
-)
-from sgl_amd_mono.deepseek_v4.gfx950.span import (  # noqa: E402  (the shared-argument tables)
-    pre_boundary as PM,
 )
 
 # the norm weights the service hands the layer are bf16 (the stage launch's glue builds with qnw_f32 = kvw_f32 = False)
@@ -1066,9 +1066,9 @@ def _comp_shuf(key, state):
     """compP's pre-shuffled weight copies of this layer (``stages/attn_comp_stage.CompStage.prepare``'s, looked up in
     the same per-tensor slot under the same layout key, made here if a front binder runs first: one copy a layer).
     Returns (copies, bytes made here: 0 when the copy already existed)."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
     from sgl_amd_mono.deepseek_v4.gfx950.stages import attn_comp as AC
     from sgl_amd_mono.deepseek_v4.gfx950.stages import attn_comp_stage as ACS
-    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
 
     st = pre_binders._comp_stage(key)
     ws = {"w0": state[ACS.W0].contiguous()}

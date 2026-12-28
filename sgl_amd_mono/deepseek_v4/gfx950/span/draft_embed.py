@@ -29,8 +29,8 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import rsrc
-from sgl_amd_mono.deepseek_v4.gfx950.stages import allreduce as AR
 from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
+from sgl_amd_mono.deepseek_v4.gfx950.stages import allreduce as AR
 
 H = 7168
 WORDS = H // 2  # bf16 pairs a row

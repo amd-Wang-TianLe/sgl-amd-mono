@@ -78,12 +78,12 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.deepseek_v4 import layer_launch, layer_state
 from sgl_amd_mono.deepseek_v4.gfx950.config import MAX_TOKENS
-
-# the requests a step the draft's kernels are built for (the template says it)
 from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES
 
 _LOGGER = logging.getLogger(__name__)
 
+# ``BATCHES`` (the template's, ``gfx950/span/widths.py``): the requests a step the draft's
+# kernels are built for
 ROWS = (
     layer_launch.TOKENS - 1
 )  # a draft block's rows a request: the verify's less the anchor

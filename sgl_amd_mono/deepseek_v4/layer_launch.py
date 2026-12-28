@@ -100,9 +100,6 @@ import torch
 
 from sgl_amd_mono.deepseek_v4 import layer_state
 from sgl_amd_mono.deepseek_v4.gfx950.entry import TOKENS
-
-# The requests a step the span launches are built for, at ``TOKENS`` rows a request
-# (the template says it; importing its package imports no kernel)
 from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES
 
 logger = logging.getLogger(__name__)
@@ -203,6 +200,9 @@ CHECK_BOUNDS = {"cos": 0.999, "rel": 0.05, "abs_post_comb": 2e-2}
 # the rows within the bounds above.
 ROUTED_ROW_COS = 0.9
 ROUTED_ROWS_STRICT = 0.5
+# ``BATCHES`` (the template's, ``gfx950/span/widths.py``; importing its package imports
+# no kernel): the requests a step the span launches are built for, at ``TOKENS`` rows a
+# request.
 # The span template's host module: ``build(SpanKey) -> host`` at the key's row count.
 # What a row count does not build by design it says ahead of any build
 # (``builds_first_layer(rows)``: a launch of the model's first layer, whose boundary A
@@ -2888,9 +2888,7 @@ def build(model, hf_config, ctx) -> Built:
     no_first = [
         b for b in batches if not _builds(module, "first_layer", b * TOKENS, True)
     ]
-    with_pairs = [
-        b for b in batches if _builds(module, "next_pre", b * TOKENS, False)
-    ]
+    with_pairs = [b for b in batches if _builds(module, "next_pre", b * TOKENS, False)]
     # the keys every rank builds, in one order (a host's attach may be collective)
     keys = []
     for i in layers:

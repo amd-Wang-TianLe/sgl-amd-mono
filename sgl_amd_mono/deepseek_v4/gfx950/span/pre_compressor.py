@@ -1355,12 +1355,12 @@ try:  # the assembler's runtime (the layer launch's groups below need it)
 except ImportError:  # the single-launch builds above do not need it
     LR = None
 
+from sgl_amd_mono.deepseek_v4.gfx950.span import (  # noqa: E402  (the shared-argument tables)
+    pre_boundary as PM,
+)
 from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_comp import (  # noqa: E402
     CompConfig,
     comp_npf,
-)
-from sgl_amd_mono.deepseek_v4.gfx950.span import (  # noqa: E402  (the shared-argument tables)
-    pre_boundary as PM,
 )
 
 COMP_ARGS = tuple(n for n in ARGS if n not in ("scratch", "epoch", "stamps"))
