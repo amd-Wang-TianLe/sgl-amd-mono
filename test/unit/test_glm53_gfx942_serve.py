@@ -5,9 +5,10 @@ does not ask for, what its build launches (every layer and the tail, layer 0 fro
 the step's tokens or, where its launch cannot read the embedding, from SGLang's
 embedding rows; or, where the layers that run their own indexer cannot launch, the
 layers that reuse a top-k and the tail, on ``mixed.MixedBuilt``) and with which
-deadline, the caches a launch binds (the FNUZ MLA cache, a layer's index cache), and
-the NextN draft, which keeps SGLang's path there: its build builds nothing and leaves
-the draft's forward as it is.
+deadline, the rotary table it refuses (one shorter than the served context), the
+caches a launch binds (the FNUZ MLA cache, a layer's index cache), and the NextN
+draft, which keeps SGLang's path there: its build builds nothing and leaves the
+draft's forward as it is.
 
 The package picks its ISA directory once, at import (``sgl_amd_mono.glm53.ISA``), so
 each case runs in a process of its own whose target is gfx942; the test process keeps
@@ -313,12 +314,18 @@ def _guard() -> dict:
 
 
 def _built_on_gfx942(
-    routed, kv_cache_dtype="fp8_e4m3", watchdog=300.0, why=(), embed_why=()
+    routed,
+    kv_cache_dtype="fp8_e4m3",
+    watchdog=300.0,
+    why=(),
+    embed_why=(),
+    positions=202752,
 ):
     """``glm53._build`` on the GLM-5.3 layer structure with stand-in weights and
     runtimes, for the rows SGLang routes. ``why``: the reasons the layers that run
     their own indexer cannot launch (none: every layer launches); ``embed_why``: the
-    reasons layer 0's launch cannot start from the step's tokens (none: it does)."""
+    reasons layer 0's launch cannot start from the step's tokens (none: it does);
+    ``positions``: the rotary tables' (the served context is 202752 tokens)."""
     import sglang.srt.runtime_context as runtime_context
     from test_glm53_spec import _Lm
 
@@ -348,7 +355,7 @@ def _built_on_gfx942(
 
     def rope_tables(layers, copies):
         tables.append(len(layers))
-        return (torch.zeros(202752, 1),) * 2
+        return (torch.zeros(positions, 1),) * 2
 
     emb = torch.zeros(VOCAB_ROWS, 1)
 
@@ -491,6 +498,15 @@ def _mtp_build_without_the_indexer_layers():
 
 def _two_row_build():
     return _built_on_gfx942((1, 2))
+
+
+def _build_on_a_short_rotary_table():
+    # one position fewer than the served context
+    try:
+        _built_on_gfx942(range(1, 9), positions=202751)
+    except ValueError as refused:
+        return str(refused)
+    return None
 
 
 SHARED_KEY = {
@@ -695,6 +711,17 @@ def test_the_gfx942_build_takes_the_widths_the_server_routes(monkeypatch):
     r = _on_gfx942(monkeypatch, "_two_row_build")
     assert r["widths"] == [2] and r["max_rows"] == 2
     assert r["runtimes"] == ["2 dense", "2 embed", "2 head", "2 index", "2 shared"]
+
+
+def test_the_gfx942_build_refuses_a_rotary_table_shorter_than_the_context(monkeypatch):
+    # a launch reads the tables at a row's position without a bound, and a step's
+    # positions are clamped to the served context's last: a table of fewer positions
+    # than the context would be read past its end
+    said = _on_gfx942(monkeypatch, "_build_on_a_short_rotary_table")
+    assert said == (
+        "GLM-5.3 monokernel: the rotary table holds 202751 positions, the server's "
+        "context is 202752"
+    )
 
 
 # ------------------------------------------------------ the caches a launch binds

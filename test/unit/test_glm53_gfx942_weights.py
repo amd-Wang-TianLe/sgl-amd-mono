@@ -4,7 +4,8 @@
 W_UV take this path) is FNUZ with a maximum of 224. Its bytes are the ones OCP
 quantization gives with 448 and half the scale, negative zero aside (FNUZ has none: its
 0x80 is NaN), and it dequantizes to the same values. And a layer's router's correction
-bias, which a launch reads where SGLang holds it, in f32."""
+bias, which a launch reads where SGLang holds it, in f32; and the rotary tables of
+AITER's module, bf16 as it holds them, which the launches read where it holds them."""
 
 from types import SimpleNamespace
 
@@ -124,9 +125,56 @@ def test_a_layer_that_reuses_a_top_k_reads_its_tensors_in_place():
     assert w.w_ug is layer.mlp.experts.w13_weight
     assert sorted({k[0] for k in copies}) == ["W_UK / W_UV packed", "router packed"]
     assert W.unshuffled_projections(layer) == []
-    cos, sin = W.rope_tables([layer], {})
+    tables = {}
+    cos, sin = W.rope_tables([layer], tables)
     table = attn.rotary_emb.cos_sin_cache.to(torch.bfloat16)
     assert torch.equal(cos, table[:, :32]) and torch.equal(sin, table[:, 32:])
+    # the bf16 tables of SGLang's f32 one are copies, and listed as such
+    assert sorted(tables) == [
+        ("rotary cos / sin bf16", "cos"),
+        ("rotary cos / sin bf16", "sin"),
+    ]
+    assert tables["rotary cos / sin bf16", "cos"] is cos
+    assert tables["rotary cos / sin bf16", "sin"] is sin
+
+
+def _aiter_rotary(seed=1):
+    """A rotary as AITER's module holds its tables (the MI300X recipe's, with
+    ``SGLANG_USE_AITER=1``): bf16 cos and sin [positions, 1, 1, 32], and no
+    ``cos_sin_cache``."""
+    g = torch.Generator().manual_seed(seed)
+    shape = (16, 1, 1, W.PE_DIM // 2)
+    return SimpleNamespace(
+        cos_cache=torch.randn(shape, generator=g).bfloat16(),
+        sin_cache=torch.randn(shape, generator=g).bfloat16(),
+    )
+
+
+def test_aiters_rotary_tables_are_read_where_the_rotary_holds_them():
+    rotary = _aiter_rotary()
+    layer = _moe_layer(None)
+    layer.self_attn.rotary_emb = rotary
+    copies = {}
+    for cos, sin in (W._cos_sin(rotary), W.rope_tables([layer], copies)):
+        # [positions, 32] over the rotary's own tables: they are bf16 and contiguous
+        # as they are, so nothing is copied
+        assert cos.shape == sin.shape == (16, W.PE_DIM // 2)
+        assert cos.dtype == sin.dtype == torch.bfloat16
+        assert cos.data_ptr() == rotary.cos_cache.data_ptr()
+        assert sin.data_ptr() == rotary.sin_cache.data_ptr()
+    # an indexer's rotary of this kind is held to the MLA one as SGLang's is
+    same = SimpleNamespace(
+        cos_cache=rotary.cos_cache.clone(), sin_cache=rotary.sin_cache.clone()
+    )
+    layer.self_attn.indexer = SimpleNamespace(rotary_emb=same)
+    cos, sin = W.rope_tables([layer], copies)
+    assert cos.data_ptr() == rotary.cos_cache.data_ptr()
+    assert sin.data_ptr() == rotary.sin_cache.data_ptr()
+    # tables read in place are not among the copies the startup log lists
+    assert copies == {}
+    layer.self_attn.indexer = SimpleNamespace(rotary_emb=_aiter_rotary(seed=2))
+    with pytest.raises(ValueError, match="indexer's rotary table to equal the MLA"):
+        W.rope_tables([layer], {})
 
 
 def test_a_launch_reads_the_routers_f32_bias_in_place():
