@@ -6,10 +6,11 @@ the rows at the most, at TP8 one row up to 8 rows and two at 12 and at 16; and a
 below ``INDEX_RANK_ROWS`` rows, or one without peers, keeps every row on every rank.
 
 Then what a launch that splits its rows has for it: the slice tasks of a rank's rows
-(at TP8 one round of the grid at every length of a row), a task that hands each of
-them over and one that takes each row of the launch in, between the selection and
-split; the ``lists`` region the lists cross in, past the other peer regions, whose
-offsets stay; and a workgroup of its own to take each row's list, among split's first.
+(at TP8 one round of the grid at every length of a row), ``INDEX_PUSH_PARTS`` tasks
+that hand each of them over, a part of its list each, and one that takes each row of
+the launch in, between the selection and split; the ``lists`` region the lists cross
+in, past the other peer regions, whose offsets stay; and a workgroup of its own to
+take each row's list, among split's first.
 A launch that does not split has the tasks and the regions it had. The scores and the
 selection's counts and candidates are kept for a rank's rows alone: at TP8 an eighth
 of the bytes of the 12-row launch that selects every row. And the kernel's source:
@@ -117,8 +118,10 @@ def test_a_split_launch_selects_its_ranks_rows_and_trades_the_lists(rows, npes):
         assert stages == _stages(rows)
         assert "index_push" not in tasks and "index_pull" not in tasks
         return
-    # a list out a row of the rank's, a list in a row of the launch
-    assert (tasks["index_push"], tasks["index_pull"]) == (mine, rows)
+    # a row of the rank's goes out as INDEX_PUSH_PARTS tasks, a part of its list each;
+    # a list comes in a row of the launch
+    assert tasks["index_push"] == mine * L.INDEX_PUSH_PARTS
+    assert tasks["index_pull"] == rows
     order = [name for name, _ in stages]
     at = order.index("index_slice")
     assert order[at : at + 4] == ["index_slice", "index_push", "index_pull", "split"]
@@ -126,10 +129,12 @@ def test_a_split_launch_selects_its_ranks_rows_and_trades_the_lists(rows, npes):
     plain = [(n, c) for n, c in _stages(rows) if n != "index_slice"]
     kept = ("index_slice", "index_push", "index_pull")
     assert [(n, c) for n, c in stages if n not in kept] == plain
-    # a row's list goes out from the workgroup of its first slice, and comes in on
-    # a workgroup of its own among split's first, ahead of that workgroup's split tasks
+    # the parts go out from the workgroups of the rank's first slices, one a
+    # workgroup, and a row's list comes in on a workgroup of its own among split's
+    # first, ahead of that workgroup's split tasks
     bases = L.stage_bases(rows, 8, TOPK, True, MAX_SEQ)
     assert bases["index_push"] == bases["index_slice"]
+    assert tasks["index_push"] <= min(tasks["index_slice"], BLOCKS)
     assert bases["index_pull"] == bases["split"] and rows <= BLOCKS
     assert order.index("index_pull") < order.index("split")
 

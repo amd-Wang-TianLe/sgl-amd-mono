@@ -138,6 +138,7 @@ from .layout import (
     INDEX_DIM,
     INDEX_HEADS,
     INDEX_KEYS_PER_TASK,
+    INDEX_PUSH_PARTS,
     INDEX_Q_ROWS,
     INDEX_SCORE_BATCH_PAGES,
     INDEX_SCORE_PAGES,
@@ -670,9 +671,20 @@ def build_glm5_monokernel(
         its own)."""
         return index_row_place(s, W) if RANK_SPLIT else s
 
-    # the places of a list a lane pushes a pass
-    LIST_ITEMS = 8
+    # The places of a list one of its INDEX_PUSH_PARTS CTAs pushes. The CTA's threads
+    # read them a place a thread and stage them in LDS; a lane of a pushing wave
+    # stores two places at a time, its stores a wave's 128 places apart.
+    PART_PLACES = topk // INDEX_PUSH_PARTS
     assert not RANK_SPLIT or (PLANNED and W <= WAVES and topk % THREADS == 0)
+    assert not RANK_SPLIT or (
+        topk % INDEX_PUSH_PARTS == 0
+        and PART_PLACES % THREADS == 0
+        and PART_PLACES % 128 == 0
+    )
+    # A CTA has one push task at the most. The waves that do not push leave a push
+    # task at its barrier: in a second task on the CTA they would stage its part over
+    # the words the first task's pushing waves are still reading
+    assert not RANK_SPLIT or RANK_ROWS * INDEX_PUSH_PARTS <= G
     # a launch past the target's LDS is refused here, by its bytes: LLVM only prints
     # "local memory exceeds limit" for one, and may still write its code
     check_lds((WORK_WORDS + PLAN_WORDS) * 4)
@@ -5725,60 +5737,107 @@ def build_glm5_monokernel(
                     stamp("index_slice", t, 4)
 
             # The lists between the ranks, where the rows are split among them. A row's
-            # rank pushes its list, once the selection's pairs hold every place of it,
-            # into every other rank's ``lists`` (the pairs as ``indices`` holds them,
-            # two slots by launch parity as the other peer regions): a wave a rank, as
-            # the partials of a reduce go. Each other rank takes the row's list from
-            # its own ``lists`` into its ``indices`` pairs and the step's top-k, as the
-            # selection publishes a row of its own, so split and the layers that reuse
-            # the top-k read every row where they read it before. A CTA pushes before
-            # it takes: no rank's push waits behind a list of another rank's.
+            # rank pushes its list, a part of it a CTA and each part once the
+            # selection's pairs hold its places, into every other rank's ``lists``
+            # (the pairs as ``indices`` holds them, two slots by launch parity as the
+            # other peer regions): a wave a rank, as the partials of a reduce go. Each
+            # other rank takes the row's list from its own ``lists`` into its
+            # ``indices`` pairs and the step's top-k, as the selection publishes a row
+            # of its own, so split and the layers that reuse the top-k read every row
+            # where they read it before. A CTA pushes before it takes: no rank's push
+            # waits behind a list of another rank's.
             if const_expr(RANK_SPLIT):
                 reload_args()
                 lists_base = fx.Int64(SY["lists"]) + fx.Int64(peer_slot) * fx.Int64(
                     SY["_lists_stride"]
                 )
-                # on the CTA of the row's first slice, which resolves its candidates
-                # and so publishes its last places
-                for k_own in range(start("index_push"), RANK_ROWS, G):
-                    k_own = fx.Int32(k_own)
+                # the timeline's marks of a push are a pushing wave's: wave 0's, or
+                # wave 1's on rank 0, whose wave 0 has no rank to push to
+                push_lead = (
+                    (rank == 0).select(fx.Int32(64), fx.Int32(0))
+                    if const_expr(timeline)
+                    else 0
+                )
+                # A part is staged in the X region's first PART_PLACES words, with no
+                # barrier ahead of its stores: none of the tasks before it on its CTA
+                # reads them past its own last barrier. A slice task reads no LDS past
+                # its last one, and a CTA whose row has fewer slices than its list has
+                # parts ran none: there the scoring reads its counts, from SH_OFF on,
+                # and a task before the scoring its output words.
+                assert PART_PLACES <= SH_OFF
+                slist = fx.recast_iter(fx.Int32, xs)
+                # A list goes out in INDEX_PUSH_PARTS parts, each from a CTA of its
+                # own: push task t, part t // RANK_ROWS of this rank's row
+                # t % RANK_ROWS, on the CTA of the rank's slice task t. A part's CTA
+                # polls the part's places as a taker polls a list's: until each
+                # holds this launch's tag, whichever CTA of the selection published
+                # it (the CTA of a row's first slice resolves the row's candidates,
+                # and so publishes its last places).
+                for t_push in range(
+                    start("index_push"), RANK_ROWS * INDEX_PUSH_PARTS, G
+                ):
+                    t_push = fx.Int32(t_push)
+                    k_own = t_push % RANK_ROWS
+                    # this CTA's part of the list: PART_PLACES places from p_lo
+                    p_lo = (t_push // RANK_ROWS) * PART_PLACES
                     s_own = rank + k_own * W
                     has_own = s_own < S
                     s_own = fx.min(s_own, fx.Int32(S - 1))
                     n_own = fx.min(fx.Int32(topk), _uniform(plan_bound(s_own)))
-                    if has_own & (n_own > 0):
-                        stamp("index_push", k_own, 0)
-                        if (wave < W) & (wave != rank):
-                            for p_out in range(
-                                fx.Int32(0), n_own, fx.Int32(64 * LIST_ITEMS)
-                            ):
-                                ps_out = [
-                                    fx.Int32(p_out) + fx.Int32(lane) * LIST_ITEMS + j
-                                    for j in range(LIST_ITEMS)
-                                ]
-                                list_out = poll(
-                                    [
-                                        (
-                                            mb("indices"),
-                                            s_own * topk + fx.min(p, n_own - 1),
-                                            1,
-                                        )
-                                        for p in ps_out
-                                    ],
-                                    batch=LIST_ITEMS,
+                    if has_own & (n_own > p_lo):
+                        stamp("index_push", t_push, 0, push_lead)
+                        # The part goes through LDS: the CTA's threads read it in one
+                        # round, a place a thread, so a pushing wave loads nothing
+                        # from memory between its stores and issues them one after
+                        # another. A wait for a load would hold a store back behind
+                        # the stores before it: it covers every load and store the
+                        # wave issued before the load.
+                        ps_ld = [
+                            fx.Int32(tid) + q * THREADS
+                            for q in range(PART_PLACES // THREADS)
+                        ]
+                        list_ld = poll(
+                            [
+                                (
+                                    mb("indices"),
+                                    s_own * topk + fx.min(p_lo + p, n_own - 1),
+                                    1,
                                 )
-                                # a store a place, in a branch of its own as the
-                                # partials' (push_partials): the peer's buffer has
-                                # no bound that would drop a masked store
-                                for j in range_constexpr(LIST_ITEMS):
-                                    if ps_out[j] < n_own:
+                                for p in ps_ld
+                            ],
+                            batch=len(ps_ld),
+                        )
+                        for q in range_constexpr(len(ps_ld)):
+                            lds_st(slist, ps_ld[q], fx.Int32(list_ld[q][0]))
+                        gpu.barrier()
+                        stamp("index_push", t_push, 2, push_lead)
+                        if (wave < W) & (wave != rank):
+                            # a store holds two neighbouring places, store j of a
+                            # wave's lanes 128 neighbouring ones, and the list's
+                            # last place goes alone where its count is odd; a
+                            # store in a branch of its own as the partials'
+                            # (push_partials): the peer's buffer has no bound that
+                            # would drop a masked store
+                            for j in range_constexpr(PART_PLACES // 128):
+                                l_out = (fx.Int32(lane) + j * 64) * 2
+                                p_out = p_lo + l_out
+                                if p_out + 1 < n_own:
+                                    put2(
+                                        peer_dst + lists_base,
+                                        s_own * topk + p_out,
+                                        fx.Int32(lds_ld(slist, l_out)),
+                                        fx.Int32(lds_ld(slist, l_out + 1)),
+                                        CM_SYS,
+                                    )
+                                else:
+                                    if p_out < n_own:
                                         put(
                                             peer_dst + lists_base,
-                                            s_own * topk + ps_out[j],
-                                            list_out[j][0],
+                                            s_own * topk + p_out,
+                                            lds_ld(slist, l_out),
                                             CM_SYS,
                                         )
-                        stamp("index_push", k_own, 4)
+                        stamp("index_push", t_push, 4, push_lead)
                 # a row a CTA, on split's first CTAs, ahead of their split tasks
                 for s_in in range(start("index_pull"), S, G):
                     s_in = fx.Int32(s_in)

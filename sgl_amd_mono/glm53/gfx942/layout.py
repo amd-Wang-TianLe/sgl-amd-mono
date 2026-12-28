@@ -185,6 +185,9 @@ def slice_score_runs(rows: int, score_ctas: int, block_size: int) -> int:
 # every row, since two rows on two ranks leave each rank a row's keys to read and one
 # row would only wait for its list
 INDEX_RANK_ROWS = 4
+# The CTAs that push one row's list, each a part of its places: of the 2048, the 512
+# a CTA's threads read in one round, a place a thread
+INDEX_PUSH_PARTS = 4
 
 
 def index_row_rank(row, npes: int):
@@ -570,9 +573,12 @@ def stage_tasks(
             ("index_slice", rank_rows * INDEX_SEL_SLICES),
         ]
         if rank_rows < samples:
-            # each of this rank's rows' lists out to the other ranks, then each of
-            # theirs in
-            tasks += [("index_push", rank_rows), ("index_pull", samples)]
+            # each of this rank's rows' lists out to the other ranks, a part a task,
+            # then each of theirs in
+            tasks += [
+                ("index_push", rank_rows * INDEX_PUSH_PARTS),
+                ("index_pull", samples),
+            ]
     tasks += [
         (
             "split",
@@ -664,8 +670,9 @@ def stage_bases(
         base["index_score"] = 0
         # the selection's slices past uk's CTAs
         base["index_slice"] = (base["uk"] + tasks["uk"]) % BLOCKS
-        # a row's list goes out from the CTA of its first slice, and comes in on a
-        # CTA of its own among split's first, ahead of that CTA's split tasks
+        # a list's parts go out from the CTAs of the rank's first slice tasks, a part
+        # a CTA, and a row's list comes in on a CTA of its own among split's first,
+        # ahead of that CTA's split tasks
         base["index_push"] = base["index_slice"]
         base["index_pull"] = base["split"]
     return base

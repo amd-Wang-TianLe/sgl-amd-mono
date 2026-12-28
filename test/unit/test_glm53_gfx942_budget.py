@@ -24,6 +24,12 @@ the count read from its code (``STACK_USES``; under a FlyDSL release not listed,
 the most a listed one has). The bytes a launch's descriptor reserves there are LLVM's
 choice, and are pinned for the FlyDSL releases they were read from.
 
+A launch that splits its rows among the ranks for index scoring (one that runs an
+indexer, from ``layout.INDEX_RANK_ROWS`` rows) pushes each of its rows' lists to the
+other ranks, and the stores a pushing lane's code has for a part of a list follow one
+another: a load from memory or a wait for one between two of them is read from its
+assembly (``launch_budget.pushed_together``).
+
 Compile only (``test/kernels/glm53_gfx942/launch_budget.py``): no GPU is needed, and
 this says that the code fits the target, not that it computes the layer.
 """
@@ -34,6 +40,7 @@ from pathlib import Path
 
 import pytest
 
+from sgl_amd_mono.glm53 import HF_CONFIG
 from sgl_amd_mono.glm53.gfx942 import admission as A
 from sgl_amd_mono.glm53.gfx942 import layout as L
 
@@ -165,6 +172,53 @@ def test_the_tail_s_stack_use_is_held_under_any_flydsl_release(kind, rows):
         B.assert_fits(kind, rows, (0, "", _assembly(lds, 256, 24, most + 1)), UNLISTED)
 
 
+def _push(between: str = "") -> str:
+    """The stores a pushing lane's code has for a part of a list, as its assembly has
+    them: each on places read from LDS, a two-place store and the one-place store
+    beside it in turn; ``between``, an instruction ahead of every store but the
+    first."""
+    lines = ["\ts_waitcnt vmcnt(0)"]
+    for j in range(B.PUSH_STORES):
+        width = 4 if j % 2 == 0 else 2
+        lines += [
+            f"\tds_read_b32 v4, v91 offset:{96 + 256 * j}",
+            "\ts_waitcnt lgkmcnt(0)",
+            *([f"\t{between}"] if between and j else []),
+            f"\tbuffer_store_dwordx{width} v[4:7], v2, s[8:11], 0 offen sc0 sc1",  # codespell:ignore offen
+        ]
+    return "\n".join(lines)
+
+
+def test_a_pushed_list_s_stores_are_read_from_the_assembly():
+    # the launches that split their rows: the ones that run an indexer, from the
+    # layout's rows on
+    assert B.SPLIT_ROWS == L.INDEX_RANK_ROWS
+    split = [cell for cell in B.CELLS if B.splits(*cell)]
+    assert {rows for _, rows in split} == {r for r in B.WIDTHS if r >= B.SPLIT_ROWS}
+    assert {kind for kind, _ in split} == {
+        kind for kind, fields in B.KINDS.items() if fields.get("with_indexer")
+    }
+    # the stores of a lane's code for a part: a wave's lanes hold 128 places, two a
+    # lane, and a one-place store stands beside each two-place one (a lane runs one
+    # of the two)
+    part = HF_CONFIG["index_topk"] // L.INDEX_PUSH_PARTS
+    assert B.PUSH_STORES == 2 * (part // 128)
+    together = (0, "", _push())
+    assert B.pushed_together(together[2]) == B.PUSH_STORES
+    B.assert_pushes_together("index", 4, together)
+    # a load or a wait on memory between two of them: they go out one by one
+    for between in (
+        "s_waitcnt vmcnt(0)",
+        "s_waitcnt vmcnt(1) lgkmcnt(0)",
+        "buffer_load_dwordx2 v[6:7], v3, s[4:7], 0 offen sc1",  # codespell:ignore offen
+        "global_load_dwordx2 v[6:7], v[8:9], off sc1",
+    ):
+        apart = (0, "", _push(between))
+        assert B.pushed_together(apart[2]) == 1, between
+        with pytest.raises(AssertionError, match="without a load or a wait"):
+            B.assert_pushes_together("index", 4, apart)
+
+
 @pytest.fixture(scope="module")
 def compiled(tmp_path_factory):
     """The tightest launch of each kind, and of the wider ones, compiled once for
@@ -179,6 +233,14 @@ def compiled(tmp_path_factory):
 def test_launch_fits_gfx942(kind, rows, compiled):
     version, results = compiled
     B.assert_fits(kind, rows, results[kind, rows], version)
+
+
+@pytest.mark.parametrize(
+    "kind, rows", [c for c in B.TIGHTEST + B.TIGHTEST_WIDE if B.splits(*c)]
+)
+def test_a_split_launch_pushes_a_list_s_stores_together(kind, rows, compiled):
+    _, results = compiled
+    B.assert_pushes_together(kind, rows, results[kind, rows])
 
 
 @pytest.mark.parametrize("kind,rows", [("shared", 8), ("index", 4), ("index", 16)])

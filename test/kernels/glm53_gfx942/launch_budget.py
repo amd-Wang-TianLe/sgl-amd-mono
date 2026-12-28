@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compile a GLM-5.3 gfx942 launch without a GPU and read what it takes of the
 target's budgets from its assembly: a workgroup's 64 KB of LDS, the 256 vector
-registers, the stack.
+registers, the stack. And, of a launch that splits its rows among the ranks, that the
+stores of a list it pushes to the other ranks follow one another.
 
 FlyDSL builds the launch for gfx942 as ``gfx942.runner`` builds it, in a process of
 its own (the target is chosen when the package is imported), and LLVM writes its
@@ -149,6 +150,14 @@ TIGHTEST_WIDE = [
     for kind in kinds
     if (kind, rows) not in TIGHTEST
 ]
+# From SPLIT_ROWS rows a launch that runs an indexer gives each row one rank
+# (``layout.INDEX_RANK_ROWS``), and a row's rank pushes the row's list to the other
+# ranks in parts. PUSH_STORES: the stores a pushing lane's code has for a part, for
+# every two of its places a store of both and one of the first alone, which a list of
+# an odd count takes for its last place (``layout.INDEX_PUSH_PARTS`` parts of the
+# top-k's 2048 places; a lane's two-place stores are 128 places apart)
+SPLIT_ROWS = 4
+PUSH_STORES = 8
 
 _COMPILE = r"""
 import inspect, json, sys
@@ -286,6 +295,44 @@ def taken(isa: str) -> tuple:
     vector, accumulators = _named(isa, "v"), _named(isa, "a")
     total = -(-vector // 4) * 4 + accumulators if accumulators else vector
     return _field(isa, "group_segment_fixed_size"), total
+
+
+def splits(kind: str, rows: int) -> bool:
+    """Whether the launch splits its rows among the ranks for index scoring."""
+    return bool(KINDS[kind].get("with_indexer")) and rows >= SPLIT_ROWS
+
+
+def pushed_together(isa: str) -> int:
+    """The most stores to another GPU's memory that follow one another in a launch's
+    assembly with no load from memory and no wait on memory between two of them:
+    its 8- and 16-byte system-scope stores, which is how the places of a pushed list
+    go (one place, or two, with their tags)."""
+    best = run = 0
+    for line in isa.splitlines():
+        text = line.strip()
+        if re.match(r"(?:buffer|global|flat)_load_|s_waitcnt\b.*\bvmcnt\(", text):
+            run = 0
+        elif re.match(r"buffer_store_dwordx[24]\b.*\bsc0 sc1$", text):
+            run += 1
+            best = max(best, run)
+    return best
+
+
+def assert_pushes_together(kind: str, rows: int, result) -> None:
+    """In a compiled launch that splits its rows (``splits``) the stores a pushing
+    lane's code has for a part of a list follow one another, with no load from
+    memory and no wait for one between them. A wave's wait for a load covers every
+    load and store it issued before the load: a store behind such a wait goes out
+    once the stores ahead of it are done, and the other ranks' split waits that
+    much longer for the list."""
+    rc, out, isa = result
+    assert rc == 0 and isa is not None, out[-3000:]
+    together = pushed_together(isa)
+    assert together >= PUSH_STORES, (
+        f"{kind} at {rows} rows: at most {together} of the {PUSH_STORES} stores a "
+        "pushing lane's code has for a part follow one another without a load or a "
+        "wait on memory between them"
+    )
 
 
 def assert_fits(kind: str, rows: int, result, flydsl_version: str) -> None:

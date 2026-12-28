@@ -7,6 +7,11 @@ cache; the tail) at 2, 4, 8, 12 and 16 rows, TP8, a 1M-key context, within a
 workgroup's 64 KB of LDS and the 256 vector registers, with nothing on the stack but
 where listed.
 
+The launches that split their rows among the ranks for index scoring (the ones that
+run an indexer, from 4 rows: 32 of the 55) are held to how they push a row's list to
+the other ranks as well: the stores a pushing lane's code has for a part of the list
+follow one another, with no load from memory and no wait for one between them.
+
 Compile only (``glm53_gfx942/launch_budget.py``): FlyDSL builds each launch for gfx942
 in a process of its own and LLVM writes its assembly. No GPU is needed, on any host
 with FlyDSL and AITER; the 55 launches compile a few side by side, in minutes. The
@@ -47,6 +52,12 @@ def compiled(tmp_path_factory):
 def test_launch_fits_gfx942(kind, rows, compiled):
     version, results = compiled
     B.assert_fits(kind, rows, results[kind, rows], version)
+
+
+@pytest.mark.parametrize("kind, rows", [cell for cell in B.CELLS if B.splits(*cell)])
+def test_a_split_launch_pushes_a_list_s_stores_together(kind, rows, compiled):
+    _, results = compiled
+    B.assert_pushes_together(kind, rows, results[kind, rows])
 
 
 def _taken(results) -> dict:
