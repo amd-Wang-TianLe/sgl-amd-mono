@@ -11,7 +11,10 @@ kinds of lines are held:
   pass that list alone: the span launches of every layer (``SERVED``, ``SPAN``), the
   draft's kernels, the verify metadata's one launch in the target's graph and in the
   draft's (``META_CAPTURED``), and the sampled Markov block's launch (``MARKOV``,
-  which rank 0 says for the ranks).
+  which rank 0 says for the ranks) where SGLang hands the draft's sampler over.
+  SGLang says which it is in a line of its own (``PROPOSAL``): where that line says
+  that SGLang's own proposal runs, the block is SGLang's by SGLang's decision, which
+  is no fallback, and no rank may say that the launch runs it.
 
 All of it at the covered widths (``BATCHES``): a step of one request and a step of
 two, which differ in what a rank serves (``SERVES``) and in the launches a step makes
@@ -99,6 +102,16 @@ MARKOV = re.compile(
 )
 MARKOV_KEPT = re.compile(
     r"DSpark draft: SGLang's Markov block runs(?: at batches \[([\d, ]*)\])? \((.*)\)"
+)
+# SGLang's own line of the sampled draft's proposal, which rank 0 says once the draft
+# graph's tail is built (dspark_draft_sampler.py). It ends in the suffix where SGLang
+# bound a draft sampler that a plugin offers: it asked draft_sampler.py's factory,
+# which says one of the two lines above. Without the suffix SGLang's own proposal
+# runs and the factory was not asked: from SGLang #55187 on that is so, among other
+# cases, where the sampling accept runs on the vocab shards
+PROPOSAL = re.compile(
+    r"DSpark draft proposal \(sampling\) folded into the draft cuda graph"
+    r"(; the NVIDIA megakernel may run it)?\."
 )
 # what a server that fell back says: right answers, on SGLang's own layers
 FELL_BACK = (
@@ -248,19 +261,33 @@ def failures(log: str, batches=BATCHES, layers: int = LAYERS) -> list:
                 f"{batch} request(s) captured the fused metadata build"
                 + (f"; said instead: {instead}" if instead else ""),
             )
-    # the sampled Markov block in one launch at the covered batch sizes (the recipe's
-    # draft is sampled). SGLang's block at other batch sizes alone is no failure
+    # the sampled Markov block (the recipe's draft is sampled). SGLang's own line says
+    # whether it handed the draft's sampler over (PROPOSAL). Where it did: the block
+    # in one launch at the covered batch sizes; SGLang's block at other batch sizes
+    # alone is no failure. Where SGLang's own proposal runs, the block is SGLang's by
+    # SGLang's decision: no rank may say that the launch runs it
+    proposal = PROPOSAL.findall(log)
+    hold(bool(proposal), "SGLang did not say how the draft's sampled proposal runs")
     sampled = MARKOV.findall(log)
-    hold(
-        bool(sampled),
-        "no rank said that the sampled Markov block runs in one launch",
-    )
-    for sizes in sampled:
+    if any(proposal):
         hold(
-            set(batches) <= _sizes(sizes),
-            f"the sampled Markov block is one launch at batch sizes [{sizes}], not "
-            f"at {list(batches)}",
+            bool(sampled),
+            "no rank said that the sampled Markov block runs in one launch",
         )
+        for sizes in sampled:
+            hold(
+                set(batches) <= _sizes(sizes),
+                f"the sampled Markov block is one launch at batch sizes [{sizes}], "
+                f"not at {list(batches)}",
+            )
+    elif proposal:
+        for sizes in sampled:
+            hold(
+                False,
+                "a rank said that the sampled Markov block runs in one launch at "
+                f"batch sizes [{sizes}], and SGLang's line says that its own proposal "
+                "runs",
+            )
     for sizes, why in MARKOV_KEPT.findall(log):
         hold(
             bool(sizes) and not set(batches) & _sizes(sizes),

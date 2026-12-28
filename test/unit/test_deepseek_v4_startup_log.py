@@ -5,7 +5,7 @@
 The judgement is a function of the log's text, so it is tried on text.
 ``data/deepseek_v4_startup_log.txt`` holds a server's own startup lines (the recipe
 of ``test/e2e/deepseek_v4_server.py`` with the monokernels on, MI355X, TP8, as they
-were written, each from its timestamp on): the 201 lines of the 8 ranks that the
+were written, each from its timestamp on): the 202 lines of the 8 ranks that the
 judgement reads, those of the graphs of 2 to 8 requests among them. That server's
 covered verify steps hold one request, so the judgement is asked for that width
 (``ONE``): it has to pass them; to refuse them with one line it requires taken out
@@ -38,6 +38,10 @@ ONE = (1,)  # the requests a covered verify step of the sample's server holds
 TEXT = (DATA / "deepseek_v4_startup_log.txt").read_text()
 META = "DSV4 verify metadata: the {} graph of {} requests {}"
 MARKOV = "DSpark draft: the sampled Markov block in one launch at batch sizes [1]"
+# SGLang's own line of the sampled draft's proposal, and how it ends where SGLang
+# handed the draft's sampler over, as both samples' servers did
+PROPOSAL = "DSpark draft proposal (sampling) folded into the draft cuda graph"
+HANDED = PROPOSAL + "; the NVIDIA megakernel may run it."
 # a line the judgement requires: (words that only that line has, the ranks that say
 # it, words of the failure when it is missing)
 REQUIRED = {
@@ -75,6 +79,11 @@ REQUIRED = {
         "the draft graph of 1 request(s) captured the fused metadata build",
     ),
     "the sampled Markov block's launch": (MARKOV, 1, "sampled Markov block"),
+    "SGLang's line of the draft's proposal": (
+        PROPOSAL,
+        1,
+        "how the draft's sampled proposal runs",
+    ),
 }
 # said by every rank, held on any: one rank's line alone is not missed
 ON_ANY_RANK = ("SGLang's line of the routed steps", "the metadata build routed")
@@ -108,7 +117,7 @@ def test_a_servers_own_startup_lines_pass():
     assert _failures(TEXT) == []
     # every line of the file is one the judgement reads, and each kind it requires
     # is there on the ranks that say it
-    assert len(TEXT.splitlines()) == 201
+    assert len(TEXT.splitlines()) == 202
     for words, ranks, _ in REQUIRED.values():
         assert TEXT.count(words) == ranks, words
 
@@ -123,7 +132,8 @@ def test_the_log_without_a_line_it_requires_fails(name):
 @pytest.mark.parametrize("name", [n for n in REQUIRED if n not in ON_ANY_RANK])
 def test_the_log_without_one_ranks_line_fails(name):
     words, ranks, said = REQUIRED[name]
-    rank = 5 if ranks == RANKS else 0  # (rank 0 says the Markov block's line)
+    # (rank 0 says the Markov block's line, and SGLang's of the proposal)
+    rank = 5 if ranks == RANKS else 0
     bad = _failures(_lines(lambda ln: not (words in ln and f" TP{rank} " in ln)))
     assert any(said in b for b in bad), bad
 
@@ -209,6 +219,19 @@ def test_a_markov_launch_that_does_not_serve_one_request_fails():
     ]
 
 
+def test_sglangs_own_proposal_is_no_fallback():
+    """SGLang's line without the suffix: it handed no draft sampler over and runs its
+    own block, by its own decision. The log passes without the launch's line, and
+    fails where a rank says that the launch runs the block all the same."""
+    own = _swapped(HANDED, PROPOSAL + ".")
+    assert _failures(_lines(lambda ln: MARKOV not in ln, own)) == []
+    (bad,) = _failures(own)
+    assert bad == (
+        "a rank said that the sampled Markov block runs in one launch at batch sizes "
+        "[1], and SGLang's line says that its own proposal runs"
+    )
+
+
 def test_a_larger_batch_that_stays_sglangs_passes():
     """Past the covered width a graph is SGLang's by design, and says so."""
     # the file's own lines of the graphs of 2 to 8 requests, both models, every rank
@@ -250,13 +273,14 @@ def test_a_rank_that_made_other_launches_fails(old, new, said):
 
 
 # ---------------------------------------------------------------------------------
-# Both covered widths. ``data/deepseek_v4_startup_log_two_requests.txt``: the 257 lines
+# Both covered widths. ``data/deepseek_v4_startup_log_two_requests.txt``: the 258 lines
 # the judgement reads of a server whose verify steps of one request and of two run the
 # launches (the same recipe, MI355X, TP8, cut from the server's log as the other
 # file's lines are). That server ran on 2026-12-18, an earlier revision of the
-# two-request launches. A server of this revision prints the same lines: cut the same
-# way from its log they are these 257, each once, with every line's date, time and
-# process id set aside; only the order in which the ranks' lines interleave differs.
+# two-request launches. A server of this revision prints the same lines where SGLang
+# hands the draft's sampler over, as that server's did: cut the same way from its log
+# they are these 258, each once, with every line's date, time and process id set
+# aside; only the order in which the ranks' lines interleave differs.
 # The judgement's own default asks for both widths.
 # ---------------------------------------------------------------------------------
 TWO = (DATA / "deepseek_v4_startup_log_two_requests.txt").read_text()
@@ -325,7 +349,7 @@ SAID_FOR_BOTH = (
 
 def test_a_two_request_servers_own_startup_lines_pass():
     assert sl.BATCHES == (1, 2) and sl.failures(TWO) == []
-    assert len(TWO.splitlines()) == 257
+    assert len(TWO.splitlines()) == 258
     for words, ranks, _ in REQUIRED_OF_TWO.values():
         assert TWO.count(words) == ranks, words
     # ... and it says the lines of one request as the other server does
@@ -390,6 +414,18 @@ def test_past_two_requests_a_graph_is_sglangs_by_design():
     assert sl.failures(_with(block.format(2, 2), text=TWO)) == [
         "SGLang's Markov block runs at batches [2] (2 rows: tokens differ)"
     ]
+
+
+def test_sglangs_own_proposal_is_no_fallback_at_both_widths():
+    """As at one request a step: where SGLang's line says that its own proposal runs,
+    the log passes without the launch's line and fails with it."""
+    own = _swapped(HANDED, PROPOSAL + ".", text=TWO)
+    assert sl.failures(_lines(lambda ln: MARKOV_OF_TWO not in ln, own)) == []
+    (bad,) = sl.failures(own)
+    assert bad.startswith(
+        "a rank said that the sampled Markov block runs in one launch at batch sizes "
+        "[1, 2]"
+    )
 
 
 @pytest.mark.parametrize(

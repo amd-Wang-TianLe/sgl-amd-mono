@@ -120,11 +120,16 @@ PINNED = {
         "abddbed538834365",
         "draft_sampler._factory (the keywords it is called with, megakernel_agree)",
     ),
+    # SGLang #55187: a first branch for an LM head whose VP group spans the attention
+    # replicas (--lm-head-vp-size); without one, the statements it ran. The same
+    # change has DsparkDraftSampler.__init__ bind with specialize=False where the
+    # sampling accept runs on the vocab shards, the one case the launch is built for:
+    # such an SGLang does not ask for the sampler and runs this block
     (
         "srt/speculative/dspark_components/dspark_draft_sampler.py",
         "DsparkDraftSampler._markov_block",
     ): (
-        "7be2b71c8b22a5b0",
+        "38131c659cd23eaa|7be2b71c8b22a5b0",
         "draft_sampler._Sampler.step (the base logits as here, then the launch in place "
         "of draft_markov_block: the tokens into the sampler's out, the step logits)",
     ),

@@ -8,10 +8,11 @@ layer runs SGLang's own layer forward. A step of three or more requests is not r
 and runs the normal path. The startup log is checked first
 (``deepseek_v4_startup_log.py``): every layer a batch has launches for is on them on
 every rank, the first eager and the first captured step of each batch made all of
-them, the draft's kernels, the verify metadata's launch in both captured graphs and
-the sampled Markov block's launch took the steps of each covered batch, nothing fell
-back and no step of another batch was routed, because without that every other test
-could pass on the normal path alone.
+them, the draft's kernels, the verify metadata's launch in both captured graphs and,
+where SGLang's own line says that it handed the draft's sampler over, the sampled
+Markov block's launch took the steps of each covered batch, nothing fell back and no
+step of another batch was routed, because without that every other test could pass
+on the normal path alone.
 Then the tokens of covered steps are scored again by the normal prefill path (KL),
 at one request a step, at two and on long prompts; a passkey planted in a long
 prompt is found; and GSM8K steps past the covered widths and back.
@@ -345,7 +346,8 @@ class TestMonokernelVerify(CustomTestCase):
         # say, is deepseek_v4_startup_log.py's, at each covered batch: the span
         # launches of every layer the batch has launches for, the draft's kernels, the
         # verify metadata's launch in the target's and the draft's captured graph, the
-        # sampled Markov block's launch, and none of a fallback's lines
+        # sampled Markov block's launch where SGLang handed the draft's sampler over
+        # (SGLang's own block where its line says so), and none of a fallback's lines
         self.assertEqual(startup_failures(self._log(), BATCHES, LAYERS), [])
 
     def test_covered_steps_match_prefill(self):

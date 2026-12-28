@@ -274,6 +274,16 @@ three stages in five launches (four at two requests, whose FFN is one launch: `d
 Markov block in one launch (`draft_sampler.py`, which SGLang's draft strategy asks the built draft for). Each rank
 logs `draft kernels at batches [1, 2]`.
 
+The Markov block's launch runs where SGLang hands the draft's sampler over. SGLang asks the built draft for it only
+where it binds a plugin's sampler (its `DsparkDraftSampler`'s `specialize`), and says which it is in a line of its
+own, on rank 0: `DSpark draft proposal (sampling) folded into the draft cuda graph; the NVIDIA megakernel may run
+it.` where it asked, and the same line without the words after the semicolon where its own proposal runs. From SGLang
+#55187 on it does not ask where the sampling accept runs on the vocab shards (its line `DSpark sampling accept runs
+on the vocab shards.`), which is the one case the package's sampler is built for (`draft_sampler.why_not`: step
+logits kept on the shards). On such an SGLang the block is SGLang's own, in the draft graph's tail; the draft's
+other kernels run as described here; and no line of the package speaks of the block, since its factory is not
+called.
+
 The draft's kernels run in captured graphs alone; an eager draft step is the draft's own forward:
 
 - **The recipe's server (decode CUDA graphs).** The draft's kernels run in the captured graphs; each rank logs, at a
@@ -287,8 +297,9 @@ The draft's kernels run in captured graphs alone; an eager draft step is the dra
   life of the process. The
   warm-up's batch says that no row is a real token and SGLang's sums over the ranks return zeros on it, so no value is
   compared there -- the check holds that every value the kernels wrote is finite and that no launch set a guard word,
-  and its line says `values not compared`. The sampler checks itself against SGLang's block bit for bit on every rank
-  before the graphs are captured, and keeps SGLang's where it differs. A draft step that is neither a capture nor a
+  and its line says `values not compared`. Where SGLang asks for the sampler (above), it checks itself against
+  SGLang's block bit for bit on every rank before the graphs are captured, and keeps SGLang's where it differs. A
+  draft step that is neither a capture nor a
   capture's warm-up -- an eager step of real tokens; none is expected on a server that captures its decode steps --
   runs the draft's own forward, and each rank says so, each reason at its first step: WARNING `draft steps of batch
   size 1 x 6 tokens run the draft's own forward (<the reason>); said at this rank's first such step` (`2 x 6` at two
@@ -321,9 +332,9 @@ What holds the values of the draft's kernels:
   `test/kernels/test_deepseek_v4_kernels.py` with `deepseek_v4/check_draft_ffn.py` (eager and in a graph replay) and
   `deepseek_v4/check_ffn.py` (the experts' bodies). Each bound is derived from where the two sides round and is
   printed beside its reading; the bounds of the launches' outputs are the draft spec's `Numerics`, which the tests read;
-- at every start of a server, bit for bit: the sampled Markov block against SGLang's block at bind (tokens, step
-  logits, the noise counter; temperatures 0 and 1.0), and the draft step's metadata launch against SGLang's build
-  at the draft graph's warm-up; a rank that differs keeps SGLang's;
+- at every start of a server, bit for bit: where SGLang asks for the sampler, the sampled Markov block against
+  SGLang's block at bind (tokens, step logits, the noise counter; temperatures 0 and 1.0); and the draft step's
+  metadata launch against SGLang's build at the draft graph's warm-up; a rank that differs keeps SGLang's;
 - the acceptance length of real requests with the kernels on against off (MI355X, 42c194c, one build with the flag
   off and on; a probe outside the tree: 32 prompts of 384 tokens, 8 passes on one server start an arm, 256 requests
   an arm): sent one at a time, where every step is one the draft's kernels serve, on / off = 1.007 (per prompt
@@ -657,7 +668,9 @@ Tests:
   which `test/unit/test_deepseek_v4_ci.py` holds to the file's three classes): the startup log
   (`test/e2e/deepseek_v4_startup_log.py`: on every rank the lines that say what it serves at one request a step and
   at two, that the span launches of every layer a batch has launches for, the draft's kernels, the metadata launch in
-  the target's and the draft's captured graph and the sampled Markov block's launch took the steps of each, and none
+  the target's and the draft's captured graph and the sampled Markov block's launch took the steps of each (the
+  Markov block's where SGLang's own line says that it handed the draft's sampler over; where that line says that
+  SGLang's own proposal runs, that no rank says the launch runs the block), and none
   of a fallback's lines; `test/unit/test_deepseek_v4_startup_log.py` tries it on two servers' own startup lines, one
   request a step and both widths, whole and with each of those lines taken out), decode against prefill at one request
   a step, at two
