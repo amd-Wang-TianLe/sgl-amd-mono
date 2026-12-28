@@ -1,19 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The span hosts of two requests a step (14 rows) for the glue (``layer_launch.host_build``):
+"""The host of the post launch of two requests a step (14 rows) for the glue (``layer_launch.host_build``, through
+``layer_host.build``): wo_a, wo_b with the attention's TP8 sum and boundary B, then the router, the experts and
+their TP8 sum, in one launch written by hand (``post_launch.py``), behind the glue's host protocol (``PostHost``,
+as ``span_host.SpanHost`` is for a launch the assembler builds).
 
-- ``pre``: boundary A, front A / B and the compressor in one launch, assembled by the template's own copy of the
-  span assembler from the pre groups registered here (``span_host.SpanHost``, as t1's). The groups are bound by
-  this template's own binders (``binders.py``): t1 names its groups alike, and ``span_host.BINDERS`` holds t1's;
-- ``post``: wo_a, wo_b with the attention's TP8 sum and boundary B, then the router, the experts and their TP8
-  sum, in one launch written by hand (``post_launch.py``), behind the glue's host protocol (``PostHost``).
+The launch's kernels share one runtime a device (a family: the epoch buffer, the scratch, the peer buffer). The
+glue's order holds (``layer_launch.build``): every key built, then attached (collective: the epoch's broadcast, the
+peer buffer's exchange), then compiled, before any launch.
 
-A preset's kernels share one runtime (a family: the epoch buffer, the scratch, the peer buffer). The glue's order
-holds (``layer_launch.build``): every key built, then attached (collective: the epoch's broadcast, the peer
-buffer's exchange), then compiled, before any launch.
-
-The template builds no launch of the model's first layer (its boundary A is hc_pre alone), none with the next
-layer's pre and no timeline build: NotImplementedError, and the glue keeps SGLang's own forward for those layers
-(a layer is served with both its launches or not at all). Nothing here imports ``t1/``.
+Plain Python at import: the launch's FlyDSL modules are imported where a host is built.
 """
 
 from __future__ import annotations
@@ -25,10 +20,8 @@ import torch
 
 from sgl_amd_mono.deepseek_v4 import compiled, span_host
 
-from . import binders
-
 ROWS = 14  # two requests x 7
-TP = 8  # the ranks the template's launches are built for
+TP = 8  # the ranks the launch is built for
 H = 7168
 HC = 4
 PICKS = (
@@ -46,51 +39,10 @@ RUNTIMES: dict = {}  # device -> the post family's runtime
 KERNELS: dict = {}  # (routed by the token id, the gate's bias in bf16, the TP size) -> the post launch
 COMPILED: dict = {}  # id(launch) -> launch
 
-# what this template does not build (the glue's table, ``layer_launch.NO_FIRST_LAYER`` / ``NO_NEXT_PRE``, says the
-# same): no launch of the model's first layer; and no ``NEXT_PRE``: no post launch with the next layer's pre
-FIRST_LAYER = False
-# the group modules: each ``register()``s its groups (span_plan.register) and its binders (binders.register_binder)
-GROUP_MODULES = ("pre_boundary", "pre_front", "pre_compressor")
-_REGISTERED: list = []
-
-
-def build(key):
-    rows = int(key.batch) * int(key.tokens)
-    if rows != ROWS:
-        raise NotImplementedError(f"the t2 template builds {ROWS} rows, not {rows}")
-    if int(key.tp) != TP:
-        raise NotImplementedError(
-            f"the t2 template builds its launches for TP{TP}, not TP{int(key.tp)}"
-        )
-    if getattr(key, "next_pre", False):
-        raise NotImplementedError(
-            "the t2 template has no post launch with the next layer's pre"
-        )
-    if key.timeline:
-        raise NotImplementedError("the t2 template has no timeline build")
-    if key.preset == "post":
-        return PostHost(key)
-    if key.preset != "pre":
-        raise NotImplementedError(f"the t2 template has no {key.preset} launch")
-    if key.first:
-        raise NotImplementedError(
-            "the t2 template has no pre launch of the model's first layer"
-        )
-    layer, LA, LR = span_host.assembler_of(__package__)
-    span_host.register_groups(__package__, GROUP_MODULES, _REGISTERED)
-    fits = span_host.group_fits(__package__, _REGISTERED)
-    return span_host.SpanHost(
-        key,
-        build_span=span_host.fitted(layer, LA, fits),
-        LA=LA,
-        LR=LR,
-        binders=binders.BINDERS,
-    )
-
 
 def _need(cond, what):
     if not cond:
-        raise ValueError(f"t2 post: {what}")
+        raise ValueError(f"post host: {what}")
 
 
 def _get(state, name):
@@ -151,7 +103,7 @@ class PostHost:
         # a layer routed by its gate has the score bias in bf16 as SGLang loads it; a layer routed by the token id
         # has none (prepare refuses a layer that does not match)
         self.bias_bf16 = not self.hashed
-        tp = int(key.tp)  # build() lets TP 8 alone through
+        tp = int(key.tp)  # layer_host.build lets TP 8 alone through
         k = (self.hashed, self.bias_bf16, tp)
         if k not in KERNELS:
             # compiled once: every layer of a step calls it (a plain FlyDSL call is traced again every time)
@@ -318,8 +270,10 @@ class PostHost:
         off on every rank (span_host.check_family)."""
         if self.rt is None:
             return []
+        span, batch = self.key.span, self.key.batch
+        label = f"{span[0]}..{span[1]} b{batch}"  # as ``span_host.SpanHost.verify`` names a family
         return span_host.check_family(
-            self.family, "t2 post", self.rt.epoch, self.errors, group
+            self.family, label, self.rt.epoch, self.errors, group
         )
 
 

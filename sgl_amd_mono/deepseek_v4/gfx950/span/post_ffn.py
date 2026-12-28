@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1): the FFN half layer as groups of a layer launch.
+"""One request a step: the FFN half layer as groups of a layer launch.
 
-The bodies of the stage launch's two FFN launches (``t1/experts.py``'s ``build_rug`` and
+The bodies of the stage launch's two FFN launches (``experts.py``'s ``build_rug`` and
 ``build_down2(..., ar)``), taken out of their launches so that a layer launch can run them as stages:
 
 ``route``   (168 + S tasks)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1): the mHC boundary's stage functions with the cache policies of a layer launch's hand-offs.
+"""The mHC boundary's stage functions with the cache policies of a layer launch's hand-offs (any row count).
 
 ``stages/mhc_boundary_kernel.py`` (the boundary, the guarded waits) and ``mhc_boundary_ar.py`` read the
 boundary's inputs (the previous sub-layer's residual / post / comb) and write its outputs (residual', x', post',

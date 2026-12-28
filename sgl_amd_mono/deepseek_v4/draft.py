@@ -4,8 +4,8 @@ draft's kernels.
 
 A routed draft step (a block of rows a request, run as a TARGET_VERIFY batch) runs
 ``_Draft.forward``, which takes and returns what ``DeepseekV4ForCausalLMDSpark.forward``
-does. Each batch's step comes from its template's draft host
-(``gfx950/span/draft_host.py`` for one request, ``gfx950/t2/draft_host.py`` for two)::
+does. Each batch's step comes from a draft host of its own, which
+``gfx950/span/draft_host.py`` builds for the batch's requests (``BATCHES``: one, two)::
 
     host = build(model, hf_config, ctx, batch)   # NotImplementedError: not built
     out = host.forward(plan, input_ids, positions, forward_batch, input_embeds)
@@ -81,13 +81,14 @@ from sgl_amd_mono.deepseek_v4.gfx950.config import MAX_TOKENS
 
 _LOGGER = logging.getLogger(__name__)
 
-TEMPLATE_OF = {1: "span", 2: "t2"}  # requests a step -> the draft template
+BATCHES = (1, 2)  # the requests a step the draft's kernels are built for
 ROWS = (
     layer_launch.TOKENS - 1
 )  # a draft block's rows a request: the verify's less the anchor
 STAGES = 3  # the draft's stages the kernels are built for
 BACKEND = "dsv4"  # the attention backend whose KV and step metadata they read
-HOST_MODULE = "sgl_amd_mono.deepseek_v4.gfx950.{template}.draft_host"
+# the module that builds a batch's draft host (``build(model, hf_config, ctx, batch)``)
+HOST_MODULE = "sgl_amd_mono.deepseek_v4.gfx950.span.draft_host"
 # rows a step: one request's draft block, as long as the target's verify at most
 # (every block the target's spec takes has a width here, so that SGLang routes it)
 MAX_ROWS = MAX_TOKENS
@@ -215,9 +216,9 @@ def _tokens_per_request(model) -> int:
     return gamma if getattr(model, "sample_from_anchor", True) else gamma + 1
 
 
-def _host_module(batch: int):
-    """The draft host module of ``batch``'s template."""
-    return importlib.import_module(HOST_MODULE.format(template=TEMPLATE_OF[batch]))
+def _host_module():
+    """The draft host module: it builds the host of each batch in ``BATCHES``."""
+    return importlib.import_module(HOST_MODULE)
 
 
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
@@ -406,7 +407,7 @@ _WHY: list = []
 # The rows of the draft steps the kernels take: one request's block and two
 # requests'. The spec declares a block's rows up to the target's verify, which hold
 # the first; the second is added where a draft was decided for the kernels
-STEP_WIDTHS = (ROWS, 2 * ROWS)
+STEP_WIDTHS = tuple(batch * ROWS for batch in BATCHES)
 
 
 def serving() -> bool:
@@ -544,10 +545,10 @@ def _build(model, hf_config, ctx) -> _Draft:
     hosts, notes = {}, []
     for w in ctx.widths:
         b = w // tokens
-        if w % tokens or b not in TEMPLATE_OF or b in hosts:
+        if w % tokens or b not in BATCHES or b in hosts:
             continue
         try:
-            hosts[b] = _host_module(b).build(model, hf_config, ctx, batch=b)
+            hosts[b] = _host_module().build(model, hf_config, ctx, batch=b)
         except NotImplementedError as e:
             notes.append(f"{b}: {e}")
     if hosts:

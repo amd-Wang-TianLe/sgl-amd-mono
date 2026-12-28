@@ -6,7 +6,7 @@ names (a shared argument by its shared name) to a tensor / int / None.
 Written from what the span's own 8-card check binds (its
 ``values()``) and the stages' tables: the attention back end's weights are SGLang's in place, as the stage launch's
 ``stages/attn_back.AttnBack.prepare`` takes them (``STATE`` / ``WANT``: no copies); the FFN's are the MoE module's
-(``layer_state.moe_state``, under ``mlp.`` in the glue's state), as the stage launch's ``t1.T1Layer.prepare`` finds them; the
+(``layer_state.moe_state``, under ``mlp.`` in the glue's state), as the stage launch's ``StageLayer.prepare`` finds them; the
 FFN-side mHC weights and the post-attention norm are the layer's own (``hc_ffn_*``,
 ``post_attention_layernorm.weight``). Every binder checks shapes / dtypes and raises with the name, so a wrong guess
 fails the glue's first-step check (the layer keeps its own forward) instead of running.

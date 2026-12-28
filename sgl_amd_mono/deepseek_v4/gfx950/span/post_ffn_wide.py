@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t2 (batch 2, 14 rows): the FFN half layer in ONE launch: router + experts + the TP8 sum.
+"""Two requests a step (14 rows): the FFN half layer in ONE launch: router + experts + the TP8 sum.
 
 Stock runs the FFN half of a 14-row step as about 7 launches (gate GEMM, top-k gating, the shared pick, the
 expert sort, stage 1, stage 2, the all-reduce). Here, 256 CTAs x 512
@@ -9,7 +9,7 @@ threads (all resident: the expert stage's tag polls and the route table need eve
    -> partial logits (tagged mailbox); CTAs 168 .. 181 the top-k (``stage_topk8``) / hash picks of row
    bid - 168 -> the route table (tagged mailbox, 4 copies) and ``ids_out`` / ``w_out``.
 2. every CTA reads the route table into LDS (the expert stage's ``ids`` / ``wts``).
-3. experts (``experts.py``, the default options for 14 rows: ``v5, slp, roll, xlds, xw=4, peel,
+3. experts (``experts_wide.py``, the default options for 14 rows: ``v5, slp, roll, xlds, xw=4, peel,
    dl, xloc``): the dedup of the 98 picks, x quantized into LDS by each CTA, the gate / up tasks round-robin,
    MID as (word, tag) pairs, the down of 32 hidden columns a CTA (CTAs < 224), each row's 7 picks in top-k order
    (stock's bf16 accumulate) -> the block's words in LDS.
@@ -35,7 +35,7 @@ from sgl_amd_mono.common.plan import kernel_sources
 from ..stages import allreduce as A
 from ..stages import route as R
 from ..stages.compat import traced
-from . import experts as F
+from . import experts_wide as F
 
 SOURCES = kernel_sources(__name__)
 
@@ -76,7 +76,7 @@ def sum_tail(c, ow, out, scale):
     """Block ``bid`` (< 224) of this rank's partial (LDS ``ow`` [t][16 words]) through the two-shot sum -> ``out``
     (threads 0 .. 4 S - 1: row tid // 4, oct tid % 4). ``scale`` (a hash layer): this rank's bf16 partial times it,
     rounded to bf16 again, before the sum (stock: the experts' bf16 output ``*= routed_scaling_factor`` on each
-    rank, then the all-reduce; t1's ``down_out`` does the same)."""
+    rank, then the all-reduce; ``experts.down_out`` does the same at one request)."""
     tid, rank, bid = c["tid"], c["rank"], c["bid"]
     if bid < DOWN_CTAS:
         if tid < 4 * S:

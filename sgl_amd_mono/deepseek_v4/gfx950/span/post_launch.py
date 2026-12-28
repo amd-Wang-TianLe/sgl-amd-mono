@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t2 (batch 2, 14 rows): the back half of a layer in ONE launch (post@2), post.
+"""Two requests a step (14 rows): the back half of a layer in ONE launch (post@2), written by hand.
 
     woa     256 tasks          wo_a of the attention's MXFP8 output -> o (scratch, CM_DEV)
     wob     224 + 14 tasks     slices: wait woa (all) -> wo_b + the attention's TP8 sum (the sentinel protocol) +
                                boundary B's slice stage; rows: boundary B's row stage -> B.residual / B.x / B.post /
                                B.comb (CM_DEV stores: B.x is read below)   [resident: red2 waits on every slice]
-    ffn     256 tasks (u = bid) t2/post_ffn.py's FFN half: CTAs 0 .. 167 the gate GEMV (their first poll of B.x's marks
+    ffn     256 tasks (u = bid) post_ffn_wide.py's FFN half: CTAs 0 .. 167 the gate GEMV (their first poll of B.x's marks
                                goes out before the gate rows; x with CM_DEV loads), 168 .. 181 the top-k / hash; every
                                CTA: the route table into LDS, its own wait on B.x's marks (first poll issued before the
                                table's poll), the experts (x with CM_DEV loads), the two-shot TP8 sum -> out
@@ -16,9 +16,9 @@ guard (the peer buffer: the boundary's region of the attention sum, then the all
 parity half, flags at 2 half); the epoch read once a CTA; a done mark per woa / wob task (vmcnt(0), CTA
 barrier, thread 0 stores the tag with CM_DEV); a wait = every wave polls the marks (CM_DEV, guarded _spin), then a CTA
 barrier; a CTA barrier before each segment (one LDS union); the arrival count moves the epoch on. The groups' bodies are
-the stage launch's (woa, tail: ``post_attention`` = a cut-down copy of t1/post_attention.py) and t2/post_ffn.py's (router, experts, sum).
+the stage launch's (woa, tail: ``post_attention.py``, as in the assembled post) and ``post_ffn_wide.py``'s (router, experts, sum).
 
-Not imported from t1 (code isolation).
+Up to ``widths.NARROW_MAX`` rows the post launch is assembled from groups instead (``post_groups.py``).
 """
 
 import flydsl.compiler as flyc
@@ -37,10 +37,10 @@ from ..stages import mhc_boundary_kernel as KM
 from ..stages import rank_epoch as XE
 from ..stages import route as R
 from ..stages.compat import traced
-from . import experts as F
+from . import experts_wide as F
 from . import fault as FI
 from . import post_attention as PB
-from . import post_ffn as F1
+from . import post_ffn_wide as F1
 
 SOURCES = kernel_sources(__name__)
 
@@ -90,7 +90,7 @@ def plan():
     }
 
 
-# ---------------------------------------------------------------- runtime pieces (as t1/post_groups.py, every wave polls)
+# ---------------------------------------------------------------- runtime pieces (as post_groups.py's, every wave polls)
 @traced
 def mark(c, M, u):
     wait_vmem()
@@ -139,7 +139,7 @@ def wait_done(c, M, lo, n, first):
 # ---------------------------------------------------------------- the launch
 def kernel_name(hash_route: bool, bias_bf16: bool) -> str:
     """The launch's kernel, by name: one a (routing, gate-bias dtype) variant; a fault-injection build's own."""
-    return f"dsv4_t2_post2_s{S}_h{int(hash_route)}_b{int(bias_bf16)}{FI.tag()}"
+    return f"dsv4_span_post2_s{S}_h{int(hash_route)}_b{int(bias_bf16)}{FI.tag()}"
 
 
 def build_post2(hash_route: bool, bias_bf16: bool, tp: int = 8, name=None):
@@ -169,7 +169,7 @@ def build_post2(hash_route: bool, bias_bf16: bool, tp: int = 8, name=None):
     )
     scale = F1.SCALE if hash_route else None
     keyed = (
-        "t2_post",
+        "span_post2",
         hash_route,
         bias_bf16,
         tp,
@@ -311,7 +311,7 @@ def build_post2(hash_route: bool, bias_bf16: bool, tp: int = 8, name=None):
                 ),
                 (sym, peers, rank, tp, half),
             )
-            # ---- the FFN half (t2/post_ffn.py's flow; every CTA, task bid)
+            # ---- the FFN half (post_ffn_wide.py's flow; every CTA, task bid)
             FI.at("route")
             gpu.barrier()
             fbase = scratch + fx.Int64(sc["ffn"])
@@ -341,7 +341,7 @@ def build_post2(hash_route: bool, bias_bf16: bool, tp: int = 8, name=None):
             # the router's LDS (``red``: the GEMV's wave tiles, ``sel``: the top-k's scores) overlays the expert
             # stage's Int32 words: as Int32 pointers ``stage_logits`` summed the 8 waves' f32 partial logits with
             # v_add_u32 (bit patterns as integers) and ``stage_topk8`` compared scores as integers -> wrong logits,
-            # wrong picks (0 / 14 rows = stock on real rows-14 cases), wrong hash weights. t1 gives them f32 fields.
+            # wrong picks (0 / 14 rows = stock on real rows-14 cases), wrong hash weights. post_groups.py gives them f32 fields.
             route_part2(
                 c, rcx, fx.recast_iter(fx.Float32, base + (lay["stage"] + rred_words))
             )
@@ -411,7 +411,7 @@ def build_post2(hash_route: bool, bias_bf16: bool, tp: int = 8, name=None):
             )
             if u < PB.TAIL_SLICES:
                 # o: every wo_a unit. The first poll of their marks, then the slice's wo_b rows (nothing of this
-                # launch's), then the wait, then o and the boundary's inputs (as t1's post_groups.wob_gbody)
+                # launch's), then the wait, then o and the boundary's inputs (as post_groups.wob_gbody)
                 first = wait_issue(c, M["woa"], 0, N["woa"])
                 wts = PB.slice_wob_weights(kc, u)
                 FI.at("wob", "wait o")
@@ -424,7 +424,7 @@ def build_post2(hash_route: bool, bias_bf16: bool, tp: int = 8, name=None):
 
     @traced
     def route_part2(c, rcx, sel):
-        """post_ffn.route_part with B.x's wait: a GEMV CTA issues its first poll of wob's row marks, then its gate rows,
+        """draft_ffn.route_part with B.x's wait: a GEMV CTA issues its first poll of wob's row marks, then its gate rows,
         then waits (x, CM_DEV loads, after); the top-k / hash CTAs read no x."""
         bid = c["bid"]
         if bid < F1.GEMV:

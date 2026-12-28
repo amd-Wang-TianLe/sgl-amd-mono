@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1): the attention half layer's back end as groups of a layer launch.
+"""The attention half layer's back end as groups of a layer launch (``S`` rows, a build parameter).
 
 Two groups, each the body of a stage launch taken out of its launch (prologue: guard, epoch; epilogue: the
 epoch's move) so that a layer launch can run it as one of its stages:

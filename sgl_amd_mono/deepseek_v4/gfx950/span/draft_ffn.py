@@ -1,21 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4-Pro's DSpark draft FFN at batch 2 (t2): two requests x 6 rows = 12, the router, the experts and the
-TP8 sum in ONE launch. It is ``t2/post_ffn.py`` (the target's batch-2 FFN half, built for
-14 rows) with the row count a build parameter; the rest is post_ffn's, unchanged:
+"""DeepSeek-V4-Pro's DSpark draft FFN in ONE launch: the router, the experts and the TP8 sum for the ``S`` draft
+rows of a step. The draft's stages run it from two requests a step (2 x 6 rows = 12; ``draft_stage.py``). It is
+``post_ffn_wide.py`` (the target's FFN half of two requests, built for 14 rows) with the row count a build
+parameter; the rest is post_ffn_wide's, unchanged:
 
 1. router (``stages/route.py``): CTAs 0 .. 167 the gate GEMV tasks -> partial logits (tagged mailbox); CTAs
    168 .. 168 + S - 1 the top-k of row bid - 168 -> the route table (tagged mailbox, 4 copies), ``ids_out`` / ``w_out``.
 2. every CTA reads the route table into LDS.
-3. experts (``t2/experts.py``, imported: its default options as post_ffn resolves them for S rows).
+3. experts (``experts_wide.py``, imported: its default options as post_ffn_wide resolves them, for S rows).
 4. the TP8 sum (the two-shot sentinel protocol, ``stages/allreduce.py``) of block ``bid`` -> ``out``.
 
 Every wait is ``common.sync._spin`` under one guard (with the peers' flags); the epoch is read once a CTA
 and moved on by the arrival count (nobody waits on it). What stock runs instead (the draft stage's ``_run_ffn`` at
 12 rows): the gate GEMM, top-k gating, the shared pick, the expert sort, fused_moe's two stages, the all-reduce --
-about 7 launches. Numerics as post_ffn's (not bitwise: post's gate at 14 rows, rel 0.0043 against stock's own
+about 7 launches. Numerics as post_ffn_wide's (not bitwise: its gate at 14 rows, rel 0.0043 against stock's own
 0.0034); the draft stage's first-step check gates the hidden states. ``DraftFfn``: the launch's runtime for the
-draft's three stages (one family: the epoch, the scratch, the peer buffer, as ``t2/layer_host.py`` makes
-post_ffn's) and each stage's tensors (SGLang's, in place).
+draft's three stages (one family: the epoch, the scratch, the peer buffer, as ``post_host.py`` makes
+post_ffn_wide's) and each stage's tensors (SGLang's, in place).
 """
 
 import flydsl.compiler as flyc
@@ -32,12 +33,11 @@ from ..stages import allreduce as A
 from ..stages import rank_epoch as XE
 from ..stages import route as R
 from ..stages.compat import traced
-from . import experts as F
+from . import experts_wide as F
 from . import fault as FI
 
 SOURCES = kernel_sources(__name__)
 
-ROWS = 12  # the draft at batch 2: two requests x 6 rows
 BLOCKS = F.BLOCKS
 THREADS = F.THREADS
 GEMV = R.LOGIT_TASKS  # 168
@@ -55,7 +55,7 @@ def _cdiv(a, b):
 
 
 def options(S):
-    """The experts' build context at ``S`` rows (``post_ffn.options`` at 14): the rows and the picks."""
+    """The experts' build context at ``S`` rows (``post_ffn_wide.options`` at 14): the rows and the picks."""
     assert S <= 14, "the experts' code is written for at most 14 rows"
     return {"S": S, "P": S * F.PICKS}
 
@@ -95,7 +95,7 @@ def sum_tail(c, ow, out, scale):
     """Block ``bid`` (< 224) of this rank's partial (LDS ``ow`` [t][16 words]) through the two-shot sum -> ``out``
     (threads 0 .. 4 S - 1: row tid // 4, oct tid % 4). ``scale`` (a hash layer): this rank's bf16 partial times it,
     rounded to bf16 again, before the sum (stock: the experts' bf16 output ``*= routed_scaling_factor`` on each
-    rank, then the all-reduce; t1's ``down_out`` does the same)."""
+    rank, then the all-reduce; ``experts.down_out`` does the same at one request)."""
     tid, rank, bid, S = c["tid"], c["rank"], c["bid"], c["S"]
     if bid < DOWN_CTAS:
         if tid < 4 * S:
@@ -148,7 +148,7 @@ def arrive(tid, epoch, ep):
 
 def kernel_name(S: int, hash_route: bool, bias_bf16: bool) -> str:
     """The launch's kernel, by name: one a (rows, routing, gate-bias dtype); a fault-injection build's own."""
-    return f"dsv4_t2_dffn_s{S}_h{int(hash_route)}_b{int(bias_bf16)}{FI.tag()}"
+    return f"dsv4_span_dffn_s{S}_h{int(hash_route)}_b{int(bias_bf16)}{FI.tag()}"
 
 
 def build_dffn(S: int, hash_route: bool, bias_bf16: bool, tp: int = 8):
@@ -174,7 +174,7 @@ def build_dffn(S: int, hash_route: bool, bias_bf16: bool, tp: int = 8):
     )
     scale = SCALE if hash_route else None
     keyed = (
-        "t2_draft_ffn",
+        "span_draft_ffn",
         S,
         hash_route,
         bias_bf16,
@@ -264,7 +264,8 @@ def build_dffn(S: int, hash_route: bool, bias_bf16: bool, tp: int = 8):
             # the router's LDS (``red``: the GEMV's wave tiles, ``sel``: the top-k's scores) overlays the expert
             # stage's Int32 words: as Int32 pointers ``stage_logits`` summed the 8 waves' f32 partial logits with
             # v_add_u32 (bit patterns as integers) and ``stage_topk8`` compared scores as integers -> wrong logits,
-            # wrong picks (0 / 14 rows = stock on real rows-14 cases), wrong hash weights. t1 gives them f32 fields.
+            # wrong picks (0 / 14 rows = stock on real rows-14 cases), wrong hash weights. post_groups.py gives them
+            # f32 fields.
             FI.at("route")
             route_part(
                 rcx, bid, fx.recast_iter(fx.Float32, base + (lay["stage"] + rred_words))
@@ -397,7 +398,7 @@ def stage_tensors(state: dict) -> dict:
 class DraftFfn:
     """The launch for the draft's stages at ``rows`` rows on one rank: one family runtime -- the epoch (rank 0's
     random even value broadcast, the guard's deadline armed), the scratch of the launch's layout, a SentinelPeers
-    armed SENT -- made as ``t2/layer_host._runtime`` makes the post family's (collective: every rank, one order), and
+    armed SENT -- made as ``post_host._runtime`` makes the post family's (collective: every rank, one order), and
     the stages' tensors (``stage_tensors``; check them before building this: a refusing rank must not leave the
     others in the peer buffer's exchange). The stages run one after another on one stream, so one runtime serves
     them all (the epoch moves on once a launch)."""
@@ -410,7 +411,7 @@ class DraftFfn:
         tp: int,
         group,
         deadline_s: float,
-        rows: int = ROWS,
+        rows: int,
         launch=None,
     ):
         import random

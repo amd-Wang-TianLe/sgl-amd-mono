@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1, 7 rows): one TP8 rank's MoE experts of a DeepSeek-V4-Pro layer.
+"""One request a step (7 rows): one TP8 rank's MoE experts of a DeepSeek-V4-Pro layer.
 
 A8W4 as SGLang's stock path runs it (aiter ``fused_moe``, per_1x32, gate / up
 interleaved): MXFP8 rows, MXFP4 weights, SwiGLU with limit 10, the intermediate
@@ -84,7 +84,7 @@ CM_W = CM_NT
 # ---------------------------------------------------------------- shapes
 HIDDEN = 7168
 INTER = 384  # a routed (and the fused shared) expert's intermediate on a TP8 rank
-# t1: one request's DSpark verify rows (7); a second instance of this module (``t1.experts_for``)
+# one request's DSpark verify rows (7); a second instance of this module (``experts_6rows.py``)
 # builds another row count (the draft's 6) with ``_ROWS`` set before it runs. Every kernel
 # key carries SOURCES, which carries the row count.
 ROWS = int(globals().get("_ROWS", 7))
@@ -2094,7 +2094,7 @@ UGD = 64  # ug-done marks: word UGD + bid of the object's flags buffer; words 0 
 # start (that region's last reader was the previous launch on this rank; the next writer into it is
 # the launch after this one), and the down + sum launch (``build_down2``) does the same, so the two
 # kinds of launch (and any row count) can share the peer buffer and the device epoch.
-AG_SMAX = 9  # the peer buffer is laid out for up to this many rows (t1's bound)
+AG_SMAX = 9  # the peer buffer is laid out for up to this many rows (one request a step)
 
 
 @traced

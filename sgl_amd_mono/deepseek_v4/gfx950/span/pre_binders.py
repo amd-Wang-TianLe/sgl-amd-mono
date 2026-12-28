@@ -15,6 +15,7 @@ first-step check (the layer keeps its own forward) instead of running.
 import torch
 
 from . import pre_boundary as PM
+from .widths import wide
 
 H = 7168
 HC = 4
@@ -57,7 +58,7 @@ class BndaBinder:
             "A.post": ("apost", (S, HC), torch.float32),
             "A.comb": ("acomb", (S, HC, HC), torch.float32),
         }
-        if getattr(key, "first", False):
+        if PM.first_layer(key, S):
             # layer 0's fp32 normed x, front A's FP8 operand source (pre_boundary.L0_X32; not a boundary tensor)
             out["A.x32"] = ("ax32", (S, H), torch.float32)
         return out
@@ -91,6 +92,12 @@ class BndaBinder:
             )
         )
         if r is None:
+            # no residual of a layer before: the model's first layer, of which no launch is built above
+            # ``NARROW_MAX`` rows
+            _need(
+                not wide(S),
+                "boundary A without the previous layer's residual (the model's first layer)",
+            )
             # layer 0: SGLang's boundary A is hc_pre alone on the residual stream (deepseek_v4_platform_stage.py, prev_residual
             # None -> residual = hidden_states [S, 4, H]). The fused kernel serves it unchanged with x = 0, post = 0,
             # comb = I: R'[i] = fma-chain(x post[i], R[j] comb[j][i]) = R[i] exactly (1 x a bf16 value plus zero terms; a
@@ -402,7 +409,7 @@ _REGISTERED = False
 
 def register_binders():
     """Register every pre group's binder with the glue's span host (idempotent; a tree without the span host:
-    nothing to do)."""
+    nothing to do). One binder a group serves every row count: it is handed the key at each call."""
     global _REGISTERED
     if _REGISTERED:
         return

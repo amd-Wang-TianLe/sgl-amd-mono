@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The experts of the two-request template: the FFN of 14 rows (``t2/post_ffn.py``: the router, these
-experts and the TP8 sum in one launch) and the draft's at 12 rows (``t2/draft_ffn.py``).
+"""The experts of two requests a step: the FFN of 14 rows (``post_ffn_wide.py``: the router, these
+experts and the TP8 sum in one launch) and the draft's at 12 rows (``draft_ffn.py``).
 
 - the picks come from LDS (``ids`` / ``wts`` filled from the router's table before ``build_route``) and
   the launch tag from the launch's epoch (``c["tag0"]``);
@@ -31,7 +31,7 @@ One launch, 256 CTAs x 512 threads (one a CU):
    speculatively, the w2 operands one expert ahead; each pick's rows land in
    LDS and every row's 7 picks are combined in top-k order into ``out``.
 
-A build chooses the rows ``S`` and the picks ``P`` (``post_ffn.options``,
+A build chooses the rows ``S`` and the picks ``P`` (``post_ffn_wide.options``,
 ``draft_ffn.options``); nothing else of the experts varies.
 """
 

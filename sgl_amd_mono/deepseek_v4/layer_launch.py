@@ -14,7 +14,7 @@ here (a prefill, a step of three or more requests, the draft model's steps) neve
 enters this forward, so it runs SGLang's modules as they are. A CUDA graph records the
 launches the switched layers make: a replay runs no Python at all.
 
-A served layer runs as two spans of the template's segment table
+A served layer runs as two spans of the span template's segment table
 (``gfx950/span/span_plan.py``: boundary A 10, front 20-35, indexer 40, sparse attention
 50, wo_a 60, wo_b + sum + boundary B 70, router 80, up / gate 90, down + sum 100),
 each span one launch, with SGLang's indexer and sparse attention between them::
@@ -30,12 +30,13 @@ what it was handed (``Step.next_pre``). Where it does not, the post launch is th
 plain one and the next layer runs its own pre. The model's last layer makes the
 plain post launch.
 
-That is a step of one request, the template ``gfx950/span/``. A step of two requests
-runs the template ``gfx950/t2/`` (``TEMPLATE_OF``): the same two spans a layer, with
+That is a step of one request. A step of two requests (``BATCHES``) runs the same
+template, ``gfx950/span/``, built for its 14 rows: the same two spans a layer, with
 no launch of the model's first layer, which runs SGLang's own layer forward inside
-the routed step, and no post launch that runs the next layer's pre
-(``NO_FIRST_LAYER``, ``NO_NEXT_PRE``). The checks and the fall-backs described below
-are the same code, a (layer, request count) at a time.
+the routed step, and no post launch that runs the next layer's pre (the template's
+host says what a row count builds: ``builds_first_layer``, ``builds_next_pre``). The
+checks and the fall-backs described below are the same code, a (layer, request
+count) at a time.
 
 The forward's signature and return are ``NonCudaDecoderMixin.forward``'s
 (``deepseek_v4_platform_stage.py``): the layer's FFN output before its hc_post, with
@@ -71,19 +72,19 @@ A post launch that runs the next layer's pre carries its own check that every ra
 launched the same kernel of the family (the template's ``variant`` group, built into
 every such launch: test_deepseek_v4_cross_layer_stack.py holds the template to it).
 
-The span kernels come from the step's template (``gfx950/span/layer_host.py``: one
-request a step; ``gfx950/t2/layer_host.py``: two): ``build(SpanKey) -> host``. The
-host protocol::
+The span kernels come from the template's host module (``HOST_MODULE``,
+``gfx950/span/layer_host.py``), at the step's row count: ``build(SpanKey) -> host``.
+The host protocol::
 
     handle = host.prepare(state, meta)           # once a layer: layer_state(layer)
     host.attach(tp_rank=, tp_size=, group=, device=, deadline_s=)   # optional
     outs = host.run(name, handle, ins, pools)    # a step; capturable; allocates nothing
 
-with ``ins`` / ``outs`` named as ``SPAN_IO`` below. A template that does not build a
-span raises NotImplementedError and the layers keep SGLang's forward (logged). The
-kernels read SGLang's weights in place: a launch's ``prepare`` gets the layer's
-parameters and buffers by their names in SGLang's module (``layer_state.py``), and
-the copies it keeps are logged at startup.
+with ``ins`` / ``outs`` named as ``SPAN_IO`` below. For a span the template does not
+build, ``build`` raises NotImplementedError and the layers keep SGLang's forward
+(logged). The kernels read SGLang's weights in place: a launch's ``prepare`` gets the
+layer's parameters and buffers by their names in SGLang's module (``layer_state.py``),
+and the copies it keeps are logged at startup.
 """
 
 from __future__ import annotations
@@ -109,7 +110,7 @@ CHECK_ENV = "SGLANG_AMD_MONO_CHECK"
 # A cross-layer launch (a post launch that runs the next layer's pre) carries its own
 # check that every rank launched the same kernel of the family: the one check that
 # sees, on the device, a rank that replays another graph than the rest (the glue's
-# host-side checks see what a capture and an eager step launch). The t1 template
+# host-side checks see what a capture and an eager step launch). The template
 # builds it into every such launch (its ``cross_layer_groups.VARIANT`` group)
 # The spans a served layer runs in, in the layer's order: closed intervals on the
 # template's segment table (gfx950/span/span_plan.py SEG)
@@ -198,15 +199,14 @@ CHECK_BOUNDS = {"cos": 0.999, "rel": 0.05, "abs_post_comb": 2e-2}
 # the rows within the bounds above.
 ROUTED_ROW_COS = 0.9
 ROUTED_ROWS_STRICT = 0.5
-TEMPLATE_OF = {1: "span", 2: "t2"}  # requests a step -> the span template
-# What a template does not build by design, as its layer_host says too (``FIRST_LAYER
-# = False``, no ``NEXT_PRE``; a unit test holds this table to the modules): the build
-# does not ask for it, and says so
-NO_FIRST_LAYER = (
-    "t2",
-)  # no launch of the model's first layer (boundary A: hc_pre alone)
-NO_NEXT_PRE = ("t2",)  # no post launch that runs the next layer's pre
-HOST_MODULE = "sgl_amd_mono.deepseek_v4.gfx950.{template}.layer_host"
+# The requests a step the span launches are built for, at ``TOKENS`` rows a request
+BATCHES = (1, 2)
+# The span template's host module: ``build(SpanKey) -> host`` at the key's row count.
+# What a row count does not build by design it says ahead of any build
+# (``builds_first_layer(rows)``: a launch of the model's first layer, whose boundary A
+# is hc_pre alone; ``builds_next_pre(rows)``: a post launch that runs the next layer's
+# pre): the build does not ask for it, and says so
+HOST_MODULE = "sgl_amd_mono.deepseek_v4.gfx950.span.layer_host"
 # The repository's timeline hook (set to 1): the spans are built with their timeline (the
 # assembler's: stamps into a ring of the last 64 launches of each family), which
 # ``span_host.dump_timelines`` writes out
@@ -2581,23 +2581,33 @@ def keep_copies(copies: dict, layer_id: int, state: dict, handles, seen: set) ->
 # -- the build ----------------------------------------------------------------------
 
 
-def _template(batch: int):
-    """The host module of the template of ``batch`` requests a step."""
+def _host_module():
+    """The span template's host module (``HOST_MODULE``). Importing it imports no
+    kernel: its builds do."""
     import importlib
 
-    return importlib.import_module(HOST_MODULE.format(template=TEMPLATE_OF[batch]))
+    return importlib.import_module(HOST_MODULE)
+
+
+def _builds(module, what: str, rows: int, default: bool) -> bool:
+    """Whether the host ``module`` builds ``what`` at ``rows`` (its ``builds_<what>``);
+    ``default`` for a module that does not say."""
+    says = getattr(module, f"builds_{what}", None)
+    return default if says is None else bool(says(rows))
 
 
 def host_build(key: SpanKey):
-    """The span host of ``key`` from its batch's template; NotImplementedError where
-    the template does not build it."""
-    module = _template(key.batch)
+    """The span host of ``key`` from the template's host module; NotImplementedError
+    where it does not build it."""
+    module = _host_module()
     name = module.__name__
-    if getattr(key, "next_pre", False) and not getattr(module, "NEXT_PRE", False):
-        # a template says so where its build takes such a key (a build that does not
-        # know the field would hand back its plain post)
+    if getattr(key, "next_pre", False) and not _builds(
+        module, "next_pre", key.rows, False
+    ):
+        # the host says so where its build takes such a key at that row count (a build
+        # that does not know the field would hand back its plain post)
         raise NotImplementedError(
-            f"no post launch with the next layer's pre in the template ({name})"
+            f"no post launch with the next layer's pre at {key.rows} rows ({name})"
         )
     return module.build(key)
 
@@ -2838,7 +2848,7 @@ def build(model, hf_config, ctx) -> Built:
     decoder = model.model.layers
     layers = range(hf_config.num_hidden_layers)
     batches = sorted(
-        {w // TOKENS for w in ctx.widths if w % TOKENS == 0} & set(TEMPLATE_OF)
+        {w // TOKENS for w in ctx.widths if w % TOKENS == 0} & set(BATCHES)
     )
     calls = layer_state.sglang_calls()
     mode = check_mode()
@@ -2869,11 +2879,14 @@ def build(model, hf_config, ctx) -> Built:
             timeline=timeline,
         )
 
-    # what a batch's template does not build by design is not asked for: the model's
-    # first layer keeps SGLang's own forward at that batch, and each layer makes its
-    # plain post launch (the build says so, at INFO: nothing failed)
-    no_first = [b for b in batches if TEMPLATE_OF[b] in NO_FIRST_LAYER]
-    with_pairs = [b for b in batches if TEMPLATE_OF[b] not in NO_NEXT_PRE]
+    # what the template does not build by design at a batch's rows is not asked for:
+    # the model's first layer keeps SGLang's own forward at that batch, and each layer
+    # makes its plain post launch (the build says so, at INFO: nothing failed)
+    host = _host_module()
+    no_first = [
+        b for b in batches if not _builds(host, "first_layer", b * TOKENS, True)
+    ]
+    with_pairs = [b for b in batches if _builds(host, "next_pre", b * TOKENS, False)]
     # the keys every rank builds, in one order (a host's attach may be collective)
     keys = []
     for i in layers:

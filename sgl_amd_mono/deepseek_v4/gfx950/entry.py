@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """The one entry of DeepSeek-V4-Pro's layer kernels.
 
-``build_layer(key)`` builds the launches of one decoder layer for a step shape.
-Every field of ``LayerKey`` is a compile-time constant of the build; ``batch``
-(the requests a step decodes) selects the template:
+``build_layer(key)`` builds the stage launches of one decoder layer for a step shape,
+from the span template (``span/``). Every field of ``LayerKey`` is a compile-time
+constant of the build; ``batch`` (the requests a step decodes) x ``tokens`` is its
+row count.
 
-- ``t1`` (batch 1): one request, ``tokens`` rows (7 under DSpark). Tuned for
-  latency: the rows share one request's context and ride one MFMA pass.
-
-This entry builds a layer's stage launches, which exist for one request a step
-(``BATCHES``). A step of two requests has a template of its own, ``t2/``, built for
-the span launches alone (``layer_launch.host_build``). A template is a directory of
-its own; templates share the stage helpers under ``stages/`` and nothing else: each
-owns its task split, LDS layout and stage order.
+The stage launches exist for one request a step (``BATCHES``): ``tokens`` rows (7
+under DSpark), tuned for latency: the rows share one request's context and ride one
+MFMA pass. A verify step's span launches, of one request or of two, are built from
+the same template for the step's row count (``layer_launch.host_build``,
+``span/layer_host.py``); the template's modules build on the stage helpers under
+``stages/``.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ STAGES = (
 class LayerKey:
     """A layer build's compile-time constants."""
 
-    batch: int  # requests a step: selects the template
+    batch: int  # requests a step
     tokens: int = TOKENS  # rows a request
     tp: int = TP
     hash_route: bool = False  # layers 0-2 route by the token id
@@ -62,14 +61,9 @@ class LayerKey:
         return self.batch * self.tokens
 
 
-def template_of(batch: int) -> str:
-    """The template a step of ``batch`` requests runs."""
-    return {1: "span"}[batch]
-
-
 def build_layer(key: LayerKey | dict):
-    """The layer's launches for ``key``, from the template its batch selects."""
+    """The layer's stage launches for ``key``, from the span template."""
     if isinstance(key, dict):
         key = LayerKey(**key)
-    template = importlib.import_module(f"{__package__}.{template_of(key.batch)}")
+    template = importlib.import_module(f"{__package__}.span")
     return template.build(key)
