@@ -392,7 +392,7 @@ draft keeps the draft on its own forward, and the line above names the tensor.
 
 So the span launches can stand beside a draft on its own forward: on a server without decode graphs (by design; the
 check hook's server is one), and where the draft alone is not what its kernels were built on (not measured). The
-reverse cannot: a target on the one-launch layer never stands beside the draft's kernels. A draft step of two or
+reverse cannot: a target on the one-launch layer never stands beside the draft's kernels. A draft step of three or
 more requests runs the draft's own forward and SGLang's sampler.
 
 `verify_meta/` writes the in-graph attention metadata of a verify step and of a draft step, of one request or of
