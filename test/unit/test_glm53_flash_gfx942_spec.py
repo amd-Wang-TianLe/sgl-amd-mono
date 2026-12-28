@@ -77,6 +77,8 @@ def _cfg942(**kw):
             # SGLang's defaults: each expert in the slot of its own number
             "init_expert_location": "trivial",
             "ep_num_redundant_experts": 0,
+            # and the EP ranks of the start for as long as the server runs
+            "elastic_ep_backend": None,
             **kw,
         }
     )
@@ -168,12 +170,14 @@ def test_what_the_gfx942_launches_serve():
     assert not A.WIDE and A.NO_WIDE == REPLAYSSM_SPEC
     assert A.CHECK_VERIFY
     # no MLA cache type among the server args the launches are held to; the experts
-    # are held to the slots of their own numbers, with no redundant ones
+    # are held to the slots of their own numbers, with no redundant ones, and the EP
+    # ranks to those the server starts with (no elastic EP)
     assert A.NARROW_ARGS == {
         "enable_linear_replayssm": (False,),
         "enable_hisparse": (False,),
         "init_expert_location": ("trivial",),
         "ep_num_redundant_experts": (0,),
+        "elastic_ep_backend": (None,),
     }
 
 
@@ -259,13 +263,14 @@ def test_the_spec_states_what_the_gfx942_launches_are_built_for(flash):
     }
     # no --kv-cache-dtype is required: SGLang's own layers read and write its caches.
     # The other two arguments the narrow launches refuse stay refused, and so is
-    # another placement of the experts than SGLang's default
+    # another placement of the experts than SGLang's default, and so is elastic EP
     assert "kv_cache_dtype" not in flash.SPEC.requires.server_args
     assert set(flash._NARROW_ARGS) == {
         "enable_linear_replayssm",
         "enable_hisparse",
         "init_expert_location",
         "ep_num_redundant_experts",
+        "elastic_ep_backend",
     }
     # a step runs at its own rows: no pad rows
     assert [flash._width(r) for r in flash.ROWS] == [6, 12]
@@ -334,8 +339,14 @@ def test_the_spec_refuses_the_other_args_the_narrow_launches_do_not_serve(
             8,
             "ep_num_redundant_experts 8 is not one of [0]",
         ),
+        # a backend of elastic EP: SGLang can retire and join EP ranks while it serves
+        (
+            "elastic_ep_backend",
+            "mooncake",
+            "elastic_ep_backend 'mooncake' is not one of [None]",
+        ),
     ],
-    ids=["an expert location", "redundant experts"],
+    ids=["an expert location", "redundant experts", "elastic EP"],
 )
 def test_the_spec_refuses_another_placement_of_the_experts_before_the_weights_load(
     flash, monkeypatch, arg, value, want

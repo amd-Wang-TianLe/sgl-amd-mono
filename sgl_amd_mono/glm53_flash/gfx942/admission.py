@@ -43,6 +43,8 @@ SGLANG_READS = {
         # where SGLang places the experts (``NARROW_ARGS``, read by ``spec.py``)
         "init_expert_location",
         "ep_num_redundant_experts",
+        # whether SGLang changes the EP ranks while it serves (``NARROW_ARGS``)
+        "elastic_ep_backend",
     ),
     # the parallel context's fields (``experts_reason``)
     "srt/runtime_context.py": ('"tp_rank"', '"tp_size"'),
@@ -116,6 +118,9 @@ NARROW_ARGS = {
     # redundant experts are slots beyond the model's experts, which SGLang's top-k
     # renames its picks to as well; the launches are built for the model's alone
     "ep_num_redundant_experts": (0,),
+    # elastic EP can retire and join EP ranks while SGLang serves, and a retirement
+    # places the experts anew; the launches are built for the ranks of the start
+    "elastic_ep_backend": (None,),
 }
 # FP8 on gfx942: the type SGLang holds the weights in there, and the one the ISA's
 # FP8 instructions read and write. A byte stands for half its E4M3FN value, which
