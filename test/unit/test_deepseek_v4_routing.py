@@ -559,9 +559,10 @@ def test_a_verify_step_of_three_or_four_requests_is_never_built_or_routed(
 ):
     """Two requests a step is the widest verify step the launches take. On the one
     server a rank's load is handed the widths of one and of two requests alone: 21
-    and 28 rows -- three and four requests -- are in no list, no template stands
+    and 28 rows -- three and four requests -- are in no list, no launch is built
     for them, and SGLang's dispatch leaves such a step on the model's own forward."""
     from sgl_amd_mono.deepseek_v4 import draft, draft_sampler
+    from sgl_amd_mono.deepseek_v4.gfx950.span import widths
 
     (case,) = SPANS
     server(case)
@@ -572,8 +573,11 @@ def test_a_verify_step_of_three_or_four_requests_is_never_built_or_routed(
     assert len(spans) == 1  # one build, handed those two widths
     assert not {21, 28} & set(dsv4.SPEC.widths("gfx950"))
     assert ll.STEP_WIDTHS == (7, 14) and draft.STEP_WIDTHS == (6, 12)
+    # the request counts are the template's, said once: what the glue's modules build
+    # for is what it says
+    assert widths.BATCHES == (1, 2)
     for module in (ll, draft, draft_sampler):
-        assert sorted(module.TEMPLATE_OF) == [1, 2]
+        assert module.BATCHES == widths.BATCHES
     for requests in (3, 4):
         assert _step(model, requests, 7) == "sglang's forward"
 
@@ -1123,7 +1127,7 @@ def test_any_other_servers_draft_runs_its_own_forward(server, monkeypatch, case)
         return  # no spec for the draft: its forward is not touched
     from sgl_amd_mono.deepseek_v4 import draft as ds
 
-    def no_host(batch):
+    def no_host():
         raise AssertionError("a draft host was asked for")
 
     monkeypatch.setattr(ds, "_host_module", no_host)
@@ -1155,7 +1159,7 @@ def test_the_one_servers_draft_builds_its_kernels(server, monkeypatch, meta, cas
 
     asked = []
     host = NS(build=lambda model, hf_config, ctx, batch: asked.append(batch) or "host")
-    monkeypatch.setattr(ds, "_host_module", lambda batch: host)
+    monkeypatch.setattr(ds, "_host_module", lambda: host)
     # SGLang builds the target, then its draft: the target took the span launches
     monkeypatch.setattr(ll, "build", lambda *a: "the span launches")
     dsv4._build(
@@ -1190,7 +1194,7 @@ def test_a_ranks_load_of_the_draft_routes_the_steps_it_routed(
     _spans_built(monkeypatch)
     asked = []
     host = NS(build=lambda model, hf_config, ctx, batch: asked.append(batch) or "host")
-    monkeypatch.setattr(dr, "_host_module", lambda batch: host)
+    monkeypatch.setattr(dr, "_host_module", lambda: host)
     _sglang_load(monkeypatch, _model(case))  # the target, as SGLang loads it first
     model, config = _draft(case), NS(**{**vars(PRO), **DRAFT})
     ctx, routed = _sglang_load(monkeypatch, model, hf_config=config)
@@ -1198,8 +1202,8 @@ def test_a_ranks_load_of_the_draft_routes_the_steps_it_routed(
     two = case in SPANS and TWO
     assert routed == (((1, rows), (2, rows)) if two else ((1, rows),))
     assert ctx.widths == tuple(requests * rows for requests, rows in routed)
-    # a host a routed batch: one request's block, and on a tree with the template of
-    # two requests, two requests' blocks
+    # a host a routed batch: one request's block, and on a tree with the verify step
+    # of two requests, two requests' blocks
     assert asked == ([1, 2] if two else [1] if case in SPANS else [])
     assert meta.drafts == ([True] if case in SPANS else [])
     # the launcher's widths are not this rank's
@@ -1222,7 +1226,7 @@ def _both(server, monkeypatch, case, target=None, draft=None, draft_first=False)
     spans, asked = [], []
     monkeypatch.setattr(ll, "build", lambda *a: spans.append(a) or "span launches")
     host = NS(build=lambda model, hf_config, ctx, batch: asked.append(batch) or "h")
-    monkeypatch.setattr(ds, "_host_module", lambda batch: host)
+    monkeypatch.setattr(ds, "_host_module", lambda: host)
     sys.modules[META].drafts.clear()
     models = {"target": _model(case), "draft": _draft(case)}
     if target is not None:

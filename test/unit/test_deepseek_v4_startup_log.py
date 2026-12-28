@@ -188,7 +188,7 @@ def test_a_graph_of_one_request_that_holds_sglangs_metadata_build_fails(model, i
             "SGLang at every served batch size)",
             "SGLang's Markov block runs at every batch size (the launch disagrees",
         ),
-        # one template's batches: batch one is the covered width
+        # one batch's line: batch one is the covered width
         (
             "DSpark draft: SGLang's Markov block runs at batches [1] (1 rows: 3 step "
             "logits differ from SGLang's)",

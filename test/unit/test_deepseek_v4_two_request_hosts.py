@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""What the hosts of two requests a step refuse (``gfx950/t2/``), on CPU.
+"""What the hosts of two requests a step refuse (``gfx950/span/``, the launches written by
+hand for 14 rows and for the draft's 12), on CPU.
 
-``layer_host.PostHost`` keeps the glue's host protocol as ``span_host.SpanHost`` does:
+``post_host.PostHost`` keeps the glue's host protocol as ``span_host.SpanHost`` does:
 one runtime a device and one compile a kernel however many layers' hosts ask, no run
 before the attach, and none once a failed check turned the family off; it takes a layer's
 tensors and a step's inputs only in the types and shapes its launch reads. The draft's FFN
@@ -23,7 +24,9 @@ import torch
 from sgl_amd_mono.deepseek_v4 import span_host
 
 BASE = CT.BASE
-T2 = f"{BASE}.gfx950.t2"
+SPAN = f"{BASE}.gfx950.span"
+DRAFT_ROWS = 12  # the draft's rows of two requests a step: the FFN launch's
+POST_SPAN = (60, 109)  # the ``post`` span of the segment table, as a key carries it
 BF16, F32 = torch.bfloat16, torch.float32
 ATTACH = dict(tp_rank=3, tp_size=8, group="the group", device="cuda:3", deadline_s=20.0)
 
@@ -37,7 +40,7 @@ def _ints(n=8):
 # ---------------------------------------------------------------------------------
 @pytest.fixture
 def post(monkeypatch):
-    """``t2/layer_host.py`` with its launch's builder stood in for: two hosts of the
+    """``span/post_host.py`` with its launch's builder stood in for: two hosts of the
     gate-routed layers' kernel, a prepared handle and a step's inputs; and what was
     built (the builder's arguments), compiled and launched."""
     from sgl_amd_mono.common import precompile
@@ -52,24 +55,23 @@ def post(monkeypatch):
 
         return launcher, "the kernel"
 
-    lh = CT._load(
+    ph = CT._load(
         monkeypatch,
-        "gfx950/t2/layer_host.py",
-        f"{T2}.layer_host",
+        "gfx950/span/post_host.py",
+        f"{SPAN}.post_host",
         {
-            f"{T2}.binders": dict(BINDERS={}),
-            f"{T2}.fault": dict(sites=lambda name: sites.setdefault(name, {})),
-            f"{T2}.post_launch": dict(
-                build_post2=build_post2, kernel_name=lambda *a: "dsv4_t2_post"
+            f"{SPAN}.fault": dict(sites=lambda name: sites.setdefault(name, {})),
+            f"{SPAN}.post_launch": dict(
+                build_post2=build_post2, kernel_name=lambda *a: "dsv4_span_post2"
             ),
         },
     )
     # the launcher as it was built (its compiled dispatch: test_deepseek_v4_compiled.py)
-    monkeypatch.setattr(lh, "compiled", NS(Launch=lambda launcher: launcher))
+    monkeypatch.setattr(ph, "compiled", NS(Launch=lambda launcher: launcher))
     monkeypatch.setattr(precompile, "compile_only", compiled.append)
     monkeypatch.setattr(span_host, "BAD", {})
-    key = NS(hash_route=False, span=("post",), batch=2, tp=8)
-    hosts = lh.PostHost(key), lh.PostHost(key)
+    key = NS(hash_route=False, span=POST_SPAN, batch=2, tp=8)
+    hosts = ph.PostHost(key), ph.PostHost(key)
     names = (
         "woa woa_s wob wob_s hc_fn hc_scale hc_base norm_w B.residual B.x B.post "
         "B.comb gate_w bias route.ids route.weights w13 w13s w2 w2s ffn_out"
@@ -79,7 +81,7 @@ def post(monkeypatch):
         outs={"ffn_out": torch.zeros(1)},
         held=[],
     )
-    R, HC, H = lh.ROWS, lh.HC, lh.H
+    R, HC, H = ph.ROWS, ph.HC, ph.H
     ins = {
         "in.input_ids": torch.zeros(R, dtype=torch.int64),
         "xq": torch.zeros(R * 2 * 4096, dtype=torch.uint8),
@@ -89,7 +91,7 @@ def post(monkeypatch):
         "A.comb": torch.zeros(R, HC, HC, dtype=F32),
     }
     return NS(
-        lh=lh,
+        ph=ph,
         hosts=hosts,
         run=lambda host: host.run("post", handle, ins, {}),
         handle=handle,
@@ -105,17 +107,17 @@ def post(monkeypatch):
 def test_the_post_hosts_of_a_family_share_one_runtime_and_a_kernel_one_compile(
     monkeypatch, post
 ):
-    lh, (a, b) = post.lh, post.hosts
+    ph, (a, b) = post.ph, post.hosts
     assert a.launch is b.launch and post.built == [(False, True, 8)]
     # the guard sites a fault-injection build records, by the kernel's name
-    assert a.built.sites is post.sites["dsv4_t2_post"] is b.built.sites
+    assert a.built.sites is post.sites["dsv4_span_post2"] is b.built.sites
     made = []
 
     def runtime(device, rank, tp, group, deadline_s):
         made.append((device, rank, tp, group, deadline_s))
         return NS(epoch=_ints())
 
-    monkeypatch.setattr(lh, "_runtime", runtime)
+    monkeypatch.setattr(ph, "_runtime", runtime)
     for host in (a, b, a):
         host.attach(**ATTACH)
         host.compile()
@@ -125,15 +127,15 @@ def test_the_post_hosts_of_a_family_share_one_runtime_and_a_kernel_one_compile(
     assert post.compiled == [a.launch]
     # the layers routed by the token id have a kernel of their own: built and compiled
     # once more, on the family's runtime
-    c = lh.PostHost(NS(hash_route=True, span=("post",), batch=2, tp=8))
+    c = ph.PostHost(NS(hash_route=True, span=POST_SPAN, batch=2, tp=8))
     c.attach(**ATTACH)
     c.compile()
     assert post.built == [(False, True, 8), (True, False, 8)]
     assert c.launch is not a.launch and c.rt is a.rt and len(made) == 1
     assert post.compiled == [a.launch, c.launch]
-    # a kernel is built for its key's TP size and kept by it (``build`` lets TP 8 alone
-    # through; the host follows its key)
-    d = lh.PostHost(NS(hash_route=False, span=("post",), batch=2, tp=4))
+    # a kernel is built for its key's TP size and kept by it (``layer_host.build`` lets
+    # TP 8 alone through; the host follows its key)
+    d = ph.PostHost(NS(hash_route=False, span=POST_SPAN, batch=2, tp=4))
     assert post.built[2:] == [(False, True, 4)] and d.launch is not a.launch
 
 
@@ -143,7 +145,7 @@ def test_a_post_host_launches_nothing_before_its_attach_nor_once_its_family_is_o
     a, b = post.hosts
     # before the attach: no run, no error word read (it reads the device), no check
     assert a.rt is None and a.errors() == [] and a.verify(None) == []
-    with pytest.raises(RuntimeError, match="dsv4_t2_post: run before attach"):
+    with pytest.raises(RuntimeError, match="dsv4_span_post2: run before attach"):
         post.run(a)
     assert not post.launched
     a.rt = b.rt = NS(epoch=_ints(), scratch=_ints(), sym=11, peers=12, rank=3)
@@ -156,7 +158,7 @@ def test_a_post_host_launches_nothing_before_its_attach_nor_once_its_family_is_o
     assert reason == "this rank: a peer flagged an error (word 9)"
     assert a.bad() == b.bad() == reason and b.verify(None) == [reason]
     for host in (a, b):
-        with pytest.raises(RuntimeError, match="dsv4_t2_post: the family is off"):
+        with pytest.raises(RuntimeError, match="dsv4_span_post2: the family is off"):
             post.run(host)
     assert len(post.launched) == 1
 
@@ -286,11 +288,11 @@ LAYERS = {
 @pytest.mark.parametrize("case", LAYERS, ids=lambda case: case.replace(" ", "_"))
 def test_a_layer_the_post_launch_was_not_built_for_is_refused(post, case):
     hashed, change, why = LAYERS[case]
-    host = post.lh.PostHost(NS(hash_route=hashed, span=("post",), batch=2, tp=8))
+    host = post.ph.PostHost(NS(hash_route=hashed, span=POST_SPAN, batch=2, tp=8))
     state = _layer(hashed)
     assert host.prepare(state, {}).static["gate_w"]  # the layer as made is taken
     change(state)
-    with pytest.raises(ValueError, match=f"t2 post: {why}"):
+    with pytest.raises(ValueError, match=f"post host: {why}"):
         host.prepare(state, {})
 
 
@@ -382,7 +384,7 @@ def test_a_step_input_the_post_launch_does_not_read_is_refused(post, case):
     host.rt = NS(epoch=_ints(), scratch=_ints(), sym=11, peers=12, rank=3)
     ins = dict(post.ins)
     ins[name] = change(ins[name])
-    with pytest.raises(ValueError, match=f"t2 post: {why}"):
+    with pytest.raises(ValueError, match=f"post host: {why}"):
         host.run("post", post.handle, ins, {})
     assert not post.launched  # refused before the launch
     # the step as made launches
@@ -400,10 +402,10 @@ def test_the_post_familys_runtime_hands_its_first_epoch_to_the_fault_injection(
         local=11,
         addresses=_ints(),
     )
-    lh = CT._load(
+    ph = CT._load(
         monkeypatch,
-        "gfx950/t2/layer_host.py",
-        f"{T2}.layer_host",
+        "gfx950/span/post_host.py",
+        f"{SPAN}.post_host",
         {
             "sgl_amd_mono.common.guard": dict(
                 deadline_ticks=lambda seconds: int(seconds * 10),
@@ -413,15 +415,14 @@ def test_the_post_familys_runtime_hands_its_first_epoch_to_the_fault_injection(
             "sgl_amd_mono.common.peer": dict(
                 PeerBuffer=lambda nbytes, group, rank, tp, dev: peer
             ),
-            f"{T2}.binders": dict(BINDERS={}),
-            f"{T2}.fault": dict(arm=lambda epoch, e0: armed.append((epoch, e0))),
-            f"{T2}.post_launch": dict(
+            f"{SPAN}.fault": dict(arm=lambda epoch, e0: armed.append((epoch, e0))),
+            f"{SPAN}.post_launch": dict(
                 plan=lambda: {"peer": {"half": half}, "scratch_bytes": 256}
             ),
         },
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
-    rt = lh._runtime("cpu", 0, 1, None, 2.5)
+    rt = ph._runtime("cpu", 0, 1, None, 2.5)
     # rank 0's random even epoch: what a fault build counts the family's launches from
     ((epoch, e0),) = armed
     assert epoch is rt.epoch and e0 == int(rt.epoch[0])
@@ -439,7 +440,7 @@ def test_the_post_familys_runtime_hands_its_first_epoch_to_the_fault_injection(
 # ---------------------------------------------------------------------------------
 @pytest.fixture
 def dffn(monkeypatch):
-    """``t2/draft_ffn.py`` by its file (FlyDSL is the real one). The modules its launch
+    """``span/draft_ffn.py`` by its file (FlyDSL is the real one). The modules its launch
     is built from are stood in for, with what its host side reads of them: the two
     scratch layouts, the peer buffer and its size, the guard's deadline."""
     pytest.importorskip("flydsl")
@@ -455,8 +456,8 @@ def dffn(monkeypatch):
     stages = f"{BASE}.gfx950.stages"
     module = CT._load(
         monkeypatch,
-        "gfx950/t2/draft_ffn.py",
-        f"{T2}.draft_ffn",
+        "gfx950/span/draft_ffn.py",
+        f"{SPAN}.draft_ffn",
         {
             "aiter.ops.flydsl.kernels.buffer_ops": {},
             "sgl_amd_mono.common.guard": dict(
@@ -481,13 +482,13 @@ def dffn(monkeypatch):
                 },
             ),
             f"{stages}.compat": dict(traced=lambda f: f),
-            f"{T2}.fault": dict(
+            f"{SPAN}.fault": dict(
                 key=lambda: (),
                 tag=lambda: "",
                 sites=lambda name: fault.sites.setdefault(name, {}),
                 arm=lambda epoch, e0: fault.armed.append((epoch, e0)),
             ),
-            f"{T2}.experts": dict(
+            f"{SPAN}.experts_wide": dict(
                 BLOCKS=256,
                 THREADS=256,
                 HIDDEN=7168,
@@ -578,7 +579,7 @@ def test_a_draft_stages_moe_the_launch_does_not_read_is_refused(dffn, case):
 
 def test_the_draft_ffn_takes_only_a_peer_buffer_of_its_launchs_geometry(dffn):
     m, peer = dffn.m, dffn.peer
-    rows = m.ROWS
+    rows = DRAFT_ROWS
     tensors = [m.stage_tensors(_moe())]
     half, sent, flags = m.peer_geometry(rows, 1)
     assert (half, sent, flags) == (1280, 0, 2560)  # the stand-in's bytes, by 256
@@ -603,7 +604,7 @@ def test_the_draft_ffn_takes_only_a_peer_buffer_of_its_launchs_geometry(dffn):
     assert len(dffn.fault.armed) == 2
     epoch, e0 = dffn.fault.armed[-1]
     assert epoch is ffn.epoch and e0 == int(ffn.epoch[0]) and e0 >= 1 << 21
-    assert ffn.sites is dffn.fault.sites["dsv4_t2_dffn_s12_h0_b1"]
+    assert ffn.sites is dffn.fault.sites["dsv4_span_dffn_s12_h0_b1"]
     x = torch.zeros(rows, 7168, dtype=BF16)
     args = ffn.args(0, x, None)
     assert len(args) == m.NARGS and args[0] == x.data_ptr()
@@ -613,7 +614,7 @@ def test_the_draft_ffn_takes_only_a_peer_buffer_of_its_launchs_geometry(dffn):
 
 def test_the_draft_ffn_launches_only_rows_as_its_kernel_reads_them(dffn, monkeypatch):
     m = dffn.m
-    rows = m.ROWS
+    rows = DRAFT_ROWS
     launched = []
     dffn.peer.half = m.peer_geometry(rows, 1)[0]
     ffn = m.DraftFfn(

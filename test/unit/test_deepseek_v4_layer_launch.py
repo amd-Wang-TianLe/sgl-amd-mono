@@ -675,7 +675,7 @@ def _build(
 
     def host_build(key):
         if key.next_pre:
-            # a template without the cross-layer launch: its tests are
+            # a host without the cross-layer launch: its tests are
             # test_deepseek_v4_layer_launch_cross_layer.py's
             raise NotImplementedError("no post launch with the next layer's pre")
         if key.preset in hosts.get("missing", ()):
@@ -1126,7 +1126,7 @@ def test_a_two_request_step_without_launches_is_sglangs_forward_itself(
     rows 7 and 14). At a batch no launch is built for, the routed step is SGLang's
     forward and nothing else: the call's own argument objects, its result itself, no
     layer switched and no launch made; the log says so once."""
-    monkeypatch.setattr(ll, "TEMPLATE_OF", {1: ll.TEMPLATE_OF[1]})  # none of 2
+    monkeypatch.setattr(ll, "BATCHES", (1,))  # none of 2
     lm, built, made, hosts = _build(monkeypatch, check="off", widths=(7, 14))
     assert sorted(built._switches) == [1] and {k.batch for k in hosts} == {1}
     seen, result = [], object()
@@ -1171,13 +1171,42 @@ def two_requests(monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "ROWS", 2 * ll.TOKENS)
 
 
+def test_the_build_asks_the_host_module_what_each_row_count_builds(world, monkeypatch):
+    """What the template does not build by design at a row count its host module says
+    ahead of any build (the module imports no kernel: it is the template's own here,
+    on a CPU job too): every launch at 7 rows; at 14 no launch of the model's first
+    layer, none with the next layer's pre and no timeline build. The build asks it,
+    and makes no key for what it refuses."""
+    host = ll._host_module()
+    assert host.__name__ == ll.HOST_MODULE and ll.BATCHES == (1, 2)
+    for batch, does in ((1, True), (2, False)):
+        rows = batch * ll.TOKENS
+        assert host.builds_first_layer(rows) is does
+        assert host.builds_next_pre(rows) is does
+        assert host.builds_timeline(rows) is does
+    asked = []
+
+    def host_build(key):
+        asked.append(key)
+        return Host(key, [])
+
+    _build(monkeypatch, check="off", widths=(7, 14), host_build=host_build)
+    assert {k.batch for k in asked} == {1, 2}
+    # the model's first layer and the post launches with the next layer's pre are
+    # asked for at one request a step alone
+    assert {k.batch for k in asked if k.first} == {1}
+    assert {k.batch for k in asked if k.next_pre} == {1}
+
+
 def test_two_requests_a_step_run_every_layer_but_the_first_on_its_launches(
     world, monkeypatch, caplog, two_requests
 ):
-    """The template of two requests a step builds a layer's pre and post launches, no
-    launch of the model's first layer and none with the next layer's pre. Neither is
-    asked for: layer 0 runs SGLang's own layer forward inside the routed step, the
-    others their two launches, and the build says so without a warning."""
+    """At two requests a step (14 rows) the template builds a layer's pre and post
+    launches, no launch of the model's first layer and none with the next layer's pre:
+    its host module says so ahead of any build (``builds_first_layer``,
+    ``builds_next_pre``; the module itself, asked here as a server's build asks it).
+    Neither is asked for: layer 0 runs SGLang's own layer forward inside the routed
+    step, the others their two launches, and the build says so without a warning."""
     want = _reference()
     with caplog.at_level(logging.INFO):
         lm, built, made, hosts = _build(monkeypatch, check="off", widths=(7, 14))
@@ -1623,7 +1652,7 @@ def test_a_layer_whose_span_is_not_built_keeps_sglangs_forward(
 def test_a_span_that_does_not_build_compile_or_prepare_keeps_sglangs_forward(
     world, monkeypatch, caplog
 ):
-    """Whatever a template's groups or binders raise at load, the server starts: those
+    """Whatever the template's groups or binders raise at load, the server starts: those
     layers keep SGLang's forward (logged), the others run their launches."""
     want = _reference()
     with caplog.at_level(logging.WARNING):

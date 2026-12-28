@@ -196,7 +196,9 @@ def hosts():
 
 
 def test_the_template_says_it_builds_the_launch():
-    assert layer_host.NEXT_PRE is True
+    # at the rows of one request a step, and not at those of two
+    assert layer_host.builds_next_pre(S) is True
+    assert layer_host.builds_next_pre(2 * S) is False
 
 
 def test_the_template_says_every_launch_carries_the_variant_check(hosts):

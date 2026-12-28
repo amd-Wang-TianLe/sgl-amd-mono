@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The span hosts of two requests a step (``gfx950/t2/``) on CPU: each key the glue makes at that batch built
-through the glue's own ``host_build``, prepared on a layer's state by SGLang's names with the served shapes, and
-run with its launch replaced by a recorder -- every kernel parameter bound, the outputs the glue reads given, and
-no tensor read that the guard's table does not hold. What the template does not build (the model's first layer,
-a post launch with the next layer's pre, a timeline build) it refuses, and says so to the glue.
+"""The span hosts of two requests a step (``gfx950/span/`` at 14 rows) on CPU: each key the glue makes at that
+batch built through the glue's own ``host_build``, prepared on a layer's state by SGLang's names with the served
+shapes, and run with its launch replaced by a recorder -- every kernel parameter bound, the outputs the glue reads
+given, and no tensor read that the guard's table does not hold. What the template does not build at that row
+count (the model's first layer, a post launch with the next layer's pre, a timeline build) it refuses, and says
+so to the glue ahead of any build. One template serves both row counts: a launch of one holds nothing of the
+other's.
 
-No GPU, nothing compiled; skipped without FlyDSL (and, as the span stack test, not collected without AITER)."""
+No GPU, nothing compiled; skipped without FlyDSL (the template's kernel modules need AITER as well)."""
 
+import re
 from types import SimpleNamespace as NS
 
 import pytest
@@ -18,14 +21,17 @@ import torch  # noqa: E402
 
 from sgl_amd_mono.deepseek_v4 import layer_launch as ll  # noqa: E402
 from sgl_amd_mono.deepseek_v4 import span_host as SH  # noqa: E402
-from sgl_amd_mono.deepseek_v4.gfx950.t2 import layer_host as t2  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import layer_host, post_host  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES, wide  # noqa: E402
 
 ROWS = 2 * ll.TOKENS
+# the groups of a ``pre`` launch at 14 rows (at 7 a CSA layer's has ``frontc`` after them)
+PRE_GROUPS = {"bnda", "fronta", "frontb", "compp", "compt"}
 
 
 def keys():
     """The keys ``layer_launch.build`` makes at two requests: each span of a layer's form by compress ratio and
-    routing (no first layer: the template builds none)."""
+    routing (no first layer: none is built at 14 rows)."""
     return [
         ll.SpanKey(batch=2, preset=preset, ratio=ratio, hash_route=hr)
         for preset in ll.FORM
@@ -38,21 +44,23 @@ def keys():
 def built():
     """Every key built once, in one order, as ``layer_launch.build`` builds them before any attach."""
     SH.reset()
-    t2.reset()
+    post_host.reset()
     out = {key: ll.host_build(key) for key in keys()}
     yield out
     SH.reset()
-    t2.reset()
+    post_host.reset()
 
 
-def test_the_glue_takes_two_requests_from_the_template_of_two_requests():
-    assert ll.TEMPLATE_OF == {1: "span", 2: "t2"} and ll._template(2) is t2
-    # what a template does not build: the glue's table is what the templates' modules say
-    for batch, name in ll.TEMPLATE_OF.items():
-        module = ll._template(batch)
-        assert (name in ll.NO_FIRST_LAYER) is (not getattr(module, "FIRST_LAYER", True))
-        assert (name in ll.NO_NEXT_PRE) is (not getattr(module, "NEXT_PRE", False))
-    assert t2.FIRST_LAYER is False and not getattr(t2, "NEXT_PRE", False)
+def test_the_glue_takes_two_requests_from_the_span_template_at_14_rows():
+    assert ll.BATCHES == (1, 2) and ll._host_module() is layer_host
+    # what a row count does not build by design the host module says ahead of any build (the glue's build asks
+    # it and makes no such key: test_deepseek_v4_layer_launch.py); a key that asks for it all the same is refused
+    for batch, does in ((1, True), (2, False)):
+        rows = batch * ll.TOKENS
+        assert wide(rows) is not does
+        assert layer_host.builds_first_layer(rows) is does
+        assert layer_host.builds_next_pre(rows) is does
+        assert layer_host.builds_timeline(rows) is does
     for kw, why in (
         (dict(preset="pre", ratio=128, hash_route=True, first=True), "first layer"),
         (
@@ -62,16 +70,17 @@ def test_the_glue_takes_two_requests_from_the_template_of_two_requests():
         (dict(preset="pre", ratio=4, timeline=True), "timeline"),
         (dict(preset="post", ratio=4, timeline=True), "timeline"),
     ):
-        with pytest.raises(NotImplementedError, match=why):
+        with pytest.raises(NotImplementedError, match=f"{why}.* at 14 rows"):
             ll.host_build(ll.SpanKey(batch=2, **kw))
-    # and another row count is not this template's
-    with pytest.raises(NotImplementedError, match="14 rows, not 7"):
-        t2.build(ll.SpanKey(batch=1, preset="pre", ratio=4))
-    # nor another TP size: its launches are built for 8 ranks
+    # above 7 rows the template builds 14 and no other count
+    with pytest.raises(NotImplementedError, match="14 rows, not 21"):
+        layer_host.build(ll.SpanKey(batch=3, preset="pre", ratio=4))
+    # nor another TP size: the launches of 14 rows are built for 8 ranks
     for preset in ("pre", "post"):
         with pytest.raises(NotImplementedError, match="for TP8, not TP4"):
-            t2.build(ll.SpanKey(batch=2, preset=preset, ratio=4, tp=4))
-    # the template's own refusals, asked directly (above, the glue's table answers before the template is asked)
+            layer_host.build(ll.SpanKey(batch=2, preset=preset, ratio=4, tp=4))
+    # the host module's own refusals, asked directly (above, of a post launch with the next layer's pre, the
+    # glue answers from what the module says before its build is asked)
     for kw, why in (
         (
             dict(preset="post", ratio=4, next_pre=True, next_ratio=128),
@@ -81,33 +90,98 @@ def test_the_glue_takes_two_requests_from_the_template_of_two_requests():
         (dict(preset="pre", ratio=128, first=True), "first layer"),
         (dict(preset="mid", ratio=4), "no mid launch"),
     ):
-        with pytest.raises(NotImplementedError, match=why):
-            t2.build(ll.SpanKey(batch=2, **kw))
+        with pytest.raises(NotImplementedError, match=f"{why}.* at 14 rows"):
+            layer_host.build(ll.SpanKey(batch=2, **kw))
 
 
-def test_each_batch_has_its_templates_draft_kernels_and_markov_block():
-    """One request a step and two have a template each -- for the layer's launches, the draft's host and the
-    sampled Markov block alike -- and a template's kernels are its own (another symbol)."""
+def test_each_batch_has_its_own_draft_host_and_markov_kernel_from_one_module():
+    """One request a step and two are served from the same modules -- the layer's launches, the draft's host
+    and the sampled Markov block alike --, each batch by a host and a kernel of its own (another symbol: the
+    batch is in it)."""
     import importlib
 
     from sgl_amd_mono.deepseek_v4 import draft, draft_sampler
 
-    assert ll.TEMPLATE_OF == draft.TEMPLATE_OF == draft_sampler.TEMPLATE_OF
-    assert draft_sampler.BMAX == 2
-    g = "sgl_amd_mono.deepseek_v4.gfx950"
-    for batch, name in ll.TEMPLATE_OF.items():
-        host = importlib.import_module(draft.HOST_MODULE.format(template=name))
-        assert host.ROWS == 6 * batch and callable(host.build)
-        markov = draft_sampler._markov(name)
-        assert markov is importlib.import_module(f"{g}.{name}.draft_markov")
-        assert callable(markov.MarkovRunner)
-    sources = {
-        name: importlib.import_module(f"{g}.{name}.draft_markov").__file__
-        for name in ("span", "t2")
-    }
-    one, two = (open(sources[name]).read() for name in ("span", "t2"))
-    assert 'kernel_symbol("dsv4_draft_markov", ' in one
-    assert 'kernel_symbol("dsv4_draft_markov_t2", ' in two
+    g = "sgl_amd_mono.deepseek_v4.gfx950.span"
+    host = draft._host_module()
+    assert host is importlib.import_module(f"{g}.draft_host") and callable(host.build)
+    # the request counts are said once, by the template (``widths.BATCHES``): the glue's modules and the
+    # draft's host build for what it says
+    assert BATCHES == (1, 2)
+    for module in (ll, draft, draft_sampler, host):
+        assert module.BATCHES == BATCHES
+    # a step's rows: its requests' 7 verify rows, and their draft blocks of 6
+    assert ll.STEP_WIDTHS == tuple(batch * ll.TOKENS for batch in BATCHES)
+    assert host.ROWS == draft.ROWS == 6
+    assert draft.STEP_WIDTHS == tuple(batch * host.ROWS for batch in BATCHES)
+    markov = draft_sampler._markov()
+    assert markov is importlib.import_module(f"{g}.draft_markov")
+    assert callable(markov.MarkovRunner)
+    with open(markov.__file__) as source:
+        assert 'kernel_symbol("dsv4_draft_markov", b=b, ' in source.read()
+
+
+def test_a_row_counts_launches_hold_nothing_of_the_other_row_counts(built):
+    """One template, one registry of groups and one of binders for both row counts: the arrangement follows
+    ``widths.wide`` (up to 7 rows both launches assembled; above, ``post`` written by hand), a launch has the
+    groups of its own row count alone, the kernels carry their rows in their names and no family holds both.
+    Whichever row count is built first, a launch comes out the same."""
+    one, again = {}, {}
+    try:
+        for preset in ll.FORM:
+            for ratio in (128, 4):
+                key = ll.SpanKey(batch=1, preset=preset, ratio=ratio)
+                one[key] = ll.host_build(key)
+        for key in keys():
+            if key.preset == "pre":
+                again[key] = ll.host_build(key)
+        assert not wide(ll.TOKENS) and wide(ROWS)
+        for hosts, rows in ((one, ll.TOKENS), (built, ROWS)):
+            for key, host in hosts.items():
+                assert key.rows == rows
+                assembled = key.preset == "pre" or not wide(rows)
+                kind = SH.SpanHost if assembled else post_host.PostHost
+                assert type(host) is kind, (key, type(host))
+                name = host.built.name
+                if assembled:
+                    # the one registry of binders, a binder a group for every row count
+                    assert host.binders is SH.BINDERS
+                    assert re.fullmatch(
+                        rf"dsv4_span_{key.preset}_s{rows}_[0-9a-f]{{8}}", name
+                    ), name
+                else:
+                    assert re.fullmatch(rf"dsv4_span_post2_s{rows}_h[01]_b[01]", name)
+        # ``frontc`` is a group of 7 rows' CSA layers alone: its factory gives 14 rows none, and its binder,
+        # in the registry beside the others, binds nothing there
+        groups = {
+            (key.rows, key.ratio): {g.name for g in host.groups}
+            for hosts in (one, built)
+            for key, host in hosts.items()
+            if key.preset == "pre"
+        }
+        assert groups == {
+            (7, 128): PRE_GROUPS,
+            (7, 4): PRE_GROUPS | {"frontc"},
+            (14, 128): PRE_GROUPS,
+            (14, 4): PRE_GROUPS,
+        }
+        assert PRE_GROUPS | {"frontc"} <= set(SH.BINDERS)
+        # no kernel name and no family (a family's hosts share one runtime state) at both row counts
+        names = [{h.built.name for h in hosts.values()} for hosts in (one, built)]
+        assert not names[0] & names[1]
+        families = [{h.family for h in hosts.values()} for hosts in (one, built)]
+        assert not families[0] & families[1]
+        assert {batch for _, batch, _ in families[0]} == {1}
+        assert {batch for _, batch, _ in families[1]} == {2}
+        # a launch of 14 rows built once more, with every group module of 7 rows registered by now, is the
+        # kernel it was (its name digests its plan and its sources)
+        for key, host in again.items():
+            assert host.built.name == built[key].built.name
+            assert host.built.params == built[key].built.params
+    finally:
+        # the hosts built here leave their families as the fixture made them
+        for host in (*one.values(), *again.values()):
+            getattr(host, "drop", lambda: None)()
 
 
 def _meta(key, layer=5):
@@ -130,8 +204,9 @@ def test_a_span_of_two_requests_is_built_bound_and_gives_what_the_glue_reads(
     ins, pools = STK.step(key)
     assert int(ins["in.input_ids"].shape[0]) == ROWS
     if key.preset == "pre":
-        # the glue's span host over the template's own assembler: the launch replaced by a recorder
-        assert type(host) is SH.SpanHost and host.built.name.startswith("dsv4_t2_pre_")
+        # the glue's span host over the template's assembler: the launch replaced by a recorder
+        assert type(host) is SH.SpanHost
+        assert host.built.name.startswith("dsv4_span_pre_s14_")
         host.state = NS(
             runtime_args=lambda: {k: 1 for k in STK.RUNTIME_ARGS},
             errors=lambda: [0, 0, 0],
@@ -145,7 +220,8 @@ def test_a_span_of_two_requests_is_built_bound_and_gives_what_the_glue_reads(
         assert rec.values is not None and set(host.built.params) <= set(rec.values)
     else:
         # the post launch written by hand: its positional arguments recorded
-        assert type(host) is t2.PostHost
+        assert type(host) is post_host.PostHost
+        assert host.built.name.startswith("dsv4_span_post2_s14_")
         seen = []
         z = torch.zeros(4, dtype=torch.int32)
         host.rt, launch = NS(epoch=z, scratch=z, sym=1, peers=2, rank=0), host.launch
@@ -182,14 +258,16 @@ def test_a_launch_of_two_requests_reads_no_tensor_the_guard_does_not_hold(built,
 
 
 def test_the_pre_binders_of_two_requests_are_of_the_groups_and_layers_it_builds(built):
-    """The template has the compressor's two groups and no launch of the model's first layer: a binder for each
-    of its five pre groups, and boundary A takes no step without the residual of a layer before."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import binders
-
-    assert set(binders.BINDERS) == {"bnda", "fronta", "frontb", "compp", "compt"}
+    """At 14 rows ``pre`` has the compressor's two groups and no launch of the model's first layer: a binder for
+    each of its five groups in the registry, and boundary A takes no step without the residual of a layer
+    before."""
+    pre = [host for key, host in built.items() if key.preset == "pre"]
+    assert pre and all({g.name for g in host.groups} == PRE_GROUPS for host in pre)
+    assert all(host.binders is SH.BINDERS for host in pre)
+    assert PRE_GROUPS <= set(SH.BINDERS)
     key = ll.SpanKey(batch=2, preset="pre", ratio=4)
     ins, pools = STK.step(key)
-    bnda = binders.BINDERS["bnda"]
+    bnda = SH.BINDERS["bnda"]
     assert set(bnda.step(key, ins, pools, {})) == {"x", "res_in", "post_in", "comb_in"}
     ins["in.prev_residual"] = None  # as the first layer's step
     with pytest.raises(ValueError, match="boundary A without the previous layer's"):
@@ -217,7 +295,7 @@ def test_the_post_launchs_copies_are_held_for_the_build():
     """A tensor the post launch reads in another precision is a copy its host makes at prepare: the handle
     holds it, by the argument that reads it, so that the glue registers it with the build."""
     key = ll.SpanKey(batch=2, preset="post", ratio=4)
-    host = t2.PostHost(key)
+    host = post_host.PostHost(key)
     state = STK.layer_state(key.ratio)
     state["post_attention_layernorm.weight"] = state[
         "post_attention_layernorm.weight"

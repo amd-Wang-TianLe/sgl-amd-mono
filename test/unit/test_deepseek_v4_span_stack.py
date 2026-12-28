@@ -2,8 +2,8 @@
 glue's own build: every span key the glue asks for at one request a step is built, prepared on a layer state
 by SGLang's names (the served shapes and dtypes, values zero) and run on the step's inputs as ``LayerForward``
 hands them, with the launch replaced by a recorder: every kernel parameter bound, the outputs the glue reads
-after the span present. No GPU, nothing compiled. Skipped without FlyDSL; the template's package needs AITER to
-import."""
+after the span present. No GPU, nothing compiled. Skipped without FlyDSL; the template's kernel modules need
+AITER to import."""
 
 from types import SimpleNamespace as NS
 
@@ -317,7 +317,7 @@ def test_the_drafts_table_holds_the_tensors_its_launches_are_handed():
     the tail of a stage is the draft's table less the MoE, tensor for tensor; the FFN
     launch's ``prepare`` takes the MoE's by the names the table holds."""
     from sgl_amd_mono.deepseek_v4 import layer_state as ls
-    from sgl_amd_mono.deepseek_v4.gfx950 import t1
+    from sgl_amd_mono.deepseek_v4.gfx950 import span
     from sgl_amd_mono.deepseek_v4.gfx950.span import draft_stage
 
     stage, held = _draft_stage()
@@ -330,8 +330,8 @@ def test_the_drafts_table_holds_the_tensors_its_launches_are_handed():
         f"{len(handed - set(table))} tensors not in the table"
     ]
     moe = {n[len("mlp.") :] for n in ls.DRAFT_TENSORS if n.startswith("mlp.")}
-    names = (t1.W13, t1.W13_S, t1.W2, t1.W2_S)
-    assert moe == {f"experts.{n}" for n in names} | {t1.GATE_W, t1.GATE_BIAS}
+    names = (span.W13, span.W13_S, span.W2, span.W2_S)
+    assert moe == {f"experts.{n}" for n in names} | {span.GATE_W, span.GATE_BIAS}
     # a tensor of another layout than the table's is not handed on: the stage keeps
     # SGLang's forward (``draft_blockers`` says so before any kernel is built)
     stage.self_attn.wkv.weight.is_shuffled = False

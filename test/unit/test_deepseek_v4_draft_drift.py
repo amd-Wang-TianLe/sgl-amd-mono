@@ -65,12 +65,12 @@ PINNED = {
     ),
     ("srt/models/deepseek_v4_dspark.py", "DSparkAttention.forward"): (
         "7d6d0dd1563170d0",
-        "draft_attn (t1): q_norm, wq_b, RoPE, the kv write, the SWA attention with "
-        "the sink, the inverse RoPE, wo_a; wo_b and its sum in draft_stage's tail",
+        "draft_attn: q_norm, wq_b, RoPE, the kv write, the SWA attention with the "
+        "sink, the inverse RoPE, wo_a; wo_b and its sum in draft_stage's tail",
     ),
     ("srt/models/deepseek_v4_dspark.py", "DSparkAttention._compute_q"): (
         "9374d2e03fd8b544",
-        "draft_attn (t1): the query after q_norm and wq_b -- each head's RMS norm and "
+        "draft_attn: the query after q_norm and wq_b -- each head's RMS norm and "
         "RoPE in one step (fused_q_norm_rope with the norm: the draft's q_head_norm), "
         "which the launch's swa group computes (_q_head_norm_rope)",
     ),
@@ -97,7 +97,8 @@ PINNED = {
     ),
     ("srt/models/deepseek_v4_platform_stage.py", "NonCudaDSparkMixin._run_ffn"): (
         "266a2f6017fc2199",
-        "draft_stage's FFN (the t1 experts' launches at 6 rows)",
+        "draft_stage's FFN (the experts' launches at 6 rows; at 12 the one launch "
+        "of draft_ffn)",
     ),
     # SGLang #53221: the NPU's returns moved behind `_model_ops`, which is None off
     # NPU; what a HIP server runs is unchanged
@@ -123,16 +124,15 @@ PINNED = {
     ),
     ("srt/models/deepseek_v4.py", "MqaAttentionBase._normalize_q_lora"): (
         "2ac0c682b160fdf7",
-        "draft_attn (t1): the q norm between wq_a and wq_b",
+        "draft_attn: the q norm between wq_a and wq_b",
     ),
     ("srt/models/deepseek_common/amd/deepseek_v4_hip.py", "q_norm_for_wq_b"): (
         "be33687bdbf49277",
-        "draft_attn (t1): that q norm on HIP (the plain q_norm, or the fake-quant "
-        "route)",
+        "draft_attn: that q norm on HIP (the plain q_norm, or the fake-quant route)",
     ),
     ("srt/models/deepseek_v4.py", "_apply_wo_a_bf16_matmul"): (
         "4b6b43bbdd8f0cfe",
-        "draft_attn (t1): the grouped wo_a in BF16",
+        "draft_attn: the grouped wo_a in BF16",
     ),
     ("srt/speculative/dspark_components/dspark_draft.py", "_draft_step"): (
         "ef7317a92b8d0392",

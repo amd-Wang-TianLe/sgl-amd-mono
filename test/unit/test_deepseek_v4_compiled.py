@@ -83,6 +83,18 @@ class _Package(types.ModuleType):
     pass
 
 
+def _widths() -> dict:
+    """The template's own ``widths.py`` (plain Python: what a row count selects), as the
+    members of its stand-in: a module loaded beside stand-ins of the template's package
+    imports it as it loads."""
+    spec = importlib.util.spec_from_file_location(
+        "deepseek_v4_span_widths_compiled", PACKAGE / "gfx950/span/widths.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {k: v for k, v in vars(module).items() if not k.startswith("__")}
+
+
 def _pointers(*tensors) -> tuple:
     return tuple(t.data_ptr() for t in tensors)
 
@@ -184,23 +196,23 @@ def test_the_drafts_boundary_launch_is_compiled_once(monkeypatch, dispatched):
     assert dispatched == [(built[0], (*want, STREAM), False)] * 2
 
 
-def _draft_stage(monkeypatch, template="span", fakes=None, **stages):
-    """A template's ``draft_stage.py``, the stage modules ``stages`` names (and the
-    modules of ``fakes``) stood in for."""
+def _draft_stage(monkeypatch, fakes=None, **stages):
+    """The template's ``draft_stage.py``, the stage modules ``stages`` names (and the
+    modules of ``fakes``) stood in for; ``widths.py`` is the template's own."""
     fakes = dict(fakes or {})
+    fakes.setdefault(f"{BASE}.gfx950.span.widths", _widths())
     fakes.update({f"{BASE}.gfx950.stages.{name}": m for name, m in stages.items()})
     return _load(
         monkeypatch,
-        f"gfx950/{template}/draft_stage.py",
-        f"deepseek_v4_{template}_draft_stage_compiled",
+        "gfx950/span/draft_stage.py",
+        "deepseek_v4_draft_stage_compiled",
         fakes,
     )
 
 
-@pytest.mark.parametrize("template, rows", [("span", 6), ("t2", 12)])
-def test_the_drafts_tail_launch_is_compiled_once(
-    monkeypatch, dispatched, template, rows
-):
+# the draft's rows a step: one request's block, two requests' blocks
+@pytest.mark.parametrize("rows", [6, 12])
+def test_the_drafts_tail_launch_is_compiled_once(monkeypatch, dispatched, rows):
     launcher = Launcher("the tail launch")
     ints = lambda n=4: torch.zeros(n, dtype=torch.int32)  # noqa: E731
     state = NS(
@@ -223,11 +235,9 @@ def test_the_drafts_tail_launch_is_compiled_once(
 
     ds = _draft_stage(
         monkeypatch,
-        template,
         attn_back_mhc=dict(build_wob_mhc=build_wob_mhc),
         mhc_boundary_ar=dict(MhcArB=peers, ar_half_bytes=lambda rows, tp: 3),
     )
-    assert ds.ROWS == rows
     # the launch is a rank's own work: built for the peer half its rows and TP fix,
     # before anything is exchanged
     tail = ds.DraftTail(rows, 8)
@@ -253,15 +263,12 @@ def test_the_drafts_tail_launch_is_compiled_once(
     assert dispatched == [(launcher, (*want, STREAM), False)]
 
 
-@pytest.mark.parametrize("template, rows", [("span", 6), ("t2", 12)])
-def test_the_drafts_tail_refuses_a_peer_buffer_of_another_half(
-    monkeypatch, template, rows
-):
+@pytest.mark.parametrize("rows", [6, 12])
+def test_the_drafts_tail_refuses_a_peer_buffer_of_another_half(monkeypatch, rows):
     """The launch is built before its peer buffer exists, for the half that buffer
     will have: a buffer of another half is refused, not written past."""
     ds = _draft_stage(
         monkeypatch,
-        template,
         attn_back_mhc=dict(build_wob_mhc=lambda *a: Launcher("the tail launch")),
         mhc_boundary_ar=dict(
             MhcArB=lambda *a, **kw: NS(half=4), ar_half_bytes=lambda rows, tp: 3
@@ -296,7 +303,7 @@ def test_a_draft_stages_ffn_handle_carries_compiled_launches(monkeypatch, dispat
 
 
 def test_the_two_request_drafts_ffn_launch_is_compiled_once(monkeypatch, dispatched):
-    """Two requests' draft stages run their FFN in one launch (``t2/draft_ffn.py``),
+    """Two requests' draft stages run their FFN in one launch (``span/draft_ffn.py``),
     which its runner calls as it was handed it: the stages hand it compiled."""
     built = []
 
@@ -305,9 +312,9 @@ def test_the_two_request_drafts_ffn_launch_is_compiled_once(monkeypatch, dispatc
         return built[-1][1]
 
     ds = _draft_stage(
-        monkeypatch, "t2", {f"{BASE}.gfx950.t2.draft_ffn": dict(build_dffn=build_dffn)}
+        monkeypatch, {f"{BASE}.gfx950.span.draft_ffn": dict(build_dffn=build_dffn)}
     )
-    launch = ds.ffn_launch(8)
+    launch = ds.ffn_launch(8, 12)
     ((key, launcher),) = built
     assert key == (12, False, True, 8)
     assert isinstance(launch, compiled.Launch) and launch.launch is launcher
@@ -315,10 +322,8 @@ def test_the_two_request_drafts_ffn_launch_is_compiled_once(monkeypatch, dispatc
     assert dispatched == [(launcher, (1, 2, STREAM), False)]
 
 
-@pytest.mark.parametrize("template", ["span", "t2"])
-def test_the_draft_stages_compile_every_launch_a_rank_builds_alone(
-    monkeypatch, template
-):
+@pytest.mark.parametrize("rows", [6, 12])
+def test_the_draft_stages_compile_every_launch_a_rank_builds_alone(monkeypatch, rows):
     """``DraftStages.precompile`` compiles every launch the stages build without
     their peers -- the attention core, the boundary's kernels, the tail and, of two
     requests a step, the one FFN launch (one request's FFN layer compiles its own
@@ -329,9 +334,10 @@ def test_the_draft_stages_compile_every_launch_a_rank_builds_alone(
 
     done = []
     monkeypatch.setattr(precompile, "compile_only", done.append)
-    ds = _draft_stage(monkeypatch, template)
+    ds = _draft_stage(monkeypatch)
     boundary = {"A": "boundary A's launch", "B": "boundary B's launch"}
     stages = NS(
+        rows=rows,
         da=NS(compile_only=lambda: done.append("the attention core")),
         bnd=NS(kernels=lambda: boundary),
         tail=NS(k="the tail launch"),
@@ -339,7 +345,7 @@ def test_the_draft_stages_compile_every_launch_a_rank_builds_alone(
     )
     ds.DraftStages.precompile(stages)
     want = ["the attention core", *boundary.values(), "the tail launch"]
-    if template == "t2":
+    if rows == 12:
         want.append("the FFN launch")
     assert done == want
 
@@ -357,26 +363,25 @@ def test_the_two_request_post_launch_is_compiled_once(monkeypatch, dispatched):
         built.append(Launcher(f"the post launch (hash {hash_route})"))
         return built[-1], "the kernel"
 
-    lh = _load(
+    ph = _load(
         monkeypatch,
-        "gfx950/t2/layer_host.py",
-        f"{BASE}.gfx950.t2.layer_host",
+        "gfx950/span/post_host.py",
+        f"{BASE}.gfx950.span.post_host",
         {
-            f"{BASE}.gfx950.t2.binders": dict(BINDERS={}),
-            f"{BASE}.gfx950.t2.fault": dict(sites=lambda name: {}),
-            f"{BASE}.gfx950.t2.post_launch": dict(
-                build_post2=build_post2, kernel_name=lambda *a: "dsv4_t2_post"
+            f"{BASE}.gfx950.span.fault": dict(sites=lambda name: {}),
+            f"{BASE}.gfx950.span.post_launch": dict(
+                build_post2=build_post2, kernel_name=lambda *a: "dsv4_span_post2"
             ),
         },
     )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    key = NS(hash_route=False, span=("post",), batch=2, tp=8)
-    host = lh.PostHost(key)
+    key = NS(hash_route=False, span=(60, 109), batch=2, tp=8)
+    host = ph.PostHost(key)
     assert isinstance(host.launch, compiled.Launch) and host.launch.launch is built[0]
     # built for the key's TP size (a gate-routed layer: the bias in bf16)
     assert asked == [(False, True, 8)]
     # one kernel a route, shared by the layers' hosts
-    assert lh.PostHost(key).launch is host.launch and len(built) == 1
+    assert ph.PostHost(key).launch is host.launch and len(built) == 1
     host.compile()
     assert dispatched == [(built[0], (0, 0, STREAM), True)]
 
@@ -389,7 +394,7 @@ def test_the_two_request_post_launch_is_compiled_once(monkeypatch, dispatched):
     static = {name: 100 + i for i, name in enumerate(names)}
     outs = {"ffn_out": torch.zeros(1)}
     handle = span_host.Handle(static=static, outs=outs, held=[])
-    R, HC, H = lh.ROWS, lh.HC, lh.H
+    R, HC, H = ph.ROWS, ph.HC, ph.H
     ins = {
         "in.input_ids": torch.zeros(R, dtype=torch.int64),
         "xq": torch.zeros(R * 2 * 4096, dtype=torch.uint8),
@@ -492,7 +497,7 @@ class Runner:
 def test_the_markov_block_launch_is_compiled_once_a_batch(monkeypatch, dispatched):
     from sgl_amd_mono.deepseek_v4 import draft_sampler as sampler
 
-    monkeypatch.setattr(sampler, "_markov", lambda t: NS(MarkovRunner=Runner))
+    monkeypatch.setattr(sampler, "_markov", lambda: NS(MarkovRunner=Runner))
     shard = NS(org_vocab_start=0, org_vocab_end=4)
     group = NS(rank_in_group=3, world_size=8, cpu_group="the CPU group")
     head = NS(
@@ -502,17 +507,17 @@ def test_the_markov_block_launch_is_compiled_once_a_batch(monkeypatch, dispatche
         markov_w2=NS(weight=torch.zeros(4, 2)),
     )
     model = NS(markov_head=head, lm_head=NS(num_embeddings_per_partition=4))
-    s = sampler._Sampler(model, 6, NS(key=9), None, None, None, ["span"])
+    s = sampler._Sampler(model, 6, NS(key=9), None, None, None, [1])
     assert s.runners == {}  # (a rank's own reads: no runner before the exchange)
     s.exchange(1.0)
-    runner = s.runners["span"]
+    runner = s.runners[1]  # a runner a batch
     assert runner.args == (torch.device("cpu"), 3, 8, "the CPU group", 4, 1.0)
 
     for _ in range(2):  # the batch's one launcher behind it, whenever it is asked
         launch = runner.kernel(1)
         assert isinstance(launch, compiled.Launch)
         assert launch.launch is runner.built[1]
-    s.precompile("span", 1)
+    s.precompile(1)
     runner.run(1, 11, 12)
     runner.run(1, 13, 14)
     assert dispatched == [

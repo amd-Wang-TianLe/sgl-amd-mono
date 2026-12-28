@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The draft's embedding launch (``draft_embed.py`` of each template: one request a
-step and two) on a TP group's eight ranks in lock step: which embedding a step runs
-is the ranks' agreement, made once, before any rank launches.
+"""The draft's embedding launch (``draft_embed.py``, built for the rows of one request
+a step and of two) on a TP group's eight ranks in lock step: which embedding a step
+runs is the ranks' agreement, made once, before any rank launches.
 
 A rank reads the layout of its own shard, and SGLang pads a vocabulary by the shard.
 The shards here are SGLang's own (``VocabParallelEmbedding._get_indices``): of 129,280
@@ -29,7 +29,7 @@ from test_deepseek_v4_check_collectives import GROUP, TwoRanks
 import sgl_amd_mono
 
 TP, H = 8, 7168
-ROWS = {"span": 6, "t2": 12}  # a template's draft rows a step (requests x 6)
+ROWS = (6, 12)  # the draft's rows a step: one request's block, two requests' blocks
 BASE = "sgl_amd_mono.deepseek_v4.gfx950"
 VOTE = ["all_reduce[1 x int32]"]
 LAUNCH, SGLANG = "the launch", "SGLang's embedding"
@@ -37,8 +37,8 @@ LAUNCH, SGLANG = "the launch", "SGLang's embedding"
 ROWS_OF_A_SHARD = torch.empty(16160, H, dtype=torch.bfloat16)
 
 
-def _module(monkeypatch, template):
-    """A template's ``draft_embed.py`` by its file, beside stand-ins of the kernel
+def _module(monkeypatch):
+    """The template's ``draft_embed.py`` by its file, beside stand-ins of the kernel
     modules it imports (the launch's body is not traced here)."""
     fakes = {
         "flydsl": {},
@@ -51,8 +51,8 @@ def _module(monkeypatch, template):
         "aiter.ops.flydsl.kernels": dict(buffer_ops=NS()),
         "sgl_amd_mono.common.ops": dict(rsrc=lambda x: x),
         f"{BASE}.stages": dict(allreduce=NS()),
-        f"{BASE}.{template}": dict(span_plan=NS()),
-        f"{BASE}.{template}.span_runtime": dict(
+        f"{BASE}.span": dict(span_plan=NS()),
+        f"{BASE}.span.span_runtime": dict(
             FamilyState=lambda *a, **kw: NS(runtime_args=dict, errors=lambda: [0] * 3)
         ),
     }
@@ -61,10 +61,9 @@ def _module(monkeypatch, template):
         module.__path__ = []
         vars(module).update(members)
         monkeypatch.setitem(sys.modules, name, module)
-    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950"
-    path = path / template / "draft_embed.py"
+    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/span"
     spec = importlib.util.spec_from_file_location(
-        f"deepseek_v4_{template}_draft_embed_ranks", path
+        "deepseek_v4_draft_embed_ranks", path / "draft_embed.py"
     )
     de = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(de)
@@ -91,16 +90,16 @@ class Ranks:
     """The eight ranks' embedding launches, built and exchanged as the stages do, and
     what each rank's step ran."""
 
-    def __init__(self, monkeypatch, template):
+    def __init__(self, monkeypatch, rows):
         from sglang.srt.layers import layer_boundary
 
-        self.rows = ROWS[template]
+        self.rows = rows
         self.group = TwoRanks(ranks=TP)
         monkeypatch.setattr(dist, "all_reduce", self.group.all_reduce)
         monkeypatch.setattr(
             layer_boundary, "get_attn_tp_context", lambda: NS(input_scattered=False)
         )
-        self.de = _module(monkeypatch, template)
+        self.de = _module(monkeypatch)
         self.ran = {r: [] for r in range(TP)}
         self.launch, self.models = {}, {}
         for r in range(TP):
@@ -114,6 +113,8 @@ class Ranks:
             self.launch[r].exchange(r, TP, GROUP, 1.0)
 
     def _built(self, cfg):
+        assert cfg.rows == self.rows  # the launch is built for the step's rows
+
         def launch(values):
             rank = self.group.rank()
             shard = (values["d_embed_vstart"], values["d_embed_vrows"])
@@ -150,7 +151,7 @@ class Ranks:
         return {r: self.ran[r][before[r] :] for r in range(TP)}
 
 
-@pytest.fixture(params=sorted(ROWS))
+@pytest.fixture(params=ROWS)
 def ranks(monkeypatch, request):
     return Ranks(monkeypatch, request.param)
 

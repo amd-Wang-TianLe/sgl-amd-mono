@@ -1,8 +1,9 @@
-"""The span assembler's test fault injection (``gfx950/t*/span_runtime.py``: ``SGLANG_AMD_MONO_FAULT_INJECT``, the hook
-of the fail-stop tests): how the variable is read, and that a build made under it is another kernel -- its own key
-and name -- than the served one. The two-request launches written by hand take it through ``gfx950/t2/fault.py``:
-the same for their key and name, their guard, and the family's first epoch. No GPU, nothing compiled (the stall
-itself is ``test/kernels``'). Skipped without FlyDSL; the template's package needs AITER to import."""
+"""The span assembler's test fault injection (``gfx950/span/span_runtime.py``: ``SGLANG_AMD_MONO_FAULT_INJECT``, the
+hook of the fail-stop tests): how the variable is read, and that a build made under it is another kernel -- its own
+key and name -- than the served one. The two-request launches written by hand take it through
+``gfx950/span/fault.py``, from the same build constant: the same for their key and name, their guard, and the
+family's first epoch. No GPU, nothing compiled (the stall itself is ``test/kernels``'). Skipped without FlyDSL; the
+template's kernel modules need AITER to import."""
 
 import importlib
 
@@ -10,22 +11,13 @@ import pytest
 
 pytest.importorskip("flydsl")
 
-# the templates' runtimes, imported here: a host without AITER cannot collect this file
-RUNTIMES = {
-    t: importlib.import_module(f"sgl_amd_mono.deepseek_v4.gfx950.{t}.span_runtime")
-    for t in ("span", "t2")
-}
-TEMPLATES = sorted(RUNTIMES)
+# the template's runtime, imported here: a host without AITER cannot collect this file
+RUNTIME = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.span.span_runtime")
 ENV = "SGLANG_AMD_MONO_FAULT_INJECT"
 
 
-def runtime(template):
-    return RUNTIMES[template]
-
-
-@pytest.mark.parametrize("template", TEMPLATES)
-def test_the_variable_is_rank_site_after(monkeypatch, template):
-    LR = runtime(template)
+def test_the_variable_is_rank_site_after(monkeypatch):
+    LR = RUNTIME
     monkeypatch.delenv(ENV, raising=False)
     assert LR.fault_spec() is None
     monkeypatch.setenv(ENV, "")
@@ -36,14 +28,19 @@ def test_the_variable_is_rank_site_after(monkeypatch, template):
     assert LR.fault_spec() == (2, 5, 0)
 
 
-@pytest.mark.parametrize("template", TEMPLATES)
-def test_serving_builds_no_stall(template):
-    """The variable is read once, at import; a process that never set it (a server) hands the guard no site."""
+def test_serving_builds_no_stall():
+    """The variable is read once, at import, into the one build constant of every launch of the template (the
+    assembled ones of either row count, and through ``fault.py`` the ones written by hand); a process that
+    never set it (a server) hands the guard no site."""
     import os
+
+    from sgl_amd_mono.deepseek_v4.gfx950.span import assembler, fault
 
     if os.environ.get(ENV):
         pytest.skip(f"{ENV} is set in this process")
-    assert runtime(template).FAULT is None
+    assert RUNTIME.FAULT is None
+    assert assembler.LR is RUNTIME and fault.LR is RUNTIME
+    assert fault.key() == () and fault.tag() == ""
 
 
 def test_a_fault_build_is_its_own_kernel(monkeypatch):
@@ -80,7 +77,7 @@ def test_a_fault_build_is_its_own_kernel(monkeypatch):
 
 
 # ---------------------------------------------------------------------------------
-# the two-request launches written by hand (post, the draft's FFN): gfx950/t2/fault.py
+# the two-request launches written by hand (post, the draft's FFN): gfx950/span/fault.py
 # ---------------------------------------------------------------------------------
 def _keyed(launch) -> tuple:
     """The key a launcher closes over (FlyDSL keys a launcher on its closure)."""
@@ -90,8 +87,8 @@ def _keyed(launch) -> tuple:
 
 
 def test_a_fault_build_of_a_hand_written_launch_is_its_own_kernel(monkeypatch):
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import draft_ffn, fault, post_launch
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import span_runtime as LR
+    from sgl_amd_mono.deepseek_v4.gfx950.span import draft_ffn, fault, post_launch
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
 
     def built():
         post, _ = post_launch.build_post2(False, True, 8)
@@ -107,8 +104,8 @@ def test_a_fault_build_of_a_hand_written_launch_is_its_own_kernel(monkeypatch):
     served = built()
     assert fault.key() == () and fault.tag() == ""
     assert (served[0], served[2]) == (
-        "dsv4_t2_post2_s14_h0_b1",
-        "dsv4_t2_dffn_s12_h0_b1",
+        "dsv4_span_post2_s14_h0_b1",
+        "dsv4_span_dffn_s12_h0_b1",
     )
     monkeypatch.setattr(LR, "FAULT", (1, 23, 3))
     stalled = built()
@@ -124,8 +121,8 @@ def test_a_hand_written_launchs_guard_carries_the_stall_and_names_its_sites(
     """A served build's guard is ``common.guard.Guard`` as before; a fault build's is the span runtime's, with the
     stall at the site, armed on the rank; its sites are recorded with the part of the launch being traced."""
     from sgl_amd_mono.common import guard
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import fault
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import span_runtime as LR
+    from sgl_amd_mono.deepseek_v4.gfx950.span import fault
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
 
     peers = dict(own=1, peers=2, rank=3, npes=8, flags_offset=64)
     monkeypatch.setattr(fault, "SITES", {})
@@ -155,9 +152,9 @@ def test_a_hand_written_launchs_guard_carries_the_stall_and_names_its_sites(
 def test_a_fault_builds_family_has_its_first_epoch_in_its_epoch_buffer(monkeypatch):
     import torch
 
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import fault
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import span_plan as LA
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import span_runtime as LR
+    from sgl_amd_mono.deepseek_v4.gfx950.span import fault
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
 
     epoch = torch.zeros(LA.EPOCH_WORDS, dtype=torch.int32)
     monkeypatch.setattr(LR, "FAULT", None)

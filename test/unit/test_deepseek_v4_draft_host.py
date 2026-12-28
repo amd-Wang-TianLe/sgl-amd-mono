@@ -3,40 +3,27 @@ stages' launches take -- a graph capture's and its warm-up's, never an eager ste
 tokens -- and the first routed step's check at the warm-up, with the launches and the
 ring rows stood in for.
 
-The host of two requests a step (``gfx950/t2/draft_host.py``) is this host's code at
-2 x 6 rows: test_deepseek_v4_draft_host_two_requests.py runs these tests on it
-(``TEMPLATE`` / ``REQUESTS``, set before this module's code runs)."""
+The host of two requests a step is the same class made for 2 x 6 rows
+(``DraftHost(model, stages, requests)``): test_deepseek_v4_draft_host_two_requests.py
+runs these tests on it (``REQUESTS``, set before this module's code runs)."""
 
-import importlib.util
 import logging
-from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
 import torch
 
-import sgl_amd_mono
+# the template's draft host module, imported as the draft's glue imports it: the module
+# and its package need no kernel (the package's ``widths.py`` says the request counts
+# the host is built for; the stages' launches are imported where a host is built)
+from sgl_amd_mono.deepseek_v4.gfx950.span import draft_host as dh
 
-# the template whose host is tested, and the requests a step it serves
-TEMPLATE = globals().get("TEMPLATE", "span")
+# the requests a step the tested host serves
 REQUESTS = globals().get("REQUESTS", 1)
-
-
-def _host_module():
-    """The template's ``draft_host.py`` by its file: the module itself needs no kernel
-    (its package's ``__init__`` imports AITER, which a CPU job does not have)."""
-    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950"
-    path = path / TEMPLATE / "draft_host.py"
-    name = f"deepseek_v4_{TEMPLATE}_draft_host"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-dh = _host_module()
-ROWS, H = dh.ROWS, 16
-KEY = NS(batch_size=REQUESTS, tokens_per_request=ROWS // REQUESTS)
+assert REQUESTS in dh.BATCHES
+# the step's rows (a block of ``dh.ROWS`` a request), and a stand-in hidden size
+ROWS, H = REQUESTS * dh.ROWS, 16
+KEY = NS(batch_size=REQUESTS, tokens_per_request=dh.ROWS)
 GUARD = {"attn_core": [0, 0, 0], "embed": [0, 0, 0], "boundary": 0, "tail": 0, "ffn": 0}
 
 
@@ -100,7 +87,8 @@ def host(monkeypatch):
 
         stages.forward = launches
         monkeypatch.setattr(dh, "_ring_rows", lambda model, rows: [made["ring"]])
-        h = dh.DraftHost(NS(forward=stock), stages)
+        h = dh.DraftHost(NS(forward=stock), stages, REQUESTS)
+        assert (h.requests, h.rows) == (REQUESTS, ROWS)
         h.stock_calls = calls
         return h
 
@@ -370,6 +358,18 @@ def test_a_draft_runner_on_another_attention_backend_keeps_its_own_forward(
         "monokernel deepseek_v4_dspark_draft_hip: the draft's stages stay SGLang's at "
         f"batch {REQUESTS} ({why})"
     ]
+
+
+def test_the_host_module_builds_the_batches_the_draft_routes_and_no_other():
+    """One module builds the host of each batch the draft's glue routes (a block of
+    ``ROWS`` a request); a batch it is not built for is refused before any launch is
+    built."""
+    from sgl_amd_mono.deepseek_v4 import draft
+
+    assert dh.BATCHES == draft.BATCHES and dh.ROWS == draft.ROWS
+    other = max(dh.BATCHES) + 1
+    with pytest.raises(NotImplementedError, match=f"serves batches .*, not {other}"):
+        dh.build(NS(), NS(), NS(deadline_s=1.0, copies={}), batch=other)
 
 
 @pytest.mark.parametrize(

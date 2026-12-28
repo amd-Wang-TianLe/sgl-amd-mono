@@ -203,7 +203,7 @@ class XHost(T.Host):
 def _build(monkeypatch, layers=4, check="first", knobs=None, **kw):
     """T._build with the hosts above and a pool a layer (the stand-in's backend has one
     ring for all); (lm, built, the launches made, the hosts by key, the layers' forwards).
-    The ``no_pair`` knob: a template that does not build the cross-layer launch."""
+    The ``no_pair`` knob: a host that does not build the cross-layer launch."""
     knobs = knobs if knobs is not None else {}
     made, hosts = [], {}
 
@@ -887,12 +887,21 @@ def test_the_host_module_says_whether_it_builds_pairs(monkeypatch):
     plain = ll.SpanKey(batch=1, preset="post", ratio=4)
     pair = ll.SpanKey(batch=1, preset="post", ratio=4, next_pre=True, next_ratio=128)
     assert ll.host_build(plain) == ("host", plain)
+    # a module that does not say builds none (and builds the model's first layer)
+    assert ll._builds(mod, "next_pre", 7, False) is False
+    assert ll._builds(mod, "first_layer", 7, True) is True
     with pytest.raises(
-        NotImplementedError, match="no post launch with the next layer's pre"
+        NotImplementedError, match="no post launch with the next layer's pre at 7 rows"
     ):
         ll.host_build(pair)
-    mod.NEXT_PRE = True
+    # one that says, says it by the row count: the glue asks at the key's rows
+    asked = []
+    mod.builds_next_pre = lambda rows: asked.append(rows) or rows == 7
     assert ll.host_build(pair) == ("host", pair)
+    two = ll.SpanKey(batch=2, preset="post", ratio=4, next_pre=True, next_ratio=128)
+    with pytest.raises(NotImplementedError, match="next layer's pre at 14 rows"):
+        ll.host_build(two)
+    assert asked == [7, 14]
 
 
 def _served(monkeypatch, prep=None, knobs=None, loop=None):
@@ -1743,15 +1752,15 @@ def test_a_signature_stop_is_named_in_the_pairs_line():
     ).endswith("of its 8)")
     said = f(
         [
-            "this rank: a wait ran out of time at site 31 (dsv4_span_post_pre_bc528085: variant in-body)"
+            "this rank: a wait ran out of time at site 31 (dsv4_span_post_pre_s7_bc528085: variant in-body)"
         ]
     )
     assert said.endswith(
-        "(dsv4_span_post_pre_bc528085: variant in-body) -- the ranks did not launch the same kernel of the family"
+        "(dsv4_span_post_pre_s7_bc528085: variant in-body) -- the ranks did not launch the same kernel of the family"
     )
     assert "same kernel" not in f(
         [
-            "this rank: a wait ran out of time at site 3 (dsv4_span_post_pre_bc528085: wob ar)"
+            "this rank: a wait ran out of time at site 3 (dsv4_span_post_pre_s7_bc528085: wob ar)"
         ]
     )
 
@@ -1761,17 +1770,18 @@ def test_a_signature_stop_is_named_in_the_pairs_line():
 # ---------------------------------------------------------------------------------
 def test_a_steps_launches_have_one_digest_a_sequence():
     a = [
-        (0, "dsv4_span_pre_1a6c644b"),
-        (0, "dsv4_span_post_pre_bc528085"),
-        (1, "dsv4_span_post_pre_cc16ecc1"),
+        (0, "dsv4_span_pre_s7_1a6c644b"),
+        (0, "dsv4_span_post_pre_s7_bc528085"),
+        (1, "dsv4_span_post_pre_s7_cc16ecc1"),
     ]
     assert ll.launches_digest(a) == ll.launches_digest(list(a))
     assert len(ll.launches_digest(a)) == 4 and all(
         0 <= w < 2**32 for w in ll.launches_digest(a)
     )
-    plain = a[:1] + [(0, "dsv4_span_post_af6d593e")] + a[2:]  # one rank on the plain post
+    # one rank on the plain post
+    plain = a[:1] + [(0, "dsv4_span_post_s7_af6d593e")] + a[2:]
     other = a[:2] + [
-        (1, "dsv4_span_post_pre_7385eaf6")
+        (1, "dsv4_span_post_pre_s7_7385eaf6")
     ]  # one rank on another kernel of the family
     assert (
         len(
@@ -1784,10 +1794,10 @@ def test_a_steps_launches_have_one_digest_a_sequence():
     )
 
     class K:  # a host names its launch by its kernel, else by its key
-        built = NS(name="dsv4_span_post_pre_bc528085")
+        built = NS(name="dsv4_span_post_pre_s7_bc528085")
         key = "a key"
 
-    assert ll.launched(K()) == "dsv4_span_post_pre_bc528085"
+    assert ll.launched(K()) == "dsv4_span_post_pre_s7_bc528085"
     assert ll.launched(NS(key=ll.SpanKey(batch=1, preset="post", ratio=4))).startswith(
         "SpanKey(batch=1, preset='post'"
     )
@@ -2370,15 +2380,15 @@ def test_the_kernels_line_of_the_templates_own_hosts():
     try:
         line = ll.kernels_line(1, hosts)
         m = re.fullmatch(
-            r"monokernel deepseek_v4_hip: cross-layer kernels at 1 x 7 rows: ((?:dsv4_span_post_pre_[0-9a-f]{8}(?:, )?){4}) "
+            r"monokernel deepseek_v4_hip: cross-layer kernels at 1 x 7 rows: ((?:dsv4_span_post_pre_s7_[0-9a-f]{8}(?:, )?){4}) "
             r"\(4\); family \(\((60), (\d+)\), 1, False\)",
             line,
         )
         assert m, line
         names = m.group(1).split(", ")
-        # four kernels of one family, each named by that family's span
+        # four kernels of one family, each named by that family's span and its rows
         assert len(set(names)) == 4 and all(
-            n.startswith("dsv4_span_post_pre_") for n in names
+            n.startswith("dsv4_span_post_pre_s7_") for n in names
         ), line
         assert {repr(h.family) for h in hosts} == {f"((60, {m.group(3)}), 1, False)"}
         assert all(ll.launched(h) == h.built.name for h in hosts)

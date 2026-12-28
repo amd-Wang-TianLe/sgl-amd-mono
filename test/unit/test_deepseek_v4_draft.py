@@ -87,14 +87,12 @@ def hosts(monkeypatch, meta):
         made[batch] = _Host(batch)
         return made[batch]
 
-    for template in sorted(set(ds.TEMPLATE_OF.values())):  # a stand-in host a template
-        name = f"sgl_amd_mono.deepseek_v4.gfx950.test_{template}.draft_host"
-        module = types.ModuleType(name)
-        module.build = build
-        monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.setattr(
-        ds, "HOST_MODULE", "sgl_amd_mono.deepseek_v4.gfx950.test_{template}.draft_host"
-    )
+    # a stand-in of the host module: its build makes the host of each batch
+    name = "sgl_amd_mono.deepseek_v4.gfx950.test_span.draft_host"
+    module = types.ModuleType(name)
+    module.build = build
+    monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(ds, "HOST_MODULE", name)
     monkeypatch.setattr(ds, "_tokens_per_request", lambda model: 6)
     # the server and the draft are the ones the draft's kernels are built for
     monkeypatch.setattr(ds, "decided", lambda model, hf_config: (True, []))
@@ -107,8 +105,8 @@ def test_a_batch_runs_its_host_or_the_drafts_own_forward(hosts, meta, caplog):
     ctx = NS(widths=(6, 12, 7, 18), isa="gfx950", copies={}, deadline_s=1.0)
     with caplog.at_level(logging.INFO):
         draft = ds._build(model, NS(), ctx)
-    # a host a batch that has a template: one request's block and two requests'
-    assert sorted(ds.TEMPLATE_OF) == [1, 2]
+    # a host a batch the kernels are built for: one request's block and two requests'
+    assert ds.BATCHES == (1, 2)
     assert sorted(draft.hosts) == [1, 2] and sorted(hosts) == [1, 2]
     assert "draft kernels at batches [1, 2]" in caplog.text
     # the build that made a host routes the draft steps' metadata launch, and no other
