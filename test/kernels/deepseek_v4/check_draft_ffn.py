@@ -4,7 +4,7 @@ router, the experts and the TP8 sum in two launches) on gfx950 at TP8, against S
 rule and SGLang's experts.
 
 A draft step is one request's block of 6 rows, and each of the draft's three stages runs its MoE
-as the t1 template's FFN built for 6 rows with every FFN stage (``gfx950/span/draft_stage.py``):
+as the span template's FFN built for 6 rows with every FFN stage (``gfx950/span/draft_stage.py``):
 ``run_ffn(handle, x, None, out)`` is a router + up / gate launch and a down launch that also sums
 the ranks, and ``out`` the MoE's output after the TP8 sum. ``check_ffn.py`` checks the experts'
 launch alone, on a top-k handed to it, at 7 rows; this one checks what a draft step runs: the
@@ -68,12 +68,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 # a draft step's rows: one request's block of 6, or with ``--batch 2`` two requests' (the
-# template's ``draft_stage.ROWS``: checked before a launch)
+# draft host's ``ROWS`` a request: checked before a launch)
 ROWS = 6
 # each stage's gate bias: bf16 as SGLang keeps the checkpoint's, and fp32 (one request a step:
 # the launch of two requests reads bf16 alone, and ``--batch 2`` makes every stage's bf16)
 BIASES = (torch.bfloat16, torch.bfloat16, torch.float32)
-FIRST_LAYER = 1000  # ``DraftStages`` numbers its stages' MoE from here
+# ``DraftStages`` numbers its stages' MoE from here at one request a step (``MOE_LAYER0``)
+FIRST_LAYER = 1000
 POISON = 0xA5  # the byte an output buffer is filled with before a launch
 # The best exact choice among the experts a row's picks leave out may be this far over the worst
 # among the picked. A bf16 logit of 4 to 8 is up to 1/64 off the sum it rounds, which moves
@@ -284,7 +285,7 @@ def differ_between_ranks(tensors: dict, group, world: int) -> list:
 
 
 class TwoRequests:
-    """The draft's FFN of two requests a step -- one launch (``gfx950/t2/draft_ffn.py``) --
+    """The draft's FFN of two requests a step -- one launch (``gfx950/span/draft_ffn.py``) --
     behind the calls this check makes of the one-request FFN's launch object: attach,
     prepare a stage, run a stage. ``ready`` makes the launch once every stage is prepared,
     as ``DraftStages`` does (a collective set-up: every rank, at the same point)."""
@@ -300,12 +301,13 @@ class TwoRequests:
         return len(self.states) - 1
 
     def ready(self):
-        from sgl_amd_mono.deepseek_v4.gfx950.t2 import draft_ffn
-        from sgl_amd_mono.deepseek_v4.gfx950.t2 import draft_stage as stages
+        from sgl_amd_mono.deepseek_v4.gfx950.span import draft_ffn
+        from sgl_amd_mono.deepseek_v4.gfx950.span import draft_stage as stages
 
         a = self.args
         tensors = [draft_ffn.stage_tensors(state) for state in self.states]
-        launch = stages.ffn_launch(a["tp_size"])  # as the draft's stages build it
+        # as the draft's stages build it, for the step's rows
+        launch = stages.ffn_launch(a["tp_size"], ROWS)
         self.ffn = draft_ffn.DraftFfn(
             tensors,
             a["device"],
@@ -349,7 +351,7 @@ def main() -> int:
         type=int,
         default=1,
         choices=(1, 2),
-        help="requests a step (x 6 rows): the batch's template (t1: one request, t2: two)",
+        help="requests a step (x 6 rows): the rows the FFN's launches are built for",
     )
     ap.add_argument(
         "--steps", type=int, default=4, help="draft steps (each: the three stages)"
@@ -376,14 +378,12 @@ def main() -> int:
         sys.exit(f"check_draft_ffn: {world} ranks, the launch is built for TP{ref.TP}")
     from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-    if args.batch == 2:
-        from sgl_amd_mono.deepseek_v4.gfx950.t2 import draft_stage
-    else:
-        from sgl_amd_mono.deepseek_v4.gfx950.span import draft_stage
+    from sgl_amd_mono.deepseek_v4.gfx950.span import draft_host, draft_stage
 
-    if draft_stage.ROWS != ROWS:
+    if args.batch * draft_host.ROWS != ROWS:
         sys.exit(
-            f"check_draft_ffn: a draft block of {draft_stage.ROWS} rows, not {ROWS}"
+            f"check_draft_ffn: a draft step of {args.batch} request(s) is "
+            f"{args.batch * draft_host.ROWS} rows, not {ROWS}"
         )
     cf.serve_like_sglang()
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
@@ -399,7 +399,7 @@ def main() -> int:
     # ---- one launch object for the three stages, as DraftStages builds, attaches and
     # prepares it (its handles carry the launches compiled once each, as a served
     # step's do); every rank in one order
-    ffn = TwoRequests() if args.batch == 2 else draft_stage.ffn_launch(ref.TP)
+    ffn = TwoRequests() if args.batch == 2 else draft_stage.ffn_launch(ref.TP, ROWS)
     ffn.attach(
         tp_rank=rank, tp_size=ref.TP, group=group, device=dev, deadline_s=args.deadline
     )

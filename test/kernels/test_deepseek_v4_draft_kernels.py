@@ -1,6 +1,6 @@
 """The DeepSeek-V4-Pro draft's launches on gfx950 against SGLang's ops (RFC #43949), at the
 widths the draft serves (one request's block of 6 rows, and two requests' blocks: 12 rows, the
-two-request template's launches; TP8), under torchrun, on a made-up, non-zero draft (no served
+launches built for them; TP8), under torchrun, on a made-up, non-zero draft (no served
 model is needed).
 
 The launch chain of a draft step (``deepseek_v4/check_draft_chain.py``):
@@ -30,7 +30,7 @@ the draft's sampler entry does, against SGLang's ``MarkovSampleStep`` steps on b
 temperature 0 and above, plain, peaked and with ties: the tokens SGLang's and the same on
 every rank, the step logits SGLang's bits, the noise counter advanced once, then a graph
 replay on the other blocks, bit for bit against eager. At one request a block and at two
-(``--batch 2``: the two-request template's launch, the requests at temperatures of their own).
+(``--batch 2``: the launch built for two requests, the requests at temperatures of their own).
 
 Every comparison prints its measured value next to its bound. The comparisons themselves run
 without a GPU too (``--dry``): the chain's on the rules' own chain, which they must pass, and

@@ -67,8 +67,8 @@ SPAN = re.compile(
     r"(\d+) x 7 rows made span launches (.*)"
 )
 KIND = re.compile(r"(\w+) (\d+) of (\d+)")
-# the build's own word where a batch's template leaves the model's first layer to
-# SGLang's layer forward (two requests a step): nothing failed
+# the build's own word where the template, at a batch's rows, leaves the model's first
+# layer to SGLang's layer forward (two requests a step): nothing failed
 BY_DESIGN = (
     "verify steps of {batch} x 7 rows by design: the model's first layer runs "
     "SGLang's own layer forward"

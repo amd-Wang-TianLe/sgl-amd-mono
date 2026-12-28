@@ -3,14 +3,14 @@
 6 rows; ``--batch 2``: two requests' blocks, 12 rows; TP8) on gfx950: the embedding launch, then
 for each of the three stages boundary A, the attention core, the tail (wo_b + TP8 sum + boundary
 B) and the FFN's launches (two at one request, one at two), then SGLang's final ``post`` -- built
-and called as a served draft step does (``gfx950/span/draft_stage.py``, or ``t2``'s at two
-requests: ``DraftStages`` and its ``forward``), on a made-up, non-zero model and steps.
+and called as a served draft step does (``gfx950/span/draft_stage.py``, built for the step's
+rows: ``DraftStages`` and its ``forward``), on a made-up, non-zero model and steps.
 
 ``check_draft_ffn.py`` checks the FFN's launches alone. This one checks what leaves every launch
 of the chain, against SGLang's ops on the launch's own inputs (so that a launch is held to its own
 bound and an error is reported where it starts), and the chain's end against a reference chain:
 
-1. the embedding (``t1/draft_embed.py``), bit for bit against the lookup in the whole table,
+1. the embedding (``span/draft_embed.py``), bit for bit against the lookup in the whole table,
    repeated to the 4 streams (declared bitwise);
 2. boundary A and the tail's boundary B, twice: against SGLang's ``apply_mhc_post_pre_boundary``
    (the fused post + pre + norm, as ``check_span.py`` / ``check_span_post.py`` call it: reduction
@@ -18,7 +18,7 @@ bound and an error is reported where it starts), and the chain's end against a r
    (``NonCudaDSparkMixin.forward``: ``hc_post``, ``hc_pre``, the norm), which round the
    collapsed row where the launch does not: the arithmetic the draft changes on purpose,
    measured where it is made;
-3. the attention core (``t1/draft_attn.py``) step by step -- wq_a and wkv, q_norm + wq_b, the
+3. the attention core (``span/draft_attn.py``) step by step -- wq_a and wkv, q_norm + wq_b, the
    rows it writes into the stage's ring, the attention with the sink and the inverse RoPE, wo_a
    -- each on the launch's own output of the step before, and from the stage's input to wo_a's
    output in one; the ring outside the step's rows is to be left as it was;
@@ -128,8 +128,8 @@ from sgl_amd_mono.deepseek_v4 import draft as spec  # noqa: E402
 
 F32, F64, BF16 = ref.F32, ref.F64, ref.BF16
 BLOCK = 6  # a request's draft block: its rows a step
-# the requests a step and the step's rows (``--batch``: 1, the template t1; 2, t2); the
-# template's ``draft_stage.ROWS`` is checked before a launch
+# the requests a step and the step's rows (``--batch``: 1 or 2); the draft host's rows a
+# request (``draft_host.ROWS``) are checked before a launch
 BATCH, ROWS = 1, BLOCK
 STAGES = 3
 HC = cs.HC
@@ -2240,7 +2240,7 @@ class Tapped:
 
 def ffn_outs(ds) -> list:
     """The stages' FFN outputs: the chain's own buffers at one request, the FFN launch's
-    runtime's at two (``t2/draft_ffn.DraftFfn.out``)."""
+    runtime's at two (``draft_ffn.DraftFfn.out``)."""
     return ds.f if BATCH == 1 else ds.ffn.out
 
 
@@ -2298,7 +2298,7 @@ def main() -> int:
         type=int,
         default=1,
         choices=(1, 2),
-        help="requests a step (x 6 rows): the batch's template (t1: one request, t2: two)",
+        help="requests a step (x 6 rows): the rows the chain's launches are built for",
     )
     ap.add_argument(
         "--steps",
@@ -2358,15 +2358,12 @@ def main() -> int:
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.deepseek_v4 import layer_state
+    from sgl_amd_mono.deepseek_v4.gfx950.span import draft_host, draft_stage
 
-    template = spec.TEMPLATE_OF[BATCH]
-    draft_stage = importlib.import_module(
-        f"sgl_amd_mono.deepseek_v4.gfx950.{template}.draft_stage"
-    )
-    if draft_stage.ROWS != ROWS:
+    if BATCH not in spec.BATCHES or BATCH * draft_host.ROWS != ROWS:
         sys.exit(
-            f"check_draft_chain: {template}'s draft step is {draft_stage.ROWS} rows, "
-            f"not {ROWS}"
+            f"check_draft_chain: the draft's steps are of {spec.BATCHES} request(s) x "
+            f"{draft_host.ROWS} rows, not {BATCH} request(s) and {ROWS} rows"
         )
     cf.serve_like_sglang()
     mhc_calls = noted(count_mhc_calls)
@@ -2384,8 +2381,8 @@ def main() -> int:
             print(text, flush=True)
 
     say(
-        f"draft chain: {BATCH} request(s) a step ({ROWS} rows), the template {template}'s "
-        "launches; making the draft and the steps"
+        f"draft chain: {BATCH} request(s) a step, the launches built for {ROWS} rows; "
+        "making the draft and the steps"
     )
     model = make_model(rank, dev)
     steps = make_steps(args.steps, dev)
@@ -2409,14 +2406,14 @@ def main() -> int:
     )
     say("draft chain: building the launches (DraftStages)")
     ds = draft_stage.DraftStages(
-        served_like(model, dev), None, args.deadline, {}, rank, ref.TP, group
+        served_like(model, dev), None, args.deadline, {}, rank, ref.TP, group, ROWS
     )
     torch.cuda.synchronize()
     dist.barrier(group=group)
     core, routes = [], []
-    # the FFN's call and its route, by template: one request's two launches behind
-    # ``run_ffn`` (the route read back with ``last_route``), two requests' one launch behind
-    # ``DraftFfn.run`` (the route in the launch's own outputs)
+    # the FFN's call and its route, by the requests a step: one request's two launches
+    # behind ``run_ffn`` (the route read back with ``last_route``), two requests' one launch
+    # behind ``DraftFfn.run`` (the route in the launch's own outputs)
     ffn_call = "run_ffn" if BATCH == 1 else "run"
     da, run_ffn = ds.da, getattr(ds.ffn, ffn_call)
 

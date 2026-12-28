@@ -90,7 +90,7 @@ X_OUT_COS = spec.NUMERICS.bound("layer.x_out.cosine")
 X_OUT_REL = spec.NUMERICS.bound("layer.x_out.rel")
 
 
-# the requests a step and its rows (``--batch``: 1, the template t1; 2, t2)
+# the requests a step and its rows (``--batch``: 1 or 2), which the launch is built for
 BATCH, ROWS = 1, ref.TOKENS
 
 
@@ -478,7 +478,7 @@ def main() -> int:
         type=int,
         default=1,
         choices=(1, 2),
-        help="requests a step (x 7 rows): the batch's template (t1: one request, t2: two)",
+        help="requests a step (x 7 rows): the rows the span is built for",
     )
     ap.add_argument(
         "--variants",

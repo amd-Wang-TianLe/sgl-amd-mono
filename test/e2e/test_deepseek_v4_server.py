@@ -156,6 +156,11 @@ PASSKEY = "4861372950"
 # its first request ended, in six runs -- five at this length, one of the two prompts
 # whole at 4,500 tokens --, which leaves it 177 or more.)
 STAGGER, STAGGER_ALONE = (48, 200), (16, 135)
+# A span kernel's name holds the rows it is built for (``dsv4_span_<launch>_s<rows>_``,
+# the assembled launches and the ones written by hand alike). The rows of the kernels of
+# two requests a step: the verify step's 14, the draft's 12
+SPAN_KERNEL_ROWS = re.compile(r"dsv4_span_[a-z0-9_]+?_s(\d+)_")
+TWO_REQUESTS_ROWS = (2 * TOKENS, 2 * (TOKENS - 1))
 
 
 def _token_routed_layers() -> range:
@@ -838,12 +843,14 @@ class TestMonokernelFault(CustomTestCase):
         )
         for name in stopped:
             self.assertIn("_fault1_1_5000", name, stopped)
-            # a kernel of the two-request template: a step of one request stopped none
-            self.assertTrue(name.startswith("dsv4_t2_"), stopped)
+            # a span kernel built for the rows of two requests a step: a step of one
+            # request stopped none
+            rows = SPAN_KERNEL_ROWS.match(name)
+            self.assertTrue(rows and int(rows.group(1)) in TWO_REQUESTS_ROWS, stopped)
         # and the post launch of two requests (the one written by hand) among them: the
         # stalled rank's own, or the one its peers stop in, waiting for its sums
         self.assertTrue(
-            any(n.startswith("dsv4_t2_post2_s14_") for n in stopped), stopped
+            any(n.startswith("dsv4_span_post2_s14_") for n in stopped), stopped
         )
 
 

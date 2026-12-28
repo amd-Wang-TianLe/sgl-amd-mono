@@ -42,7 +42,7 @@ WRONG_SITE = 4  # check_span_guard.py's exit code: the injected site is another 
 FIRST = (1, "wob:wait o")
 HANDOFF = (23, "n_fronta:wait A.x")
 # two requests a step: the post launch's first wait is the same one (its sites are named by
-# ``gfx950/t2/fault.py``), the draft FFN's is the router's wait for the gate's partial sums
+# ``gfx950/span/fault.py``), the draft FFN's is the router's wait for the gate's partial sums
 DRAFT_FFN_FIRST = (1, "route:in-body")
 
 
@@ -193,8 +193,8 @@ class TestMonoDeepseekV4SpanGuard(CustomTestCase):
     # ---- two requests a step: the launches written by hand
     def test_clean_run_finishes_every_rank_at_two_requests(self):
         for launch, kernel, rows in (
-            ("post", "dsv4_t2_post2_s14_", 14),
-            ("dffn", "dsv4_t2_dffn_s12_", 12),
+            ("post", "dsv4_span_post2_s14_", 14),
+            ("dffn", "dsv4_span_dffn_s12_", 12),
         ):
             stop, rc, done = self._spawn(launch, "128", None, 0, 900, batch=2)
             self.assertEqual(set(stop), set(range(TP)), f"{launch}: a rank hung")
@@ -210,13 +210,13 @@ class TestMonoDeepseekV4SpanGuard(CustomTestCase):
             stop, rc, done = self._spawn("post", variant, FIRST, after, 420, batch=2)
             self._assert_fault(stop, rc, done, after, tag)
             # the launch that stopped is the two-request one, with the injection built in
-            self._assert_launched("dsv4_t2_post2_s14_", 2, 14, f"1_1_{after}", tag)
+            self._assert_launched("dsv4_span_post2_s14_", 2, 14, f"1_1_{after}", tag)
 
     def test_fault_stops_every_rank_of_the_draft_ffn_at_two_requests(self):
         tag = "draft FFN at two requests/first/3"
         stop, rc, done = self._spawn("dffn", "128", DRAFT_FFN_FIRST, 3, 420, batch=2)
         self._assert_fault(stop, rc, done, 3, tag)
-        self._assert_launched("dsv4_t2_dffn_s12_", 2, 12, "1_1_3", tag)
+        self._assert_launched("dsv4_span_dffn_s12_", 2, 12, "1_1_3", tag)
 
 
 if __name__ == "__main__":

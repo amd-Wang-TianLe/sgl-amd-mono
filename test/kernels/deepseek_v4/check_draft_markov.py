@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the DeepSeek-V4-Pro draft's sampled Markov block launch (``gfx950/span/draft_markov.py``:
-the six steps of one request's draft block in one launch; ``--batch 2``:
-``gfx950/t2/draft_markov.py``, two requests' blocks in one launch) on gfx950 at TP8, against
-SGLang's own steps.
+the six steps of one request's draft block in one launch; ``--batch 2``: the launch built
+for two requests, their blocks in one launch) on gfx950 at TP8, against SGLang's own steps.
 
 The launch is built and called as the draft's sampler entry does (``draft_sampler._Sampler``: a
 ``MarkovRunner`` with its launch compiled once, the anchor a strided view of the block's ids),
@@ -70,7 +69,7 @@ GAMMA, DIM = 6, 512  # ``draft_markov.GAMMA`` / ``DIM``: checked before a launch
 assert NUMERICS.bound("markov.tokens.max_abs") == 0.0
 assert NUMERICS.bound("markov.step_logits.max_abs") == 0.0
 VOCAB = 129280  # config.vocab_size
-# requests a block (``--batch``): a batch the draft's sampler serves (``TEMPLATE_OF``)
+# requests a block (``--batch``): a batch the draft's sampler serves (``BATCHES``)
 BATCH = 1
 KEY = 0x2D2A9C317E44B1F3 ^ 12345  # a noise key (64 bits)
 KINDS = ("plain", "peaked", "ties")
@@ -338,7 +337,7 @@ def main() -> int:
         type=int,
         default=1,
         choices=(1, 2),
-        help="requests a block: the batch's template (t1: one request, t2: two)",
+        help="requests a block: the batch the launch is built for",
     )
     ap.add_argument("--blocks", type=int, default=12, help="draft blocks")
     ap.add_argument("--replays", type=int, default=30)
@@ -374,8 +373,12 @@ def main() -> int:
 
     from sgl_amd_mono.deepseek_v4 import draft_sampler
 
-    template = draft_sampler.TEMPLATE_OF[BATCH]
-    markov = draft_sampler._markov(template)
+    if BATCH not in draft_sampler.BATCHES:
+        sys.exit(
+            "check_draft_markov: the draft's sampler serves blocks of "
+            f"{draft_sampler.BATCHES} request(s), not of {BATCH}"
+        )
+    markov = draft_sampler._markov()
     if (markov.GAMMA, markov.DIM) != (GAMMA, DIM):
         sys.exit(
             f"check_draft_markov: a block of {markov.GAMMA} steps at rank {markov.DIM}, "
@@ -412,7 +415,7 @@ def main() -> int:
     width = VOCAB // world
     start = rank * width
     say(
-        f"draft markov: {BATCH} request(s) a block, the template {template}'s launch; "
+        f"draft markov: {BATCH} request(s) a block, the launch built for them; "
         "making the tables and the blocks"
     )
     w1, w2 = make_tables(dev, width, start)

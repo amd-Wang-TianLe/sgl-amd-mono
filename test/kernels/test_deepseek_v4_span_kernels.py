@@ -1,7 +1,7 @@
 """The DeepSeek-V4-Pro span launches (a span of a layer in one launch: the glue's
 ``layer_launch`` / ``span_host`` over the template's assembler and the group modules' groups) against
-SGLang's ops, on made-up, non-zero steps of one request and of two (``--batch``: the template of
-one request a step, ``t1``, and of two, ``t2``; no served model is needed):
+SGLang's ops, on made-up, non-zero steps of one request and of two (``--batch``: the template
+built for the step's rows, 7 at one request a step and 14 at two; no served model is needed):
 
 - ``pre`` (boundary A, front A / B, the compressor with its block tails), on one GPU
   (``deepseek_v4/check_span.py``): on an HCA and a CSA layer, every output and pool row of a step

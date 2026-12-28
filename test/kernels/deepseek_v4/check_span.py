@@ -10,11 +10,12 @@ tails (``attn_comp`` built with both tails), on one TP8 rank. One GPU, one proce
 and a CSA layer and 7 rows (one request a step), or 14 (``--batch 2``: the stage launches exist
 for one request a step, so there they are run a request at a time, on each request's rows):
 
-1. the launch as the glue builds and calls it: ``layer_launch.host_build`` (the batch's
-   template, ``gfx950/span/layer_host.build`` -> ``span_host.SpanHost`` over the group modules' groups and
-   binders), ``attach`` on a family state of this rank alone (``pre`` has no sum across the
-   ranks), ``compile``, ``prepare`` on the layer's tensors (SGLang's names), ``run`` on the
-   step's inputs and pools as ``LayerForward`` hands them; then, each step:
+1. the launch as the glue builds and calls it: ``layer_launch.host_build`` (the span
+   template at the batch's rows, ``gfx950/span/layer_host.build`` -> ``span_host.SpanHost``
+   over the group modules' groups and binders), ``attach`` on a family state of this rank
+   alone (``pre`` has no sum across the ranks), ``compile``, ``prepare`` on the layer's
+   tensors (SGLang's names), ``run`` on the step's inputs and pools as ``LayerForward``
+   hands them; then, each step:
    - boundary A against SGLang's ``apply_mhc_post_pre_boundary`` (aiter's fused post + pre +
      input norm, what a gfx950 server runs) on the same inputs: the four tensors within the
      bounds of a floating tensor (``attn_ref.within``), and whether they are equal;
@@ -434,7 +435,7 @@ def main() -> int:
         type=int,
         default=1,
         choices=(1, 2),
-        help="requests a step (x 7 rows): the batch's template (t1: one request, t2: two)",
+        help="requests a step (x 7 rows): the rows the span is built for",
     )
     ap.add_argument("--trials", type=int, default=3, help="steps a layer")
     ap.add_argument("--replays", type=int, default=30)

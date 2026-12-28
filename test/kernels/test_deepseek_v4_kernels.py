@@ -79,7 +79,7 @@ class TestMonoDeepseekV4Kernels(CustomTestCase):
         self._check("check_draft_ffn", "--replays", "100")
 
     def test_draft_ffn_of_two_requests(self):
-        # the draft's FFN at two requests a step: one launch (the template t2)
+        # the draft's FFN at two requests a step: one launch (``span/draft_ffn.py``)
         self._check("check_draft_ffn", "--batch", "2", "--replays", "100")
 
 

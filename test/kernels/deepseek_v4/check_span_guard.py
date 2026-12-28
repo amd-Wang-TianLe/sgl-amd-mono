@@ -10,11 +10,11 @@ appends a line to this rank's progress file. The first launch runs under the def
 and ends in a barrier, so the short deadline times a steady state, not a rank that traces its
 kernel later than the others. ``--launch cross``: the cross-layer launch (a layer's back half
 and the next layer's front half); ``--launch post``: the ``post`` span alone, with ``--batch
-2`` the one of two requests a step (written by hand: ``gfx950/t2/post_launch.py``); ``--launch
-dffn``: the draft's FFN launch of two requests (``gfx950/t2/draft_ffn.py``), its stages made as
+2`` the one of two requests a step (written by hand: ``gfx950/span/post_launch.py``); ``--launch
+dffn``: the draft's FFN launch of two requests (``gfx950/span/draft_ffn.py``), its stages made as
 ``check_draft_ffn.py --batch 2`` makes them. ``--expect group:label`` names the wait the injected
 site must be (the kernel's sites are numbered in trace order: ``Built.sites``, and for the two
-launches written by hand ``gfx950/t2/fault.py``'s record); another wait there exits 4 before any
+launches written by hand ``gfx950/span/fault.py``'s record); another wait there exits 4 before any
 launch. The layers and the step are ``check_cross_layer.py``'s (random tensors in SGLang's loaded
 layouts: this test checks the fail-stop at a wait, not numerics).
 """
@@ -128,16 +128,16 @@ def draft_ffn(args, rank: int, tp: int, dev, cpu) -> None:
     loop. The stages' MoE and the rows are ``check_draft_ffn.py --batch 2``'s."""
     import check_draft_ffn as df
 
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import draft_ffn as DF
-    from sgl_amd_mono.deepseek_v4.gfx950.t2 import draft_stage
+    from sgl_amd_mono.deepseek_v4.gfx950.span import draft_ffn as DF
+    from sgl_amd_mono.deepseek_v4.gfx950.span import draft_host, draft_stage
 
-    rows = draft_stage.ROWS
+    rows = args.batch * draft_host.ROWS  # the step's rows: its requests' blocks
     df.ROWS, df.BIASES = rows, (torch.bfloat16,) * len(df.BIASES)
     tensors = [
         DF.stage_tensors(df.make_stage(stage, rank, dev)[0])
         for stage in range(len(df.BIASES))
     ]
-    launch = draft_stage.ffn_launch(tp)  # as the draft's stages build it
+    launch = draft_stage.ffn_launch(tp, rows)  # as the draft's stages build it
     ffn = DF.DraftFfn(
         tensors, dev, rank, tp, cpu, FIRST_DEADLINE_S, rows, launch=launch
     )
@@ -166,8 +166,8 @@ def main():
         type=int,
         default=1,
         choices=(1, 2),
-        help="requests a step: ``post`` at 2 is the two-request template's launch; the "
-        "cross-layer launch is of one request, ``dffn`` of two",
+        help="requests a step: ``post`` at 2 is the launch written by hand for two "
+        "requests' rows; the cross-layer launch is of one request, ``dffn`` of two",
     )
     ap.add_argument("--variant", default="128", choices=tuple(cx.VARIANTS))
     ap.add_argument("--rank", type=int, required=True)
