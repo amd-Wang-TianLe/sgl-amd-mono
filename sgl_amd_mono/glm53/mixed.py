@@ -68,6 +68,13 @@ SGLANG_READS = {
     "srt/model_executor/forward_batch_info.py": ("out_cache_loc",),
     "srt/runtime_context.py": ("get_parallel", '"tp_rank"', '"tp_size"'),
     "srt/utils/common.py": ("BumpAllocator",),
+    # the step's plan and the build's context, as the framework hands them over
+    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+        "key",
+        "rows",
+        "state",
+        "copies",
+    ),
 }
 
 
