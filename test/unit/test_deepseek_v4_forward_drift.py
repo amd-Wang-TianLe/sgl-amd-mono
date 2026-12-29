@@ -139,9 +139,12 @@ PINNED = {
     # SGLang #59985: the two second-stream branches are passed over when the method
     # is called with skip_shared_experts. Both want the shared experts not fused; a
     # served layer has them fused (layer_state.moe_blockers), so it takes neither,
-    # with the argument or without, and reaches forward_normal as before
+    # with the argument or without, and reaches forward_normal as before.
+    # SGLang #60361: the branch of an all-to-all MoE backend first tries the NPU's
+    # MegaMoE with fused shared experts; a served server has no such backend
+    # (layer_launch.server_blockers) and never enters that branch
     ("srt/models/deepseek_v2.py", "DeepseekV2MoE.forward"): (
-        "b62b1c5bb623c085",
+        "1f27db2976d68e6e|b62b1c5bb623c085",
         "the post launch's FFN half (the router, the experts, the ranks' sum)",
     ),
     # SGLang #56874: the shared experts on a second stream next to the routed ones,
