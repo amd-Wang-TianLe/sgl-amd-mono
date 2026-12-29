@@ -1020,6 +1020,9 @@ FAULT_TOKENS = 4096
 FAULT = re.compile(r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))")
 # the card of the server's a fault is on, in ROCm's line that names its address
 FAULT_CARD = re.compile(r"GPU index: (\d+), faulting addr: (0x[0-9a-fA-F]+)")
+# the kernel that line names, and how this model's launches are named
+FAULT_KERNEL = re.compile(r"faulting addr: 0x[0-9a-fA-F]+, kernel: ([^\]\s]+)")
+LAUNCH_KERNEL = re.compile(r"glm53_flash_(?:layer|tail)_")
 # the time of a line the server stamps
 STAMP = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 EARLY = (
@@ -1133,10 +1136,22 @@ class TestMonokernelFault(CustomTestCase):
             self.assertTrue(faults, log[-2000:])
             self.assertEqual(set(faults) - {"0x0", "(nil)"}, set(), faults)
             # and they are the stalled launch's: the server's steps stood for the
-            # wait's deadline (60 s) before the first of them, and every rank's card
-            # has one (the stalled rank's and each of its peers')
+            # wait's deadline (60 s) before the first of them, ROCm names them on
+            # cards of the server's, and the kernel it names is a launch of this
+            # model. Not every rank's card has one: SGLang kills its other
+            # schedulers once the first has died, so a peer that has not reached
+            # its own stop by then leaves no line. That every rank stops by itself
+            # is the fail-stop case of the kernel tests, which run without that
+            # parent
             self.assertGreaterEqual(_stalled(log), 50, log[-2000:])
-            self.assertEqual(_fault_cards(log), set(range(RANKS)), faults)
+            cards = _fault_cards(log)
+            self.assertTrue(cards, faults)
+            self.assertEqual(cards - set(range(RANKS)), set(), faults)
+            kernels = FAULT_KERNEL.findall(log)
+            self.assertTrue(kernels, faults)
+            self.assertEqual(
+                [k for k in kernels if not LAUNCH_KERNEL.search(k)], [], kernels
+            )
         finally:
             terminate_and_kill_process_tree(process)
             for f in logs:
