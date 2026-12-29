@@ -5,9 +5,12 @@ dispatch records its call. An op takes only the weights its runtime's launch was
 built for. A launch takes its rows, its step's tables and its layer's caches only in
 the shape, type and layout the kernel reads, and refuses any other before it
 dispatches; the tail's launch likewise. The step rows the spec allocates pass at
-every width a launch is built for."""
+every width a launch is built for. And what a key's launch is built with: every
+field of the key and the formats of the FP8 checkpoint as SGLang serves it, as
+``build_launch`` hands them to the kernel builder, here a stand-in that records."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -324,3 +327,112 @@ def test_the_tail_refuses_rows_that_are_not_its_launchs_before_it_dispatches():
     (args,) = rt.calls
     read = (x, logits, normed, op.w.g_norm, op.w.w_head)
     assert {t.data_ptr() for t in read} <= set(args)
+
+
+KERNEL = "sgl_amd_mono.glm53.gfx942.kernel"
+
+
+def _built(monkeypatch, **build):
+    """What ``build_launch`` hands the kernel builder for ``_runtime``'s key with
+    ``build``: its positional arguments and its keywords. The kernel module is a
+    stand-in whose builder records its call, so no kernel is traced and neither
+    FlyDSL nor AITER is imported."""
+    calls = []
+
+    def build_glm5_monokernel(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "launch"
+
+    kernel = ModuleType(KERNEL)
+    kernel.build_glm5_monokernel = build_glm5_monokernel
+    # build_launch imports the builder where it builds: it finds this module
+    monkeypatch.setitem(sys.modules, KERNEL, kernel)
+    assert runner.build_launch(_runtime(**build).key) == "launch"
+    ((args, kwargs),) = calls
+    return args, kwargs
+
+
+def test_a_launch_is_built_with_its_keys_fields_and_the_fp8_formats(monkeypatch):
+    # an FP8 layer's key with each field off its default and no two alike: one that
+    # is dropped, fixed or taken from another shows in what the builder is handed
+    args, built = _built(
+        monkeypatch,
+        launches_per_step=57,
+        with_indexer=True,
+        index_max_seq=8192,
+        kv_fp8=True,
+        fault_site=3,
+        fault_after=5,
+        stop=False,
+        dense=6,
+        tokens=True,
+        vocab_rows=VOCAB_ROWS,
+    )
+    # the rows, this rank's heads (the checkpoint's 64 at TP8), the TP size and the
+    # 2048 keys a row attends
+    assert args == (W, 8, 8, 2048)
+    assert built == dict(
+        launches_per_step=57,
+        with_indexer=True,
+        index_max_seq=8192,
+        # the FP8 checkpoint as SGLang serves it: block-128 attention weights, and
+        # the MLA cache in AITER's layout, E4M3 for this key
+        attention_weight="fp8_block128",
+        kv_cache_layout="atom",
+        kv_cache_dtype="fp8",
+        # this rank's intermediates (the checkpoint's 2048 at TP8), and W_UV's scale
+        # blocks of 128 rows
+        inter=256,
+        output_heads=8,
+        uv_scale_rows=128,
+        # SGLang's index cache, which a launch that runs the indexer reads: pages of
+        # 64 tokens, a token's 128 key bytes in (16, 16) tiles and its f32 scale
+        index_paged=True,
+        index_block_size=64,
+        index_block_bytes=64 * (128 + 4),
+        index_shuffled=True,
+        fp8_shuffled=True,
+        fault_site=3,
+        fault_after=5,
+        stop=False,
+        dense_experts=6,
+        tokens=True,
+        vocab_rows=VOCAB_ROWS,
+        tail=False,
+        # block-FP8 experts
+        expert_mxfp4=False,
+        atom_experts=False,
+        native_fp4_mfma=False,
+        act_fp4=False,
+    )
+
+
+def test_a_launch_without_an_indexer_is_built_to_read_no_index_cache(monkeypatch):
+    # _runtime's own key: no indexer, and a bf16 MLA cache
+    _, built = _built(monkeypatch)
+    for name in ("with_indexer", "index_paged", "index_shuffled"):
+        assert built[name] is False
+    assert built["kv_cache_dtype"] == "bf16"
+
+
+def test_the_tails_launch_is_built_on_its_ranks_lm_head_rows(monkeypatch):
+    _, built = _built(monkeypatch, head=True, vocab_rows=VOCAB_ROWS)
+    assert built["tail"] is True and built["vocab_rows"] == VOCAB_ROWS
+
+
+@pytest.mark.parametrize(
+    "build, experts",
+    [
+        # block-FP8 experts, whatever native_fp4 says
+        (dict(), (False, False, False, False)),
+        (dict(native_fp4=True), (False, False, False, False)),
+        # MXFP4 experts: with MXFP4 rows too, or with MXFP8 rows on the FP4 MFMA in
+        # ATOM's layout
+        (dict(mxfp4=True), (True, False, False, True)),
+        (dict(mxfp4=True, native_fp4=True), (True, True, True, False)),
+    ],
+)
+def test_a_launch_is_built_for_its_keys_expert_format(monkeypatch, build, experts):
+    _, built = _built(monkeypatch, **build)
+    names = ("expert_mxfp4", "atom_experts", "native_fp4_mfma", "act_fp4")
+    assert tuple(built[name] for name in names) == experts
