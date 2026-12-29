@@ -15,9 +15,7 @@ sizes (``build_flash_kernel``'s ``SC`` and ``SY``), the step-input table
 
 from __future__ import annotations
 
-import os
 from functools import partial
-from pathlib import Path
 from typing import Optional, Union
 
 import msgspec
@@ -133,16 +131,6 @@ class FlashKdaState(msgspec.Struct, frozen=True):
 KDA_ARGS = 21
 
 
-def ensure_writable_flydsl_cache() -> None:
-    """Point FlyDSL at a writable cache (aiter sets a read-only one)."""
-    cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
-    if cur and os.access(cur, os.W_OK):
-        return
-    path = Path.home() / ".flydsl" / "cache"
-    path.mkdir(parents=True, exist_ok=True)
-    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(path)
-
-
 class FlashRuntime:
     """The compiled launch for one (width, kind) plus the state its layers share:
     scratch mailboxes, the symmetric peer buffer, and the guard block, whose word 0
@@ -156,7 +144,6 @@ class FlashRuntime:
 
         from .kernel import build_flash_kernel
 
-        ensure_writable_flydsl_cache()
         self.key, self.width, self.rank = key, key.rows, rank
         # (kernel side) the launcher and its layouts: ``sc`` and ``sy`` size the
         # scratch and the peer buffer below. A launch whose plan does not fit
