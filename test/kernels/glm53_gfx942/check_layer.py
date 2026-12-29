@@ -379,7 +379,7 @@ def make_step(positions: list, requests: list, pages: Pages, device):
     """The step tables of rows at ``positions`` (None: a pad row) in ``requests``,
     and the top-k the shared layers before the first indexer layer read: each live
     row's 2048 KV slots (all its keys when it has fewer), spread over its keys."""
-    from sgl_amd_mono.glm53.gfx942.runner import Glm53Step
+    from sgl_amd_mono.glm53.gfx942.runner import Glm53Step, topk_entries
 
     g = _gen(5, device)
     W = len(positions)
@@ -387,7 +387,7 @@ def make_step(positions: list, requests: list, pages: Pages, device):
     indptr = [0]
     for c in counts:
         indptr.append(indptr[-1] + c)
-    topk = torch.zeros(W * TOPK + 1, dtype=torch.int32, device=device)
+    topk = torch.zeros(topk_entries(W), dtype=torch.int32, device=device)
     for s, p in enumerate(positions):
         if p is None:
             continue

@@ -40,6 +40,14 @@ INDEX_PAGE_BYTES = INDEX_PAGE_TOKENS * (INDEX_DIM + 4)
 KV_ROW = KV_LORA + PE_DIM
 
 
+def topk_entries(width: int) -> int:
+    """The int32 entries of a ``width``-row step's top-k buffer, as the spec
+    allocates it: ``TOPK`` a row and a last one, which takes the copies of a row's
+    unused keys (``tables.step_rows``). ``Glm53LayerOp.launch`` takes this count and
+    no other."""
+    return width * TOPK + 1
+
+
 class Glm53Build(msgspec.Struct, frozen=True):
     """One compiled launch: the row width, TP size, the kind's layers per step,
     whether it runs the indexer (scoring up to ``index_max_seq`` keys a row),
@@ -171,7 +179,7 @@ class Glm53Step(msgspec.Struct, frozen=True):
     int64 positions and MLA slots (-1: a pad row), int32 ``indptr`` [W + 1] (row
     s attends keys indptr[s] ..< indptr[s + 1]), int32 request rows of
     ``page_table`` (SGLang's int32 64-token page table), and the int32 top-k
-    buffer the indexer layers write and the others read."""
+    buffer [``topk_entries(W)``] the indexer layers write and the others read."""
 
     positions: torch.Tensor
     slots: torch.Tensor
@@ -354,8 +362,7 @@ class Glm53LayerOp:
         _check("slots", step.slots, (W,), torch.int64)
         _check("indptr", step.indptr, (W + 1,), torch.int32)
         _check("req_ids", step.req_ids, (W,), torch.int32)
-        if step.topk.dtype != torch.int32 or step.topk.numel() < W * TOPK:
-            raise ValueError("needs an int32 top-k buffer of W x 2048 entries")
+        _check("top-k", step.topk, (topk_entries(W),), torch.int32)
         pt = step.page_table
         if pt.dtype != torch.int32 or pt.dim() != 2 or pt.stride(1) != 1:
             raise ValueError("needs an int32 page table with contiguous rows")

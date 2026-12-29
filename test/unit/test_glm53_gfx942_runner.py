@@ -73,7 +73,7 @@ def _step(**kw):
         indptr=torch.zeros(W + 1, dtype=torch.int32),
         req_ids=torch.arange(W, dtype=torch.int32),
         page_table=torch.zeros(W, 3, dtype=torch.int32),
-        topk=torch.zeros(W * runner.TOPK, dtype=torch.int32),
+        topk=torch.zeros(runner.topk_entries(W), dtype=torch.int32),
     )
     return runner.Glm53Step(**{**step, **kw})
 
@@ -129,6 +129,8 @@ def test_a_launch_takes_the_step_the_spec_allocates(width):
     op = runner.Glm53LayerOp(rt, _weights(), 0)
     _launch(op, _rows(width), step, _kv())
     assert len(rt.calls) == 1
+    # one count of entries, where the buffer is allocated and where it is checked
+    assert step.topk.shape == (runner.topk_entries(width),)
 
 
 def test_an_indexer_launch_reads_the_index_cache_and_its_pointer_table():
@@ -163,6 +165,8 @@ def test_an_fp8_launch_takes_the_fp8_mla_cache():
 
 
 WIDE_KV = torch.zeros(5, 2 * runner.KV_ROW, dtype=BF16)
+TOPK_ENTRY = torch.zeros(1, dtype=torch.int32)
+TOPK_PAIRS = torch.zeros(2 * runner.topk_entries(W), dtype=torch.int32)
 REFUSED = {
     # the rows
     "h of another width": (dict(h=torch.zeros(W + 1, HIDDEN, dtype=BF16)), "needs h"),
@@ -182,13 +186,22 @@ REFUSED = {
         dict(step=dict(req_ids=torch.arange(W, dtype=torch.int64))),
         "req_ids",
     ),
+    # the top-k buffer: contiguous int32 [W * 2048 + 1], as the spec allocates it
     "an int64 top-k buffer": (
-        dict(step=dict(topk=torch.zeros(W * runner.TOPK, dtype=torch.int64))),
-        "top-k buffer",
+        dict(step=dict(topk=torch.zeros(runner.topk_entries(W), dtype=torch.int64))),
+        "needs top-k",
     ),
-    "a top-k buffer one entry short": (
-        dict(step=dict(topk=torch.zeros(W * runner.TOPK - 1, dtype=torch.int32))),
-        "top-k buffer",
+    "the top-k layout of W x 2048 entries": (
+        dict(step=dict(topk=torch.zeros(W * runner.TOPK, dtype=torch.int32))),
+        "needs top-k",
+    ),
+    "an expanded top-k buffer": (
+        dict(step=dict(topk=TOPK_ENTRY.expand(runner.topk_entries(W)))),
+        "needs top-k",
+    ),
+    "a strided top-k buffer": (
+        dict(step=dict(topk=TOPK_PAIRS[::2])),
+        "needs top-k",
     ),
     "an int64 page table": (
         dict(step=dict(page_table=torch.zeros(W, 3, dtype=torch.int64))),
