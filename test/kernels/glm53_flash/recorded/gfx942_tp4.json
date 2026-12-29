@@ -1,5 +1,5 @@
 {
- "dense, 12 rows, verify 6, tp 4, experts tp": {
+ "dense, 12 rows, verify 6, tp 4": {
   "outputs": [
    "968d7b86a0b12f0a3c99ab5aa90e74a30791f245175c9e7a3f0e9eb9ae5ce977",
    "e1d9ee526f66b06caf2ec83fa59aecfcf2660e63b64e2fc1aa032c0426d4190d",
@@ -25,7 +25,7 @@
    ]
   ]
  },
- "dense, 6 rows, verify 6, tp 4, experts tp": {
+ "dense, 6 rows, verify 6, tp 4": {
   "outputs": [
    "c9595b1eaec01d2d8d4481edf650a0411917e0728cf880aed1f73720ec5471a6",
    "1fd4e3d5bb1bd45ad90f1022f8b7828bec31353d180ac53e60733370332708fa",
@@ -79,7 +79,7 @@
    []
   ]
  },
- "head, 12 rows, verify 1, tp 4, experts tp": {
+ "head, 12 rows, verify 1, tp 4": {
   "outputs": [
    "8efa837c5bad6c830ce697bf0fecf59e6c6d21ffc74b5312b575d439df6f2bbc"
   ],
@@ -90,7 +90,7 @@
    []
   ]
  },
- "head, 6 rows, verify 1, tp 4, experts tp": {
+ "head, 6 rows, verify 1, tp 4": {
   "outputs": [
    "df03dd8f5570b5ea7a367fcd96c9fc4b8c62b2a6c75e66fcf2d9177b074cfe1a"
   ],

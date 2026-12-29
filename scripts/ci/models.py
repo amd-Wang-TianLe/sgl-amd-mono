@@ -419,9 +419,10 @@ MODELS = {
     # own layers between the launches.
     "glm53_flash_mi300x": {
         "name": "GLM-5.3-Flash (MI300X)",
-        # the weekly run (Saturdays): its unit tests and, of its kernel tests, the
-        # card-less gfx942 compile (the on-card ones skip on the CI's MI355X nodes
-        # and are run by hand on MI300X)
+        # the weekly run (Saturdays) and the PR test of every change to it or to
+        # shared code: its unit tests and, of its kernel tests, the card-less gfx942
+        # compile (the on-card ones skip on the CI's MI355X nodes and are run by hand
+        # on MI300X)
         "weekly": True,
         "packages": ["glm53_flash"],
         "archs": [
@@ -435,6 +436,8 @@ MODELS = {
         "kernel_tests": [
             "test/kernels/test_glm53_flash_gfx942_compile.py",
             "test/kernels/test_glm53_flash_gfx942_kernels.py",
+            # the gfx942 forms of the shared helpers, on one MI300X card
+            "test/kernels/test_common_gfx942.py",
         ],
         # InferenceX's MI300X recipe (test/e2e/glm53_flash_mi300x_server.py); run by
         # hand on MI300X, as the kernel tests are

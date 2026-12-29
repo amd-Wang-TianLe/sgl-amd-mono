@@ -244,17 +244,22 @@ SGLANG_READS = {
 # steps only: the check runs on those and judges the values above against the same
 # bounds. A verify step does not write the state but SGLang's verify scratch, the
 # state after each draft token (``inter_rec``, ``inter_conv``), which is held to the
-# bounds of the dense launches' state. The committed state it leaves as it found it,
+# bounds of the dense launches' state on the KDA heads of every rank (the largest of
+# the ranks' distances is judged). The committed state it leaves as it found it,
 # to the bit (``committed``), and on its own FFN input rows a launch routes every
 # row to the experts SGLang's gate and top-k pick (``route_same_input_missed``: the
-# most of those 8 a row leaves out). gfx950's check reports none of these four.
+# most of those 8 a row leaves out, on the rank that leaves out most: with expert
+# parallel every rank routes for itself). gfx950's check reports none of these four.
 #
 # What an expert reads as FP8 the gfx942 launches quantize as SGLang does there: the
 # layer input and a routed expert's intermediate by AITER's per_1x128 (one f32 scale
 # a 128-wide block, its largest magnitude x f32(1 / 240)), the shared expert's
 # intermediate as AITER's fused clamp + SiLU + multiply makes it (the f32 product,
 # the scale its block's largest magnitude / 240). Their dense MLP runs on bf16
-# activations, as gfx950's (``gfx942/kernel.py``).
+# activations, as gfx950's (``gfx942/kernel.py``). So a gfx942 KDA launch's streams
+# and FFN input rows stay much closer to SGLang's than gfx950's, and gfx942 holds
+# them to bounds of its own on top of the ones below (``gfx942/admission.py``:
+# ``BOUNDS``); gfx950 states no such table and has none of its own.
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
@@ -295,6 +300,9 @@ NUMERICS = Numerics(
         # distance in excess of SGLang's, relative to SGLang's (median 1.7e-5, max
         # 1.95e-2 over 270 inputs)
         "head.logits_vs_fp32.rel": 0.06,
+        # the bounds an ISA has of its own (``BOUNDS`` in its ``admission.py``); an
+        # ISA without that table has none
+        **getattr(admission, "BOUNDS", {}),
     },
 )
 
@@ -424,8 +432,16 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             reasons.append(f"{name}: {e}")
     for i in _covered_layers(hf_config):
         layer = model.model.layers[i]
-        if "dsa" not in LAUNCHED and not (_dense(hf_config, i) or layer.is_linear_attn):
-            continue  # gfx942: SGLang's own layer runs it, whatever it holds
+        if "dsa" not in LAUNCHED and not layer.is_linear_attn:
+            if not _dense(hf_config, i):
+                continue  # gfx942: SGLang's own layer runs it, whatever it holds
+            # a dense layer runs as a launch, and no launch of this ISA runs sparse
+            # attention: the build has no weights of it to bind
+            reasons.append(
+                f"layer {i}: a dense layer with sparse attention; the launches run a "
+                "dense layer with KDA attention only"
+            )
+            continue
         if _dense(hf_config, i):
             try:
                 weights.dense_weights(layer, i, tp, {})
@@ -673,8 +689,14 @@ class _Built:
             idx = slots if slots.dtype == torch.int32 else slots.int()
             page_table = backend.full_attn_backend.forward_metadata.real_page_table
             # the DSA backend repeats a verify request's page-table row for each row;
-            # an eager step checks it (a graph replays without the host)
-            if V > 1 and not torch.cuda.is_current_stream_capturing():
+            # an eager step checks it (a graph replays without the host) where a
+            # sparse-attention launch reads the table: without one, SGLang's own
+            # layer reads its page table as it is
+            if (
+                V > 1
+                and "dsa" in LAUNCHED
+                and not torch.cuda.is_current_stream_capturing()
+            ):
                 check_verify_page_table(page_table[:S], V)
             plan.state["dsa_rows"] = (self.rows[W], page_table[:S])
             step = {

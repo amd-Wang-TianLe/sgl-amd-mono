@@ -25,8 +25,10 @@ checkpoint holds them; ``--check-dense``: the dense MLP's output
 against an f32 MLP on the launch's own FFN input; ``--check-embed``: the launch from
 the tokens equals the dense launch on the gathered embedding rows, and writes the
 spec's step tables (with ``--verify`` L: both in their verify form); ``--check-head``: the tail's logits against a torch tail and an
-f32 tail; ``--replays N``: a graph of ``--layers`` launches replays the eager step
-bitwise; ``--verify L`` (``kda``): an MTP verify launch of L rows a request
+f32 tail; ``--replays N``: a graph of ``--layers`` launches (with ``--verify`` L: of
+one verify launch) gives, in each of N replays on inputs of its own, the bytes an
+eager step makes of those inputs; ``--verify L`` (``kda``): an MTP verify launch of
+L rows a request
 equals its tokens' L decode launches bitwise; ``--chain N`` (with ``--verify L``,
 ``kda`` or ``dense``): N such steps in a row, every request committing a random
 1 .. L accepted rows after a step, against a decode chain of the same tokens: the
@@ -57,19 +59,25 @@ a NaN; ``--check-band`` (``kda``, ``dense``): pre-activations next to that overf
 where 1 + exp(-x) is finite and its reciprocal is below the smallest normal f32 (-88.5,
 -88, -87.5): the KDA conv SiLU, the beta gate, the output gate and both mHC post gates
 are the bits SGLang's own functions make of the launch's inputs (``band_gfx942.py``);
-``--shuffled`` (``--check-band`` on ``dense``; ``--check-embed`` with ``--verify`` L):
-the check's dense launches take AITER-shuffled FP8 weights, the layout a server's
-dense launches read (``FlashBuild.dense_shuffled``; without it they are row-major);
-``--report-kda`` (``kda``, ``dense``): a report that judges nothing, how many head
-outputs of the launch's KDA step are the bits of SGLang's whole KDA step on the same
-inputs;
-``--report-boundary`` (``ffn``, ``kda``, ``dense``): the same kind of report for
-the mHC boundaries (the owed post, the attention input, the FFN boundary), each
-against SGLang's function on the launch's own values (``boundary_gfx942.py``);
+``--shuffled`` (``--check-band``, ``--check-kda-step``, ``--check-boundary`` and
+``--digest`` on ``dense``; ``--check-embed`` with ``--verify`` L; ``--replays`` with
+``--verify`` L on ``dense`` or ``embed``): the check's dense launches take
+AITER-shuffled FP8 weights, the layout a server's dense launches read
+(``FlashBuild.dense_shuffled``; without it they are row-major);
+``--check-kda-step`` (``kda``, ``dense``): the launch's KDA step on weights, inputs
+and a state as drawn, three draws, against SGLang's whole KDA step on the same
+inputs: every row of the head outputs within a bound (``bounds_gfx942.py``), the
+state the step writes within the spec's bounds for it;
+``--check-boundary`` (``ffn``, ``kda``, ``dense``): the same for the mHC boundaries
+(the owed post, the attention input, the FFN boundary), every row of each value
+handed over against SGLang's layer on the launch's own values, and SGLang's layer
+answering with the kernels a server's has (``boundary_gfx942.py``);
 ``--digest FILE``: compares the digests of a
 launch's outputs and writes on fixed inputs with the ones recorded in FILE.json
 (what a later version that keeps the arithmetic must reproduce); a launch that is
-not in the table fails, and ``--record-digest`` records it.
+not in the table fails, and ``--record-digest`` records it; with ``--stop`` the
+launch is built with the stop a server's has, with ``--shuffled`` a dense one takes
+AITER-shuffled FP8, and either must give the digests recorded under its name.
 
 ``--timeline N``: where a launch's time goes, stage by stage. A step of ``--layers``
 launches of one kind in the form a server builds (``--verify`` L rows a request,
@@ -179,6 +187,23 @@ def _gen(seed: int, device) -> torch.Generator:
     return torch.Generator(device=device).manual_seed(seed + SEED_SHIFT)
 
 
+# the draws of its inputs and state that a check against SGLang on values as drawn
+# takes in one run
+DRAWS = 3
+
+
+def _drawn(draw: int, make):
+    """``make()`` with every generator's seed moved for draw ``draw`` (0: the draw
+    every other check takes): another draw of whatever it draws."""
+    global SEED_SHIFT
+    was = SEED_SHIFT
+    SEED_SHIFT = was + 1000 * draw
+    try:
+        return make()
+    finally:
+        SEED_SHIFT = was
+
+
 def _fp8_experts(g, E: int, rank: int, tp: int, device):
     """Random block-FP8 experts as this rank's shard in SGLang's post-load AITER
     layout (fp8.py ``Fp8MoEMethod``): w13 [E, 2 inter, HIDDEN] (its gate rows, then
@@ -275,7 +300,7 @@ def _ffn(g, device, experts, fp8: bool = False, shared=None, first_expert=None):
     if shared is None:
         shared = (w_ug[N_EXPERTS], s_ug[N_EXPERTS], w_dn[N_EXPERTS], s_dn[N_EXPERTS])
     held = {}
-    if first_expert is not None and "first_expert" in FlashFfnWeights.__struct_fields__:
+    if first_expert is not None:
         held = dict(
             experts=w_ug.shape[0],
             first_expert=first_expert,
@@ -464,10 +489,16 @@ def embedding(rank: int, tp: int, device):
     return FlashEmbedding(weight=shard, start=lo, end=lo + EMBED_ROWS), table
 
 
+# what the step's tables hold before a token launch writes them: a word the launch
+# does not write keeps it
+TABLE_FILL = 77
+
+
 def step_inputs(n: int, width: int, tp: int, device) -> dict:
     """A step of ``n`` rows (int64, as SGLang's decode buffers hold them): tokens of
     every rank's shard, positions, MLA slots (row 1 SGLang's padding slot 0) and
-    request rows; the KDA slot and row tables to write, of the width."""
+    request rows; the KDA slot and row tables to write, of the width, filled with
+    ``TABLE_FILL``."""
     from sgl_amd_mono.glm53_flash.gfx942.layout import ROW_WORDS
 
     g = _gen(8, device)
@@ -482,13 +513,18 @@ def step_inputs(n: int, width: int, tp: int, device) -> dict:
         "positions": pos,
         "out_cache_loc": loc,
         "req_pool_indices": rpi,
-        "slots": torch.full((width,), 77, dtype=torch.int32, device=device),
-        "rows": torch.full((width, ROW_WORDS), 77, dtype=torch.int32, device=device),
+        "slots": torch.full((width,), TABLE_FILL, dtype=torch.int32, device=device),
+        "rows": torch.full(
+            (width, ROW_WORDS), TABLE_FILL, dtype=torch.int32, device=device
+        ),
     }
 
 
 def spec_tables(step: dict, slots: torch.Tensor, width: int):
-    """The KDA slot and row tables as the spec's own (torch) tables hold them."""
+    """The KDA slot and row tables as the spec's own (torch) tables hold them, made
+    from the step's inputs alone: a row's five words up to ``ROW_BT`` as the spec
+    fills them, the words past it as ``step_inputs`` left them (no launch writes
+    those)."""
     from sgl_amd_mono.glm53_flash.gfx942.config import KPOOL
     from sgl_amd_mono.glm53_flash.gfx942.layout import (
         ROW_BT,
@@ -501,7 +537,7 @@ def spec_tables(step: dict, slots: torch.Tensor, width: int):
     n = step["ids"].shape[0]
     kda = torch.zeros(width, dtype=torch.int32, device=slots.device)
     kda[:n] = slots[:n]
-    rows = step["rows"].clone()
+    rows = torch.full_like(step["rows"], TABLE_FILL)
     rows[:, : ROW_TAIL_SLOT + 1] = -1
     rows[:, ROW_BT] = 0
     loc = step["out_cache_loc"]
@@ -535,10 +571,11 @@ def head_weights(rank: int, tp: int, device):
 
 def compare_shuffled(args, rank, tp, group, device) -> bool:
     """One dense launch on row-major and on AITER-shuffled FP8 weights: the outputs
-    and every state write must be bitwise equal."""
+    and every state write are the same bytes, the outputs finite, no error word set
+    (two launches that failed alike would be the same bytes as well)."""
     if args.kind != "dense":
         raise SystemExit("--compare-shuffled takes --kind dense")
-    results = []
+    results, words, finite = [], [], True
     for shuffled in (False, True):
         rt, launches, held, ins = build(
             args, "dense", rank, tp, group, device, shuffled=shuffled
@@ -546,11 +583,17 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
         op, kw = launches[0]
         out = op.launch(*ins, **kw)
         torch.cuda.synchronize()
+        words += _error_words(rt)
+        finite = finite and all(bool(torch.isfinite(t.float()).all()) for t in out)
         results.append([t.clone() for t in (*out, *held)])
         rt.close()
-    same = all(torch.equal(a, b) for a, b in zip(*results))
-    print(f"rank {rank}: dense shuffled == row-major: {same}", flush=True)
-    return same
+    same = all(_same_bytes(a, b) for a, b in zip(*results))
+    print(
+        f"rank {rank}: dense shuffled == row-major: {same}; outputs finite {finite}; "
+        f"error words {words}",
+        flush=True,
+    )
+    return same and finite and not any(words)
 
 
 # --check-routing's routers (see tie_router and bias_router). The biases are f32 values
@@ -560,8 +603,10 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
 TIE_GROUPS, TIE_MEMBERS = 24, 12
 TIE_DELTA = 2.0**-12
 BIAS_RANGES = ((6.18, 6.56), (12.29, 12.67))
-# a bias rounded to bf16 must change one of a row's 8 experts in at least this share of
-# a bias_router's rows
+# A demand on a negative control's power, not a tolerance: a bias rounded to bf16 must
+# change one of a row's 8 experts in at least this share of a bias_router's rows, or
+# the input cannot tell a launch that rounds the bias from one that does not. The
+# share is chosen.
 BF16_BIAS_SHARE = 0.15
 # The launch's route weights against SGLang's: no bound, the same bits. Both are the
 # same f32 operations in the same order on the 8 selected scores: their sum from 0 in
@@ -935,61 +980,173 @@ def run_step(kind, launches, ins):
     return h if isinstance(h, tuple) else (h,)
 
 
-def check_replays(args, rank, tp, group, device) -> bool:
-    """A step of ``--layers`` launches of one kind on one runtime (each layer its own
-    state, inputs chained), captured in a graph after an eager step: from the
-    same state, each of ``--replays`` replays gives the eager step's outputs and writes
-    bitwise, with no error word set, and every rank the same output. A step of tails
-    runs them back to back (each tail's logits in the other slot of the last)."""
-    from sgl_amd_mono.common import guard
-
-    rt, launches, held, ins = build(
-        args, args.kind, rank, tp, group, device, args.layers
+def _verify_replay_step(args, rank, tp, group, device):
+    """``check_replays``' step with ``--verify`` L: one verify launch of ``--kind``
+    (``kda``, ``dense``; ``embed``: the launch from the step's tokens) at ``--rows``
+    rows, whole requests of L rows. Returns (the runtime, [(op, launch arguments)],
+    the tensors the launch writes, the committed state it must leave as it is, the
+    inputs)."""
+    kind, W, L = args.kind, args.rows, args.verify
+    if args.layers != 1 or args.pad_rows or W % L:
+        raise SystemExit(
+            "--replays --verify L takes one launch of whole requests: no --layers, "
+            "no --pad-rows"
+        )
+    U = W // L
+    if kind != "embed":
+        rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+        ins, kw, held = _unit_args(kind, W, L, tp, device, list(range(U)))
+        state = kw["state"]
+        return rt, [(op, kw)], held, [state.conv_state, state.rec_state], ins
+    n = args.step_rows or W
+    if n % L or not 0 < n <= W:
+        raise SystemExit("--replays --verify L takes whole requests of L rows")
+    emb, _ = embedding(rank, tp, device)
+    rt, op = _dense_verify_runtime(args, W, L, emb, rank, tp, group, device)
+    state = _verify_scratch(kda_state(U, tp, device)[0], U, L, tp, device)
+    step = step_inputs(n, W, tp, device)
+    # a request's committed state slot, for each of its rows
+    idx = torch.arange(1, n // L + 1, dtype=torch.int32, device=device)
+    kw = {
+        "state": state,
+        "state_idx": idx.repeat_interleave(L).contiguous(),
+        "step": step,
+    }
+    # layer 0's input besides its tokens (``check_embed_verify``)
+    ins = (
+        torch.zeros(W, HIDDEN, dtype=torch.bfloat16, device=device),
+        torch.zeros(W, HC_MULT, HIDDEN, dtype=torch.bfloat16, device=device),
+        torch.ones(W, HC_MULT, 1, dtype=torch.float32, device=device),
+        torch.zeros(W, HC_MULT, HC_MULT, dtype=torch.float32, device=device),
     )
+    held = [state.inter_rec, state.inter_conv, step["slots"], step["rows"]]
+    return rt, [(op, kw)], held, [state.conv_state, state.rec_state], ins
+
+
+def check_replays(args, rank, tp, group, device) -> bool:
+    """A step captured in a graph after an eager step, then ``--replays`` replays of
+    it, each on inputs of its own, drawn into the tensors the graph captured (a
+    launch from the tokens gets other tokens). First an eager step on each replay's
+    inputs makes what that replay must give, and one more runs on inputs of no
+    replay; then the replays run one after the other, each from the same state, with
+    the tensors the step writes as they were before it and the runtime's output
+    buffers overwritten (NaN). So a replay that launched nothing, or read the inputs
+    of the capture, shows, and what a replay finds in the runtime's buffers was left
+    by a step on other inputs, not by an eager step on its own. Its outputs and
+    writes are the eager step's bytes, other inputs give another output, no error
+    word is set and every rank has the same output. A replay that differs is counted
+    and the replays go on: every rank runs the same steps.
+
+    Without ``--verify``: ``--layers`` launches of one kind on one runtime (each
+    layer its own state, inputs chained; a step of tails runs them back to back, each
+    on the step's input, into the runtime's one logits buffer). With ``--verify`` L
+    (``kda``, ``dense``, ``embed``): one verify launch of L rows a request, a
+    (request, head) shared out as ``--kda-parts`` says; its verify scratch is the
+    writes, and the committed state is as it was after the last replay.
+    ``--shuffled`` (``dense``, ``embed``, with ``--verify``): on AITER-shuffled dense
+    FP8, the layout a server's dense launches read."""
+    kind, W = args.kind, args.rows
+    verify = args.verify > 1
+    if verify and kind not in ("kda", "dense", "embed"):
+        raise SystemExit("--replays --verify L takes --kind kda, dense or embed")
+    if verify:
+        rt, launches, held, committed, ins = _verify_replay_step(
+            args, rank, tp, group, device
+        )
+    else:
+        rt, launches, held, ins = build(
+            args, kind, rank, tp, group, device, args.layers
+        )
+        committed = []
     saved = [t.clone() for t in held]
+    kept = [t.clone() for t in committed]
+    buffers = [rt.logits] if rt.logits is not None else [t for o in rt.outs for t in o]
 
     def restore():
         for t, v in zip(held, saved):
             t.copy_(v)
 
     def step():
-        out = run_step(args.kind, launches, ins)
+        out = run_step(kind, launches, ins)
         rt.advance_step()
         return out
 
+    def redraw(n):
+        """Replay ``n``'s inputs, in place: the step's tokens, or its layer inputs."""
+        if kind == "embed":
+            ids = launches[0][1]["step"]["ids"]
+            g = _gen(500 + n, device)
+            ids.copy_(
+                torch.randint(0, tp * EMBED_ROWS, ids.shape, generator=g, device=device)
+            )
+            return
+        for i, (t, v) in enumerate(zip(ins, layer_inputs(W, device, seed=500 + n))):
+            # the FFN launch takes this rank's unreduced attention share
+            t.copy_(v / tp if kind == "ffn" and i == 0 else v)
+
     # eager first: the launch loads its code outside the capture
-    want = [t.clone() for t in step()]
+    step()
     torch.cuda.synchronize()
-    want_held = [t.clone() for t in held]
+    fits = resident(rt, rank)
     restore()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         got = step()
-    ok = True
-    times = []
-    for n in range(args.replays):
+
+    def eager(n):
+        """An eager step on replay ``n``'s inputs from the saved state: clones of
+        its outputs and of what it wrote."""
+        redraw(n)
         restore()
         torch.cuda.synchronize()
-        # the ranks start a replay together (a launch waits on its peers)
+        # the ranks start a step together (a launch waits on its peers)
+        dist.barrier(group=group)
+        out = [t.clone() for t in step()]
+        torch.cuda.synchronize()
+        return out, [t.clone() for t in held]
+
+    # every replay's eager step first, and after them a step on inputs of no replay:
+    # what a replay then finds in the runtime's buffers was left by a step on other
+    # inputs, so a replay that left a stage out cannot pass on its own answer
+    wants = [eager(n) for n in range(args.replays)]
+    firsts = [out[0] for out, _ in wants] + [eager(args.replays)[0][0]]
+    # other inputs give another output
+    moved = all(not _same_bytes(a, b) for a, b in zip(firsts, firsts[1:]))
+    differ, times = [], []
+    for n, (want, want_held) in enumerate(wants):
+        redraw(n)
+        restore()
+        for t in buffers:
+            t.fill_(float("nan"))
+        torch.cuda.synchronize()
+        # the ranks start a replay together
         dist.barrier(group=group)
         t0 = time.perf_counter()
         graph.replay()
         torch.cuda.synchronize()
         times.append(time.perf_counter() - t0)
-        same = all(torch.equal(a, b) for a, b in zip(got, want)) and all(
-            torch.equal(a, b) for a, b in zip(held, want_held)
+        same = all(_same_bytes(a, b) for a, b in zip(got, want)) and all(
+            _same_bytes(a, b) for a, b in zip(held, want_held)
         )
         if not same:
-            print(f"rank {rank} replay {n}: differs from the eager step", flush=True)
-            ok = False
-            break
-    words = rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+            differ.append(n)
+    words = _error_words(rt)
+    untouched = all(_same_bytes(a, b) for a, b in zip(committed, kept))
     xs = [None] * tp
     dist.all_gather_object(xs, got[0].cpu())
-    agree = all(torch.equal(xs[0], t) for t in xs)
+    agree = all(_same_bytes(xs[0], t) for t in xs)
+    what = (
+        f"a {kind} verify launch of {args.verify} rows a request"
+        if verify
+        else f"{args.layers} {kind} launches"
+    )
     print(
-        f"rank {rank}: {args.replays} replays of {args.layers} {args.kind} launches "
-        f"equal the eager step {ok}, error words {words}, ranks agree {agree}",
+        f"rank {rank}: {args.replays} replays of {what}, each on inputs of its own, "
+        f"equal the eager step {not differ}"
+        f"{f' (not: replays {differ[:8]})' if differ else ''}; other inputs give "
+        f"another output {moved}; "
+        f"{f'the committed state untouched {untouched}; ' if verify else ''}"
+        f"error words {words}, ranks agree {agree}",
         flush=True,
     )
     # a diagnostic, not a measurement: random weights, the ranks start a replay
@@ -1003,7 +1160,7 @@ def check_replays(args, rank, tp, group, device) -> bool:
             flush=True,
         )
     rt.close()
-    return ok and not any(words) and agree
+    return fits and not differ and moved and untouched and not any(words) and agree
 
 
 def timeline_step(args, rank, tp, group, device, timeline: bool):
@@ -1162,13 +1319,10 @@ def check_timeline(args, rank, tp, group, device) -> bool:
     from sgl_amd_mono.glm53_flash.gfx942.tiles import BLOCKS
 
     # this check comes first in the table of checks: say so, rather than run without
-    # what another flag asks for
-    others = (
-        "digest check_twice check_rows check_widths check_entry compare_shuffled "
-        "check_routing check_dense check_moe check_embed check_head check_state_bf16 "
-        "check_act check_saturated check_major check_fused_moe "
-        "replays writes pad_rows step_rows"
-    ).split()
+    # what another flag asks for. Every other check of the table (``--verify`` here
+    # says which launch is timed), and the options that only other checks read
+    others = [n for n, _ in CHECKS if n not in ("timeline", "verify")]
+    others += ["writes", "pad_rows", "step_rows"]
     asked = ["--" + n.replace("_", "-") for n in others if getattr(args, n)]
     if args.act_gain != 1.0:
         asked.append("--act-gain")
@@ -1349,21 +1503,23 @@ SHARED_MID_NEAR_STEPS = 16
 SHARED_MID_TINY = 2.5e-4
 
 
-# the spec's dense.x_vs_fp32.rel
-DENSE_X_VS_FP32 = 1.2e-2
-
-
 def check_dense(args, rank, tp, group, device) -> bool:
     """A dense launch's MLP output against an f32 MLP (dequantized weights, the
-    clamped SwiGLU) on the launch's own FFN input, summed over the ranks: within the
-    spec's ``dense.x_vs_fp32.rel``. With one rank's down scales doubled the launch
-    must fail it (negative control)."""
+    clamped SwiGLU) on the launch's own FFN input, summed over the ranks: as one
+    value within the spec's ``dense.x_vs_fp32.rel`` (read from ``NUMERICS``; the
+    distance is the package's, as its check mode takes it), and every row within
+    ``bounds_gfx942.DENSE_X_ROW_REL``. With one rank's down scales doubled the
+    launch must fail the spec's bound (negative control)."""
+    import bounds_gfx942 as bounds
     import msgspec
 
+    from sgl_amd_mono.glm53_flash.check import _by_row, _metrics
     from sgl_amd_mono.glm53_flash.gfx942.config import SWIGLU_LIMIT
+    from sgl_amd_mono.glm53_flash.spec import NUMERICS
 
+    bound = NUMERICS.bounds["dense.x_vs_fp32.rel"]
     torch.backends.cuda.matmul.allow_tf32 = False
-    results = []
+    results, rows = [], []
     for control in (False, True):
         rt, launches, _, ins = build(args, "dense", rank, tp, group, device)
         op, kw = launches[0]
@@ -1379,16 +1535,24 @@ def check_dense(args, rank, tp, group, device) -> bool:
         x32 = mid @ _dequant(w.w_dn, w.s_dn, w.shuffled).T
         dist.all_reduce(x32)
         valid = args.rows - args.pad_rows
-        results.append(_rel(out[0][:valid], x32[:valid]))
+        results.append(_metrics(out[0][:valid], x32[:valid])["rel"])
+        if not control:
+            rows = _by_row(out[0][:valid], x32[:valid], valid)
         rt.close()
-    ok = results[0] <= DENSE_X_VS_FP32 < results[1]
+    ok = results[0] <= bound < results[1]
     print(
-        f"rank {rank}: dense x vs f32 MLP rel {results[0]:.3e} (bound "
-        f"{DENSE_X_VS_FP32}); one rank's down scales x2: {results[1]:.3e} (caught "
-        f"{results[1] > DENSE_X_VS_FP32})",
+        f"rank {rank}: dense x vs f32 MLP rel {results[0]:.3e} (the spec's bound "
+        f"{bound}); one rank's down scales x2: {results[1]:.3e} (caught "
+        f"{results[1] > bound})",
         flush=True,
     )
-    return ok
+    held = bounds.judge_rows(
+        f"rank {rank}: dense at {args.rows} rows",
+        "the MLP output against an f32 MLP, a row's relative L2",
+        rows,
+        bounds.DENSE_X_ROW_REL,
+    )
+    return ok and held
 
 
 def moe_slots(rt, rows: int):
@@ -1561,27 +1725,24 @@ def steer_router(a: torch.Tensor, plan: torch.Tensor) -> torch.Tensor:
     return w.float().bfloat16().to(a.device)
 
 
-# the MoE output against an f32 MoE that quantizes its FFN input and mid as the
-# launch does, on the launch's FFN input, slots and route weights (``--check-moe``)
-MOE_X_VS_REF = 7.5e-3
-
-
 def check_moe(args, rank, tp, group, device) -> bool:
     """A block-FP8 MoE launch against an f32 MoE (dequantized weights, the clamped
     SwiGLU, the input and mid through the launch's FP8 quantization) on the launch's
-    own FFN input, slots and route weights, summed over the ranks: within
-    ``MOE_X_VS_REF``; the reference's shared expert makes its mid as a server's two
+    own FFN input, slots and route weights, summed over the ranks: every row within
+    ``bounds_gfx942.MOE_X_ROW_REL`` (the rows together are no farther than their
+    farthest row); the reference's shared expert makes its mid as a server's two
     kernels do (``_mid_ref``), which ``--check-act`` holds the launch to byte by
     byte. Also printed: the distance to the unquantized f32 MoE, and to the
     FP8-input MoE whose shared expert's mid is rounded to bf16 before its
     quantization, with the distance between the two references. With one rank's
     routed down scales doubled, or the shared expert's up-row scales its gate rows',
-    the launch must fail it (negative controls).
+    the launch must be past that bound (negative controls).
 
     With ``--ep`` (expert parallel) the launch first runs once for its FFN input,
     then on a router built for that input (``ep_route_plan``): the routing must be the
     plan's, every row's output is checked alone as well, and a third control gives
     one rank its experts one place off (a wrong index among a rank's experts)."""
+    import bounds_gfx942 as bounds
     import msgspec
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -1650,11 +1811,9 @@ def check_moe(args, rank, tp, group, device) -> bool:
             plain = refs[1]
             fits = resident(rt, rank)
         rt.close()
-    ok = results[0] <= MOE_X_VS_REF < min(results[1:]) and fits
-    ok = ok and max(rows_rel) <= MOE_X_VS_REF and steered
     text = (
-        f"rank {rank}: MoE x vs the FP8-input f32 MoE rel {results[0]:.3e} (bound "
-        f"{MOE_X_VS_REF}; the worst row {max(rows_rel):.3e}; vs an unquantized f32 "
+        f"rank {rank}: MoE x vs the FP8-input f32 MoE rel {results[0]:.3e} (the "
+        f"worst row {max(rows_rel):.3e}; vs an unquantized f32 "
         f"MoE {plain:.3e}; vs the FP8-input MoE with the shared expert's mid rounded "
         f"to bf16 before its quantization {served[0]:.3e}, the two references "
         f"{served[1]:.3e} "
@@ -1668,8 +1827,21 @@ def check_moe(args, rank, tp, group, device) -> bool:
             f", one rank's experts off by one: {results[3]:.3e}; routing as steered "
             f"{steered}, rows {[f'{v:.2e}' for v in rows_rel]}{digest}"
         )
-    print(f"{text} (caught {min(results[1:]) > MOE_X_VS_REF})", flush=True)
-    return ok
+    print(text, flush=True)
+    bound = bounds.MOE_X_ROW_REL
+    held = bounds.judge_rows(
+        f"rank {rank}: MoE at {args.rows} rows",
+        "the output against the FP8-input f32 MoE, a row's relative L2",
+        rows_rel,
+        bound,
+    )
+    # a control must be past the bound the rows are held to
+    caught = bound is not None and min(results[1:]) > bound
+    print(
+        f"rank {rank}: every negative control is past the rows' bound: {caught}",
+        flush=True,
+    )
+    return held and caught and fits and steered
 
 
 # ``--check-fused-moe``: a row's routed experts, summed, against SGLang's own call for
@@ -1678,8 +1850,10 @@ def check_moe(args, rank, tp, group, device) -> bool:
 # row-major and with the expert-major stages, on FFN input rows a norm's and 4 times
 # a norm's, rounded up to two digits.
 ROUTED_X_VS_SERVED = 1.6e-2
-# The launch may be this many times as far from the f32 sum as the server is, plus what
-# the server's own runs on the same inputs differ by.
+# Not a tolerance on the launch's arithmetic but a statement against the served path:
+# the launch may be at most a tenth farther from the f32 sum than SGLang's own runner
+# is, plus what the runner's own runs on the same inputs differ by. The tenth is
+# chosen.
 ROUTED_VS_F32_SLACK = 1.1
 
 
@@ -1785,7 +1959,8 @@ def check_fused_moe(args, rank, tp, group, device) -> bool:
     - with one rank's routed down scales doubled, or one rank's experts one place off,
       every row that rank has a part in is further than the bound (negative controls).
 
-    Printed once: the arguments SGLang's runner hands ``aiter.fused_moe``."""
+    Printed once: the arguments SGLang's runner hands ``aiter.fused_moe``. A runner
+    that does not call it fails the check: the comparison is with that call."""
     # SGLANG_USE_AITER is the recipe's variable (a server runs with it), as in
     # ``stock_topk``: set in the check's own process before SGLang is imported
     os.environ.setdefault("SGLANG_USE_AITER", "1")
@@ -1933,6 +2108,9 @@ def check_fused_moe(args, rank, tp, group, device) -> bool:
         problems.append("the routing is not the plan's")
     if not fits:
         problems.append("the launch is not resident")
+    if not told:
+        # the spy saw no call: what was compared is not what a server's layer calls
+        problems.append("SGLang's runner did not call aiter.fused_moe")
     if rank == 0:
         shown = {
             k: (tuple(v.shape), str(v.dtype)) if isinstance(v, torch.Tensor) else v
@@ -2292,8 +2470,9 @@ def check_act(args, rank, tp, group, device, saturated: bool = False) -> bool:
     rel = [(sq[2 * i] / max(sq[2 * i + 1], 1e-300)) ** 0.5 for i in range(3)]
     b, ds, by, dby, one, g, dg, nan, gclamp, uclamp = srv
     # the comparison is sound when AITER's GEMM is the shared expert's gate | up (the
-    # f32 GEMM a bf16 rounding apart) and every byte is a number; the launch's mid is
-    # a server's when no more than the order of the sums separates them
+    # f32 GEMM a bf16 rounding apart: a value rounded to bf16 is within 2^-8 of it,
+    # 3.9e-3, and 1e-2 is that with room) and every byte is a number; the launch's
+    # mid is a server's when no more than the order of the sums separates them
     sound = b > 0 and nan == 0 and rel[2] <= 1e-2
     close = sound and dby <= SHARED_MID_BYTES * by and rel[0] <= SHARED_MID_REL
     print(
@@ -2346,6 +2525,63 @@ def check_act(args, rank, tp, group, device, saturated: bool = False) -> bool:
     return ok and close and exact
 
 
+def _verify_scratch(state, requests: int, L: int, tp: int, device):
+    """``state`` with SGLang's verify scratch of ``requests`` requests of ``L`` rows:
+    the recurrent cells NaN and the conv windows zero, so that a cell nothing wrote
+    shows."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+
+    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    return replace(
+        state,
+        inter_rec=torch.full(
+            (requests + 1, L, H, D, D),
+            float("nan"),
+            dtype=torch.float32,
+            device=device,
+        ),
+        inter_conv=torch.zeros(
+            requests + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
+        ),
+    )
+
+
+def _dense_verify_runtime(args, W, L, emb, rank, tp, group, device):
+    """A dense verify launch of ``L`` rows a request at ``W`` rows (its runtime and
+    op), on AITER-shuffled dense FP8 with ``--shuffled``. With ``emb`` (this rank's
+    embedding rows): the launch from the step's tokens, a (request, head) shared out
+    as ``--kda-parts`` says. Without: the launch on given rows, built unsplit."""
+    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
+
+    tokens = emb is not None
+    key = FlashBuild(
+        rows=W,
+        tp=tp,
+        launches_per_step=1,
+        inter=GLOBAL_INTER // tp,
+        kda=True,
+        dense=True,
+        dense_shuffled=args.shuffled,
+        tokens=tokens,
+        verify=L,
+        kda_parts=args.kda_parts if tokens else 1,
+        stop=False,
+    )
+    rt = FlashRuntime(key, rank, group, device)
+    rt.set_deadline(args.deadline)
+    op = FlashLayerOp(
+        rt,
+        dense_weights(rank, tp, device, args.shuffled),
+        0,
+        kda=kda_weights(rank, tp, device),
+        embedding=emb,
+    )
+    return rt, op
+
+
 def check_embed_verify(args, rank, tp, group, device) -> bool:
     """The launch from the step's tokens in its verify form (``--verify`` L rows a
     request: what a server runs for layer 0 of an MTP verify step) against the dense
@@ -2356,62 +2592,24 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
     writes equal the spec's. Another token in one row changes the output (negative
     control). With ``--shuffled`` both launches take AITER-shuffled dense FP8
     weights, the layout a server's dense launches read."""
-    from msgspec.structs import replace
-
-    from sgl_amd_mono.glm53_flash.gfx942.config import KDA_DIM, KDA_HEADS, KDA_PROJ
-    from sgl_amd_mono.glm53_flash.gfx942.kernel import FlashBuild
-    from sgl_amd_mono.glm53_flash.gfx942.runner import FlashLayerOp, FlashRuntime
-
     W, L = args.rows, args.verify
     U = W // L
     n = args.step_rows or U * L
     if n % L or not 0 < n <= U * L:
         raise SystemExit("--check-embed --verify L takes whole requests of L rows")
-    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
     emb, table = embedding(rank, tp, device)
     step = step_inputs(n, W, tp, device)
     # a request's committed state slot, for each of its rows
     idx = torch.arange(1, n // L + 1, dtype=torch.int32, device=device)
     idx = idx.repeat_interleave(L).contiguous()
 
-    def scratch(state):
-        return replace(
-            state,
-            inter_rec=torch.full(
-                (U + 1, L, H, D, D), float("nan"), dtype=torch.float32, device=device
-            ),
-            inter_conv=torch.zeros(
-                U + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
-            ),
-        )
-
     def make(tokens):
-        key = FlashBuild(
-            rows=W,
-            tp=tp,
-            launches_per_step=1,
-            inter=GLOBAL_INTER // tp,
-            kda=True,
-            dense=True,
-            dense_shuffled=args.shuffled,
-            tokens=tokens,
-            verify=L,
-            kda_parts=args.kda_parts if tokens else 1,
-            stop=False,
+        return _dense_verify_runtime(
+            args, W, L, emb if tokens else None, rank, tp, group, device
         )
-        rt = FlashRuntime(key, rank, group, device)
-        rt.set_deadline(args.deadline)
-        op = FlashLayerOp(
-            rt,
-            dense_weights(rank, tp, device, args.shuffled),
-            0,
-            kda=kda_weights(rank, tp, device),
-            embedding=emb if tokens else None,
-        )
-        return rt, op
 
     def run(rt, op, x, **kw):
-        state = scratch(kda_state(U, tp, device)[0])
+        state = _verify_scratch(kda_state(U, tp, device)[0], U, L, tp, device)
         out = op.launch(x, res, post, comb, state=state, **kw)
         rt.advance_step()
         torch.cuda.synchronize()
@@ -2467,10 +2665,11 @@ def check_embed_verify(args, rank, tp, group, device) -> bool:
 def check_embed(args, rank, tp, group, device) -> bool:
     """The launch from the step's tokens against the dense launch on the gathered
     embedding rows (x = the row on every rank; post 1, comb 0, residual 0) on the same
-    weights and state: outputs and state writes bitwise equal, the width's rows past
-    the step's pads; and the step tables it writes equal the spec's torch tables.
-    With ``--verify`` L: the two launches in their verify form
-    (``check_embed_verify``)."""
+    weights and state: outputs and state writes the same bytes (the outputs finite,
+    no error word set: two launches that failed alike would be the same bytes as
+    well), the width's rows past the step's pads; and the step tables it writes
+    equal the spec's torch tables. With ``--verify`` L: the two launches in their
+    verify form (``check_embed_verify``)."""
     if args.verify > 1:
         return check_embed_verify(args, rank, tp, group, device)
 
@@ -2485,6 +2684,7 @@ def check_embed(args, rank, tp, group, device) -> bool:
     state0 = [t.clone() for t in decode_state(kw["state"])]
     out = [t.clone() for t in op.launch(*ins, **kw)]
     torch.cuda.synchronize()
+    words = _error_words(rt)
     kda, rows = spec_tables(step, kw["state_idx"], args.rows)
     tables = torch.equal(step["slots"], kda) and torch.equal(step["rows"], rows)
     ref_rt, ref_launches, _, _ = build(args, "dense", rank, tp, group, device)
@@ -2495,32 +2695,45 @@ def check_embed(args, rank, tp, group, device) -> bool:
     x[:n] = table[step["ids"]]
     ref = ref_op.launch(x, *ins[1:], state=ref_kw["state"], state_idx=kda)
     torch.cuda.synchronize()
-    same = all(torch.equal(a, b) for a, b in zip(out, ref))
+    words += _error_words(ref_rt)
+    finite = all(bool(torch.isfinite(t.float()).all()) for t in (*out, *ref))
+    same = all(_same_bytes(a, b) for a, b in zip(out, ref))
     writes = all(
-        torch.equal(a, b)
+        _same_bytes(a, b)
         for a, b in zip(decode_state(kw["state"]), decode_state(ref_kw["state"]))
     )
     print(
         f"rank {rank}: {n} of {args.rows} rows from the tokens == the dense launch on "
         f"their rows: outputs {same}, state writes {writes}; step tables == the "
-        f"spec's {tables}",
+        f"spec's {tables}; outputs finite {finite}; error words {words}",
         flush=True,
     )
     rt.close()
     ref_rt.close()
-    return same and writes and tables
+    return same and writes and tables and finite and not any(words)
 
 
 def check_head(args, rank, tp, group, device) -> bool:
     """The tail's logits against a torch tail on the same input (the four streams
     rounded to bf16 as hc_post rounds them, their mean in bf16, the RMSNorm'd rows in
-    bf16, the LM head, bf16 logits) and an f32 tail; ``--launches`` back-to-back tails give the same
-    logits; with the final norm x 1.01 the logits must move well past the launch's
-    own distance (negative control)."""
+    bf16, the LM head, bf16 logits), which stands here for SGLang's, and against an
+    f32 tail: the two values the package's check mode takes of a served tail
+    (``check.tail``), held to the spec's bounds for them (``NUMERICS``). The logits
+    as one value are within ``head.logits.rel`` of the torch tail's; no row is
+    farther from the f32 tail than the torch tail's row is by more than
+    ``head.logits_vs_fp32.rel`` of that row's distance. Every row is also within
+    ``bounds_gfx942.HEAD_ROW_REL`` of the torch tail's row. ``--launches``
+    back-to-back tails give the same logits; with the final norm x 1.01 the launch
+    must fail ``head.logits.rel`` (negative control)."""
+    import bounds_gfx942 as bounds
     import msgspec
 
+    from sgl_amd_mono.glm53_flash.check import _by_row, _metrics
     from sgl_amd_mono.glm53_flash.gfx942.config import EPS
+    from sgl_amd_mono.glm53_flash.spec import NUMERICS
 
+    b_rel = NUMERICS.bounds["head.logits.rel"]
+    b_excess = NUMERICS.bounds["head.logits_vs_fp32.rel"]
     torch.backends.cuda.matmul.allow_tf32 = False
     rt, launches, _, ins = build(args, "head", rank, tp, group, device)
     op, _ = launches[0]
@@ -2546,19 +2759,36 @@ def check_head(args, rank, tp, group, device) -> bool:
 
     ref = tail(streams.bfloat16().float().mean(1).bfloat16().float(), True)
     ref32 = tail(streams.mean(1), False)
-    rel, rel32 = _rel(outs[0], ref), _rel(outs[0], ref32)
+    got = outs[0].float()
+    rel, rel32 = _metrics(got, ref)["rel"], _metrics(got, ref32)["rel"]
+    # a row's distance to the f32 tail in excess of the torch tail's, relative to the
+    # torch tail's: the largest over the rows (``check.tail``)
+    far = ref32.norm(dim=-1)
+    eg, es = (got - ref32).norm(dim=-1) / far, (ref - ref32).norm(dim=-1) / far
+    ratio = eg / es.clamp_min(torch.finfo(torch.float32).tiny)
+    finite = bool(torch.isfinite(got).all())
+    excess = ratio.max().item() - 1 if finite else float("inf")
+    rows = _by_row(got, ref, S)
     op.w = msgspec.structs.replace(op.w, g_norm=(op.w.g_norm.float() * 1.01).bfloat16())
-    bad = _rel(op.launch(*ins), ref)
+    bad = _metrics(op.launch(*ins).float(), ref)["rel"]
     torch.cuda.synchronize()
-    caught = bad > 4 * rel
+    caught = bad > b_rel
     print(
-        f"rank {rank}: logits vs torch tail rel {rel:.3e}, vs f32 tail {rel32:.3e}; "
-        f"{args.launches} back-to-back tails equal {repeat}; final norm x1.01: rel "
-        f"{bad:.3e} (caught {caught})",
+        f"rank {rank}: logits vs torch tail rel {rel:.3e} (the spec's bound "
+        f"{b_rel}); a row's distance to the f32 tail in excess of the torch tail's "
+        f"at most {excess:.3e} (the spec's bound {b_excess}); (not judged) vs f32 "
+        f"tail {rel32:.3e}; {args.launches} back-to-back tails equal {repeat}; "
+        f"final norm x1.01: rel {bad:.3e} (caught {caught})",
         flush=True,
     )
+    held = bounds.judge_rows(
+        f"rank {rank}: head at {S} rows",
+        "the logits against the torch tail's, a row's relative L2",
+        rows,
+        bounds.HEAD_ROW_REL,
+    )
     rt.close()
-    return rel < 2e-3 and rel32 < 1e-2 and repeat and caught
+    return rel <= b_rel and excess <= b_excess and repeat and caught and held
 
 
 def _max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -2719,9 +2949,10 @@ def check_chain(args, rank, tp, group, device) -> bool:
 def check_verify(args, rank, tp, group, device) -> bool:
     """An MTP verify launch (``--verify`` rows a request, ``--rows`` wide: whole
     requests, then pad rows) against the requests' draft tokens run one decode
-    launch a token, on the same weights, inputs and state: each row's output equals
-    its token's decode output; the verify scratch after token j equals the state
-    after j + 1 decode launches and the committed state is unchanged."""
+    launch a token, on the same weights, inputs and state: each row's output is its
+    token's decode output, and the verify scratch after token j the state after
+    j + 1 decode launches, byte for byte (a zero's sign included); the committed
+    state is unchanged."""
     from msgspec.structs import replace
 
     from sgl_amd_mono.common import guard
@@ -2734,8 +2965,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
         raise SystemExit("--verify alone takes --kind kda")
     assert 2 <= L <= W
     R = W // L
-    # the decode launches at the same width (a width's tiles set its sums' order):
-    # the requests' rows, then pads
+    # the decode launches at the verify launch's width: the requests' rows, then pads
     DW = W
 
     def runtime(rows, verify):
@@ -2805,7 +3035,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
     if vout is None:
         return False
     for name in ("conv_state", "rec_state"):
-        same = torch.equal(getattr(vstate, name), getattr(state, name))
+        same = _same_bytes(getattr(vstate, name), getattr(state, name))
         ok &= same
         print(f"rank {rank}: verify keeps the committed {name}: {same}")
     for j in range(L):
@@ -2813,16 +3043,28 @@ def check_verify(args, rank, tp, group, device) -> bool:
         dout = run(dop, drt, dins, state=dstate, state_idx=didx)
         if dout is None:
             return False
+        rows = [r * L + j for r in range(R)]
         for n, (v, d) in enumerate(zip(vout, dout)):
-            diff = _max_diff(v[[r * L + j for r in range(R)]], d[:R])
-            ok &= diff == 0.0
-            if diff:
-                print(f"rank {rank}: token {j} output {n} differs by {diff}")
+            # as bytes, and as numbers: a NaN on both sides is the same bytes too
+            same, diff = _same_bytes(v[rows], d[:R]), _max_diff(v[rows], d[:R])
+            ok &= same and diff == 0.0
+            if not same or diff:
+                print(
+                    f"rank {rank}: token {j} output {n}: the same bytes {same}, "
+                    f"largest difference {diff}"
+                )
         # the request's scratch row is its batch position r (slot r + 1)
-        dr = _max_diff(inter_rec[:R, j], dstate.rec_state[1 : R + 1])
-        dc = _max_diff(inter_conv[:R, j], dstate.conv_state[1 : R + 1])
-        ok &= dr == 0.0 and dc == 0.0
-        print(f"rank {rank}: token {j} scratch state diff {dr}, conv {dc}")
+        pairs = (
+            (inter_rec[:R, j], dstate.rec_state[1 : R + 1]),
+            (inter_conv[:R, j], dstate.conv_state[1 : R + 1]),
+        )
+        same = [_same_bytes(a, b) for a, b in pairs]
+        dr, dc = (_max_diff(a, b) for a, b in pairs)
+        ok &= all(same) and dr == 0.0 and dc == 0.0
+        print(
+            f"rank {rank}: token {j} scratch state diff {dr}, conv {dc}; the same "
+            f"bytes {same}"
+        )
     print(f"rank {rank}: verify vs {L} decode launches ok {ok}", flush=True)
     return ok
 
@@ -2907,6 +3149,9 @@ def check_state_bf16(args, rank, tp, group, device) -> bool:
         if any(words):
             print(f"rank {rank}: bf16 {bf16}: error words {words}", flush=True)
             return False
+        # the bf16-state build is a kernel of its own: it must fit as well
+        if not resident(rt, rank):
+            return False
         runs[bf16] = (tuple(t.clone() for t in out), state, rt)
     (f_out, f_st, _), (b_out, b_st, _) = runs[False], runs[True]
     ok = True
@@ -2960,8 +3205,8 @@ def _kernel_name(launch) -> str:
 def resident(rt, rank: int) -> bool:
     """The runtime's compiled launch fits a resident workgroup on gfx942 (64 KB of
     LDS, 256 vector registers and accumulators, no stack): the builder's own check,
-    on the code this process loaded. Every check passes through here once its
-    launch is compiled, so this is also where a run says which kernel it built."""
+    on the code this process loaded. A check that calls it does so once its launch
+    is compiled; it is also where a run says which kernel it built."""
     from sgl_amd_mono.glm53_flash.gfx942.kernel import assert_resident
 
     try:
@@ -3052,7 +3297,8 @@ def check_twice(args, rank, tp, group, device) -> bool:
 
 
 # --fail-stop: the first step's deadline, for a rank's first launch on buffers nothing
-# has touched; the steps after it take --deadline
+# has touched. After it the rank whose stall is armed takes --deadline, and its peers
+# keep this one: far longer than the test lets a peer take to stop
 FIRST_STEP_DEADLINE_S = 60.0
 
 
@@ -3076,12 +3322,14 @@ def check_fail_stop(args, rank, tp, group, device) -> bool:
     ``site`` stalls from step ``after`` on: its deadline passes, it flags every peer
     and the launch stops on every rank, so no rank prints that step and no process
     outlives it. The kernels are compiled and the first step runs under
-    FIRST_STEP_DEADLINE_S before the ranks take ``--deadline`` together, so that a
-    deadline times a step and never a peer's compile or first launch; a rank
-    whose stall is armed within the run takes a quarter of it, so that its peers
-    stop on its flag and not on their own deadline. Not for torchrun, which kills
-    the siblings of a worker that fails and so would hide a rank that hung: the
-    test starts one process a rank."""
+    FIRST_STEP_DEADLINE_S on every rank, so that a deadline times a step and never a
+    peer's compile or first launch. After it a rank whose stall is armed within the
+    run takes ``--deadline``, and every other rank keeps FIRST_STEP_DEADLINE_S: a
+    peer that ends soon after the stalled rank was stopped by that rank's flag, and
+    one that the flag did not reach ends on its own deadline, most of
+    FIRST_STEP_DEADLINE_S later, which the test tells apart. Not for torchrun, which
+    kills the siblings of a worker that fails and so would hide a rank that hung:
+    the test starts one process a rank."""
     from sgl_amd_mono.common import guard
 
     kind, W, L = args.kind, args.rows, args.verify
@@ -3102,7 +3350,8 @@ def check_fail_stop(args, rank, tp, group, device) -> bool:
         _, _, words = _run_units(rt, op, kind, W, L, tp, device, order)
         if n == 0:
             dist.barrier(group=group)
-            rt.set_deadline(args.deadline / 4 if armed else args.deadline)
+            if armed:
+                rt.set_deadline(args.deadline)
         print(f"rank {rank} completed {n}: error words {words}", flush=True)
         if any(words):
             return False
@@ -3286,31 +3535,37 @@ def check_widths(args, rank, tp, group, device) -> bool:
     """The units (a request's rows; a row) the two widths of ``--check-widths A,B``
     share come out the same bytes at both, on the same inputs and state (drawn once,
     for the larger width): a row's result does not depend on how many rows share the
-    step. The launch's four outputs are reported apart (x, residual, post, comb)."""
+    step. The launch's four outputs are reported apart (x, residual, post, comb). So
+    do what those units write: a request's verify scratch rows, a row's state slot."""
     kind, L = args.kind, max(args.verify, 1)
     if kind in ("ffn", "head"):
         L = 1
     widths = [int(v) for v in args.check_widths.split(",")]
     n = min(widths) // L * L
-    outs, ok = [], True
+    outs, writes, ok = [], [], True
     for W in widths:
         rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
         order = list(range(W // L))
-        out, _, words = _run_units(
+        out, held, words = _run_units(
             rt, op, kind, W, L, tp, device, order, pool=max(widths)
         )
         ok = ok and not any(words)
         outs.append([t[:n] for t in out])
+        # a request's scratch rows are at its place in the step; a row's state is in
+        # the slot after the padding slot's
+        writes.append([t[: n // L] if L > 1 else t[1 : n + 1] for t in held])
         rt.close()
-    same = [torch.equal(a, b) for a, b in zip(*outs)]
+    same = [_same_bytes(a, b) for a, b in zip(*outs)]
+    wrote = [_same_bytes(a, b) for a, b in zip(*writes)]
     diff = [_max_diff(a, b) for a, b in zip(*outs)]
     rows = [sum(int(torch.equal(a[r], b[r])) for r in range(n)) for a, b in zip(*outs)]
     print(
         f"rank {rank}: {kind} rows 0 .. {n - 1} at widths {args.check_widths}: outputs "
-        f"the same bytes {same} (rows equal {rows} of {n}; largest difference {diff})",
+        f"the same bytes {same} (rows equal {rows} of {n}; largest difference {diff}); "
+        f"their writes the same bytes {wrote}",
         flush=True,
     )
-    return ok and all(same)
+    return ok and all(same) and all(wrote)
 
 
 # ``--check-saturated``: where ``saturated_weights`` puts the decay gate
@@ -3383,8 +3638,11 @@ def still_columns(got, init, decay, what: str) -> bool:
     128], the state after each step), with the committed state ``init`` [units, H,
     128, 128] and SGLang's decays ``decay`` [H, 128] (``saturated_weights``): a still
     channel's column is the committed column times the decay a step. Bit for bit in
-    the heads 0 and 2 modulo 4, where the decay must be 1; within 1e-4 in the heads
-    1 modulo 4, whose columns must have changed."""
+    the heads 0 and 2 modulo 4, where the decay must be 1; in the heads 1 modulo 4,
+    whose columns must have changed, every value within
+    ``bounds_gfx942.STILL_DECAY_REL`` of it, relative to it."""
+    import bounds_gfx942 as bounds
+
     H, KD = decay.shape
     dk = decay.to(got.device).view(1, H, 1, KD)
     if got.dim() == 5:
@@ -3419,13 +3677,23 @@ def still_columns(got, init, decay, what: str) -> bool:
         )
     hs = heads[heads % 4 == 1]
     a, b, c = sel(got, hs, col), sel(want, hs, col), sel(init, hs, col)
-    close = bool(torch.isclose(a, b, rtol=1e-4, atol=0.0).all())
     moved = not torch.equal(a, c)
     worst = float(((a - b).abs() / b.abs().clamp_min(1e-30)).max())
+    bound = bounds.STILL_DECAY_REL
+    if bound is None:
+        print(
+            f"{what}: still channels that decay: the state against the committed one "
+            "times SGLang's decay a step: the largest relative difference of a "
+            f"value {worst:.3e}, changed {moved}; NOT JUDGED: no bound is set for it "
+            "(bounds_gfx942.py), and the check fails",
+            flush=True,
+        )
+        return False
+    close = worst <= bound
     print(
         f"{what}: still channels that decay: the state is the committed one times "
-        f"SGLang's decay a step within 1e-4 {close} (largest relative difference "
-        f"{worst:.2e}), changed {moved}",
+        f"SGLang's decay a step within {bound:g} {close} (largest relative "
+        f"difference {worst:.3e}), changed {moved}",
         flush=True,
     )
     return ok and close and moved
@@ -3581,14 +3849,17 @@ def check_band(args, rank, tp, group, device) -> bool:
     return ok and fits and not any(words_a) and not any(words_b)
 
 
-def report_kda(args, rank, tp, group, device) -> bool:
-    """A report, not a test: how many of the head outputs of a ``kda`` or ``dense``
-    launch's KDA step (with ``--verify`` L a verify launch), on weights and a state as
-    drawn, are the bits of SGLang's whole KDA step (its conv, the recurrence of the
-    step's form, its gated output norm: ``band_gfx942.sglang_refs``) on the launch's
-    own projections and the same committed state. The two steps round apart in the
-    order of their sums and in the last place of an exp or a reciprocal square root;
-    nothing is judged but that the launch ran."""
+def check_kda_step(args, rank, tp, group, device) -> bool:
+    """The KDA step of a ``kda`` or ``dense`` launch (with ``--verify`` L a verify
+    launch; a ``dense`` one with ``--shuffled`` on AITER-shuffled FP8 weights) on
+    weights, inputs and a state as drawn, against SGLang's whole KDA step (its
+    conv, the recurrence of the step's form, its gated output norm:
+    ``band_gfx942.sglang_refs``) on the launch's own projections and the same
+    committed state, on ``DRAWS`` draws of the inputs and the state. The two steps
+    round apart in the order of their sums and in the last place of an exp or a
+    reciprocal square root: on each draw every row of the head outputs is held to
+    a bound and the state the step writes to the spec's bounds for it
+    (``band_gfx942.kda_step``), and no draw leaves an error word."""
     import band_gfx942 as band
     from msgspec.structs import replace
 
@@ -3597,95 +3868,118 @@ def report_kda(args, rank, tp, group, device) -> bool:
 
     kind, W, L = args.kind, args.rows, max(args.verify, 1)
     if kind not in ("kda", "dense"):
-        raise SystemExit("--report-kda takes --kind kda or dense")
+        raise SystemExit("--check-kda-step takes --kind kda or dense")
     U = W // L
     n = U * L
     P, H, KD = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
     rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
-    what = f"rank {rank}: {kind} at {W} rows (verify {L})"
     # SGLang holds the output norm's weight in the model's dtype
     attn = replace(op.kda, w_on=op.kda.w_on.bfloat16().to(op.kda.w_on.dtype))
-    ins, kw, _ = _unit_args(kind, W, L, tp, device, list(range(U)))
-    state = kw["state"]
-    conv0, rec0 = state.conv_state.clone(), state.rec_state.clone()
-    FlashLayerOp(rt, op.w, 0, kda=attn).launch(*ins, **kw)
-    rt.advance_step()
-    torch.cuda.synchronize()
-    words = _error_words(rt)
+    step = FlashLayerOp(rt, op.w, 0, kda=attn)
 
     def box(name, per_row, dtype):
         # a mailbox's value words (a slot is a word and its flag word)
         w = rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * W * per_row : 2]
         return w.contiguous().view(dtype).view(W, -1).clone()
 
-    proj = box("proj", 3 * P + H + 2 * KD, torch.float32)
-    gates = box("gates", 2 * P, torch.float32)
-    after = state.inter_rec[0, 0] if L > 1 else state.rec_state[1]
-    band.kda_report(
-        dict(
-            state=after.float().cpu(),
-            y=box("o_in", P // 2, torch.bfloat16)[:n].cpu(),
-            ref=band.sglang_refs(
-                L=L,
-                U=U,
-                x=proj[:n, : 3 * P].bfloat16(),
-                a=gates[:n, :P].bfloat16(),
-                b=proj[:n, 3 * P : 3 * P + H].bfloat16(),
-                g2=gates[:n, P:].bfloat16(),
-                conv0=conv0,
-                rec0=rec0,
-                idx=kw["state_idx"],
-                attn=attn,
+    ok = True
+    for draw in range(DRAWS):
+        what = f"rank {rank}: {kind} at {W} rows (verify {L}), draw {draw}"
+        ins, kw, _ = _drawn(
+            draw, lambda: _unit_args(kind, W, L, tp, device, list(range(U)))
+        )
+        state, idx = kw["state"], kw["state_idx"]
+        conv0, rec0 = state.conv_state.clone(), state.rec_state.clone()
+        step.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = _error_words(rt)
+        proj = box("proj", 3 * P + H + 2 * KD, torch.float32)
+        gates = box("gates", 2 * P, torch.float32)
+        if L > 1:
+            # the scratch rows of the step's requests, at their places in the step
+            writes = {
+                "inter_rec": state.inter_rec[:U],
+                "inter_conv": state.inter_conv[:U],
+            }
+        else:
+            req = idx[:n].long()
+            writes = {"state": state.rec_state[req], "conv": state.conv_state[req]}
+        same = band.kda_step(
+            dict(
+                y=box("o_in", P // 2, torch.bfloat16)[:n].cpu(),
+                writes={name: t.cpu() for name, t in writes.items()},
+                ref=band.sglang_refs(
+                    L=L,
+                    U=U,
+                    x=proj[:n, : 3 * P].bfloat16(),
+                    a=gates[:n, :P].bfloat16(),
+                    b=proj[:n, 3 * P : 3 * P + H].bfloat16(),
+                    g2=gates[:n, P:].bfloat16(),
+                    conv0=conv0,
+                    rec0=rec0,
+                    idx=idx,
+                    attn=attn,
+                ),
             ),
-        ),
-        what,
-    )
-    print(f"{what}: error words {words}", flush=True)
+            what,
+            kind,
+        )
+        print(f"{what}: error words {words}", flush=True)
+        ok = ok and same and not any(words)
     fits = resident(rt, rank)
     rt.close()
-    return fits and not any(words)
+    return ok and fits
 
 
-def report_boundary(args, rank, tp, group, device) -> bool:
-    """A report, not a test (``boundary_gfx942.py``): the mHC boundaries of an
-    ``ffn``, ``kda`` or ``dense`` launch under torchrun (with ``--verify`` L a verify
-    launch), on weights and inputs as drawn, against SGLang's own functions given
-    the launch's own values at each hand-off: the owed post (``hc_post``), the
-    attention input (``hc_pre``) and the FFN boundary (the fused boundary SGLang's
-    layer takes at up to 16 rows). It counts, a hand-off, how many bf16 values are
-    SGLang's; nothing is judged but that the launch ran."""
+def check_boundary(args, rank, tp, group, device) -> bool:
+    """The mHC boundaries of an ``ffn``, ``kda`` or ``dense`` launch under torchrun
+    (with ``--verify`` L a verify launch; a ``dense`` one with ``--shuffled`` on
+    AITER-shuffled FP8 weights), on weights and inputs as drawn, against SGLang's
+    own layer given the launch's own values at each hand-off
+    (``boundary_gfx942.py``): the owed post (``hc_post``), the attention input
+    (``hc_pre``) and the FFN boundary (the fused boundary SGLang's layer takes at
+    up to 16 rows), on ``DRAWS`` draws of the inputs and the state. On each draw
+    every row of every value handed over is held to its bound, the launch's streams
+    are its own post of what was read, and SGLang's layer answered with the kernels
+    a server's has (``boundary_gfx942.judge``); no draw leaves an error word."""
     import boundary_gfx942 as bd
 
     kind, W = args.kind, args.rows
     if kind not in ("ffn", "kda", "dense"):
-        raise SystemExit("--report-boundary takes --kind ffn, kda or dense")
+        raise SystemExit("--check-boundary takes --kind ffn, kda or dense")
     kda = kind != "ffn"
     L = max(args.verify, 1) if kda else 1
     U = W // L
     n = U * L
     rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
-    what = f"rank {rank}: {kind} at {W} rows (verify {L})"
-    ins, kw, _ = _unit_args(kind, W, L, tp, device, list(range(U)))
-    # the peer-buffer slot the launch takes: its step counter and layer (the
-    # kernel's ``read_epoch``)
-    slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
-    out = op.launch(*ins, **kw)
-    rt.advance_step()
-    torch.cuda.synchronize()
-    words = _error_words(rt)
-    vals = {
-        name: (t[:, :n] if name == "parts" else t[:n])
-        for name, t in bd.launch_values(rt, W, slot, kda).items()
-    }
-    vals["post"], vals["comb"] = out[2][:n, :, 0].clone(), out[3][:n].clone()
-    x_attn = bd.reduce_parts(vals["parts"])
-    rows = (ins[0][:n], ins[1][:n], ins[2][:n, :, 0], ins[3][:n])
-    ref = bd.sglang_boundaries(rows, vals, x_attn, op.w, op.kda if kda else None)
-    bd.report(rows, vals, x_attn, ref, what)
-    print(f"{what}: error words {words}", flush=True)
+    ok = True
+    for draw in range(DRAWS):
+        what = f"rank {rank}: {kind} at {W} rows (verify {L}), draw {draw}"
+        ins, kw, _ = _drawn(
+            draw, lambda: _unit_args(kind, W, L, tp, device, list(range(U)))
+        )
+        # the peer-buffer slot the launch takes: its step counter and layer (the
+        # kernel's ``read_epoch``)
+        slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
+        out = op.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = _error_words(rt)
+        vals = {
+            name: (t[:, :n] if name == "parts" else t[:n])
+            for name, t in bd.launch_values(rt, W, slot, kda).items()
+        }
+        vals["post"], vals["comb"] = out[2][:n, :, 0].clone(), out[3][:n].clone()
+        x_attn = bd.reduce_parts(vals["parts"])
+        rows = (ins[0][:n], ins[1][:n], ins[2][:n, :, 0], ins[3][:n])
+        ref = bd.sglang_boundaries(rows, vals, x_attn, op.w, op.kda if kda else None)
+        same = bd.judge(rows, vals, x_attn, ref, what)
+        print(f"{what}: error words {words}", flush=True)
+        ok = ok and same and not any(words)
     fits = resident(rt, rank)
     rt.close()
-    return fits and not any(words)
+    return ok and fits
 
 
 def major_route_plans(rows: int, tp: int) -> dict:
@@ -3929,12 +4223,23 @@ def check_entry(args, rank, tp, group, device) -> bool:
     x). The outputs are the same bytes; the transposed permutation's are not. A -0.0
     handed in gives the bytes +0.0 gives (the seam's sum starts from +0.0). The MoE
     launch alone (``ffn``) returns its seam's streams as its ``residual`` output:
-    there the streams handed in come back bit for bit, a -0.0 as +0.0."""
+    there the streams handed in come back bit for bit, a -0.0 as +0.0.
+
+    With ``--verify`` L (``kda``, ``dense``): the same of the verify launch, which is
+    what a server's step runs after such a layer. The row of the edge values is then
+    the last row of the last request: a request's rows share its recurrent state,
+    and what overflows in one row reaches the rows after it."""
     kind, W = args.kind, args.rows
     if kind not in ("ffn", "kda", "dense"):
         raise SystemExit("--check-entry takes --kind ffn, kda or dense")
-    rt, op = _unit_runtime(args, kind, W, 1, rank, tp, group, device)
-    order = list(range(W))
+    L = max(args.verify, 1) if kind != "ffn" else 1
+    if W % L:
+        raise SystemExit("--check-entry --verify L takes whole requests of L rows")
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    order = list(range(W // L))
+    # the row that spans the whole exponent range, and the rows that must stay finite
+    edge = W - 1 if L > 1 else 0
+    rest = [r for r in range(W) if r != edge]
     p = [1, 2, 3, 0]
     assert HC_MULT == len(p)
     eye = torch.eye(HC_MULT, device=device)
@@ -3942,17 +4247,18 @@ def check_entry(args, rank, tp, group, device) -> bool:
     tiny = torch.finfo(torch.bfloat16).tiny
 
     def planted(res, zero=0.0):
-        """``res`` with every value's exponent redrawn (row 0: over the whole range;
-        the other rows: +-40), no subnormal; row 0's streams start with the edge
-        values; every stream holds +0.0 in column 4 and ``zero`` in column 5."""
+        """``res`` with every value's exponent redrawn (the edge row: over the whole
+        range; the other rows: +-40), no subnormal; the edge row's streams start with
+        the edge values; every stream holds +0.0 in column 4 and ``zero`` in column
+        5."""
         g = _gen(23, device)
         e = torch.randint(-40, 41, res.shape, generator=g, device=device)
-        e[0] = torch.randint(-100, 101, res.shape[1:], generator=g, device=device)
+        e[edge] = torch.randint(-100, 101, res.shape[1:], generator=g, device=device)
         r = (res.float() * torch.exp2(e.float())).clamp(-big, big)
         low = (r != 0) & (r.abs() < tiny)
         r = torch.where(low, torch.copysign(torch.full_like(r, tiny), r), r)
         for c, v in enumerate((big, -big, tiny, -tiny)):
-            r[0, :, c] = v
+            r[edge, :, c] = v
         r[:, :, 4] = 0.0
         r[:, :, 5] = zero
         return r.bfloat16()
@@ -3998,7 +4304,7 @@ def check_entry(args, rank, tp, group, device) -> bool:
             entry("entry x", lambda x, res: x[:, None, :].expand(-1, HC_MULT, -1)),
         ),
     ):
-        out, _, words = _run_units(rt, op, kind, W, 1, tp, device, order, shape=shape)
+        out, _, words = _run_units(rt, op, kind, W, L, tp, device, order, shape=shape)
         ok = ok and not any(words)
         runs[name] = out
     ok = ok and resident(rt, rank)
@@ -4007,9 +4313,10 @@ def check_entry(args, rank, tp, group, device) -> bool:
         return all(_same_bytes(u, v) for u, v in zip(runs[a], runs[b]))
 
     as_perm = same("entry", "permuting")
-    # the rows past row 0 tell the two permutations apart, on finite outputs
+    # the rows other than the edge row tell the two permutations apart, on finite
+    # outputs
     control = not all(
-        _same_bytes(u[1:], v[1:]) for u, v in zip(runs["entry"], runs["transposed"])
+        _same_bytes(u[rest], v[rest]) for u, v in zip(runs["entry"], runs["transposed"])
     )
     neg_zero = same("entry", "entry -0")
     as_post = same("entry x", "post only")
@@ -4017,14 +4324,14 @@ def check_entry(args, rank, tp, group, device) -> bool:
         bool(torch.isfinite(t.float()).all())
         for name in ("entry x", "post only")
         for t in runs[name]
-    ) and all(bool(torch.isfinite(t[1:].float()).all()) for t in runs["entry"])
+    ) and all(bool(torch.isfinite(t[rest].float()).all()) for t in runs["entry"])
     print(
-        f"rank {rank}: {kind} at {W} rows: the entry (x 0, post 1, comb I) on streams "
-        f"R[p(j)] over the exponent range (row 0: the largest, the smallest normal; "
-        f"+0.0 in every stream) equals the launch of post 0 and a permuting comb "
-        f"{as_perm} (the transposed permutation differs {control}); a -0.0 handed in "
-        f"gives the bytes of +0.0 {neg_zero}; on streams x equals the launch of post "
-        f"1 and comb 0 {as_post}; the rows past row 0 finite {finite}",
+        f"rank {rank}: {kind} at {W} rows (verify {L}): the entry (x 0, post 1, comb "
+        f"I) on streams R[p(j)] over the exponent range (row {edge}: the largest, the "
+        f"smallest normal; +0.0 in every stream) equals the launch of post 0 and a "
+        f"permuting comb {as_perm} (the transposed permutation differs {control}); a "
+        f"-0.0 handed in gives the bytes of +0.0 {neg_zero}; on streams x equals the "
+        f"launch of post 1 and comb 0 {as_post}; the other rows finite {finite}",
         flush=True,
     )
     ok = ok and as_perm and control and neg_zero and as_post and finite
@@ -4063,7 +4370,13 @@ def check_digest(args, rank, tp, group, device) -> bool:
     run that meant to compare and found nothing to compare with). A later version of the launch
     that keeps the arithmetic reproduces every digest; a change of any sum's order
     or rounding does not. With ``--pad-rows`` the trailing requests they reach into
-    are pad requests (an entry of its own in the table)."""
+    are pad requests (an entry of its own in the table).
+
+    The table's launches are built without the stop and its dense ones on row-major
+    FP8. ``--stop`` builds the launch with the stop, as a server's is (a failed wait
+    then faults in place of setting an error word), and ``--shuffled`` (``dense``)
+    takes AITER-shuffled FP8, the layout a server's dense launches read: neither is
+    another entry, the launch must give the digests recorded under its name."""
     import json
 
     kind, W, L = args.kind, args.rows, max(args.verify, 1)
@@ -4071,15 +4384,17 @@ def check_digest(args, rank, tp, group, device) -> bool:
         raise SystemExit("--digest takes --kind ffn, kda, dense or head")
     if kind in ("ffn", "head"):
         L = 1
-    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device)
+    rt, op = _unit_runtime(args, kind, W, L, rank, tp, group, device, stop=args.stop)
     units = W // L - (args.pad_rows + L - 1) // L
     out, held, words = _run_units(rt, op, kind, W, L, tp, device, list(range(units)))
     ok = resident(rt, rank) and not any(words)
     # the launch was built with a head shared out (its scratch has their mailbox)
     split = "kda_o" in rt.sc
     rt.close()
-    how = "expert parallel" if EP else "expert-parallel stages" if EP_LOCAL else "tp"
-    name = f"{kind}, {W} rows, verify {L}, tp {tp}, experts {how}"
+    name = f"{kind}, {W} rows, verify {L}, tp {tp}"
+    if kind in ("ffn", "kda"):
+        # how the launch holds its experts (a dense launch and the tail have none)
+        name += f", experts {'expert parallel' if EP else 'expert-parallel stages'}"
     if args.pad_rows:
         name += f", {args.pad_rows} pad rows"
     got = {"outputs": [_digest(t) for t in out], "writes": [_digest(t) for t in held]}
@@ -4154,6 +4469,37 @@ def writes_only_its_rows(extra: dict, before: dict) -> bool:
             )
             ok = False
     return ok
+
+
+# The checks, each by the option that asks for it, in the order ``run_check`` looks
+# for them. A run takes one. ``--verify`` is the last: alone it is a check, and with
+# another check it says which launch that check builds
+CHECKS = (
+    ("timeline", check_timeline),
+    ("check_major", check_major),
+    ("digest", check_digest),
+    ("fail_stop", check_fail_stop),
+    ("check_twice", check_twice),
+    ("check_rows", check_rows),
+    ("check_widths", check_widths),
+    ("check_entry", check_entry),
+    ("check_saturated", check_saturated),
+    ("check_band", check_band),
+    ("check_kda_step", check_kda_step),
+    ("check_boundary", check_boundary),
+    ("compare_shuffled", compare_shuffled),
+    ("check_routing", check_routing),
+    ("check_dense", check_dense),
+    ("check_act", check_act),
+    ("check_moe", check_moe),
+    ("check_fused_moe", check_fused_moe),
+    ("check_embed", check_embed),
+    ("check_head", check_head),
+    ("check_state_bf16", check_state_bf16),
+    ("chain", check_chain),
+    ("replays", check_replays),
+    ("verify", check_verify),
+)
 
 
 def main() -> int:
@@ -4271,23 +4617,25 @@ def run_check(argv, rank, tp, group, device) -> int:
     ap.add_argument(
         "--shuffled",
         action="store_true",
-        help="--check-band on a dense launch, --check-embed with --verify: the dense "
-        "FP8 weights in AITER's (16, 16) layout, which a server's dense launches "
-        "read (FlashBuild.dense_shuffled)",
+        help="--check-band, --check-kda-step, --check-boundary and --digest on a "
+        "dense launch, --check-embed and --replays with --verify: the dense FP8 "
+        "weights in AITER's (16, 16) layout, which a server's dense launches read "
+        "(FlashBuild.dense_shuffled)",
     )
     ap.add_argument(
-        "--report-kda",
+        "--check-kda-step",
         action="store_true",
-        help="a report, nothing judged: how many head outputs of a kda or dense "
-        "launch's KDA step (with --verify: a verify launch) are the bits of "
-        "SGLang's whole KDA step on the same inputs",
+        help="the KDA step of a kda or dense launch (with --verify: a verify launch) "
+        "on values as drawn against SGLang's whole KDA step on the same inputs: "
+        "every row of the head outputs within a bound, the written state within the "
+        "spec's bounds",
     )
     ap.add_argument(
-        "--report-boundary",
+        "--check-boundary",
         action="store_true",
-        help="a report, nothing judged: the mHC boundaries of an ffn, kda or dense "
-        "launch (with --verify: a verify launch) against SGLang's own functions on "
-        "the launch's values",
+        help="the mHC boundaries of an ffn, kda or dense launch (with --verify: a "
+        "verify launch) on values as drawn against SGLang's own layer on the "
+        "launch's values: every row of every value handed over within its bound",
     )
     ap.add_argument(
         "--digest",
@@ -4300,6 +4648,11 @@ def run_check(argv, rank, tp, group, device) -> int:
         "--record-digest",
         action="store_true",
         help="with --digest: record a launch that is not in the table yet",
+    )
+    ap.add_argument(
+        "--stop",
+        action="store_true",
+        help="with --digest: the launch built with the stop, as a server's is",
     )
     ap.add_argument(
         "--ep",
@@ -4383,58 +4736,56 @@ def run_check(argv, rank, tp, group, device) -> int:
             "--timeline-off, --timeline-out, --shared-weights, --no-stop, --twin and "
             "--pool go with --timeline N"
         )
+    if not args.digest and (args.record_digest or args.stop):
+        raise SystemExit("--record-digest and --stop go with --digest FILE")
     EP, EP_LOCAL, MAJOR = args.ep, args.ep_local, args.expert_major
     assert not (EP and EP_LOCAL)
     assert not MAJOR or EP or EP_LOCAL, "--expert-major takes --ep (or --ep-local)"
     ACT_GAIN = args.act_gain
     if tp == 1:
         raise SystemExit("one process cannot run a check: the launches take 4 ranks")
-    # --shuffled is taken by two checks, and only as the check that runs (the first of
-    # the table below that was asked for): with any other, or with none, it is refused
+    # one check a run: a second one would not run, and would not say so
+    asked = [n for n, _ in CHECKS if n != "verify" and getattr(args, n)]
+    if len(asked) > 1:
+        raise SystemExit(
+            "one check a run (several runs: --next), and these were asked for: "
+            + ", ".join("--" + n.replace("_", "-") for n in asked)
+        )
+    # --shuffled is taken by six checks, and only as the check that runs: with any
+    # other, or with none, it is refused
     shuffled_with = (
-        "--shuffled goes with --check-band on --kind dense and with --check-embed "
-        "--verify L"
+        "--shuffled goes with --check-band, --check-kda-step, --check-boundary and "
+        "--digest on --kind dense, with --check-embed --verify L and with --replays "
+        "--verify L on --kind dense or embed"
     )
-    for flag, check in (
-        (args.timeline, check_timeline),
-        (args.check_major, check_major),
-        (args.digest, check_digest),
-        (args.fail_stop, check_fail_stop),
-        (args.check_twice, check_twice),
-        (args.check_rows, check_rows),
-        (args.check_widths, check_widths),
-        (args.check_entry, check_entry),
-        (args.check_saturated, check_saturated),
-        (args.check_band, check_band),
-        (args.report_kda, report_kda),
-        (args.report_boundary, report_boundary),
-        (args.compare_shuffled, compare_shuffled),
-        (args.check_routing, check_routing),
-        (args.check_dense, check_dense),
-        (args.check_act, check_act),
-        (args.check_moe, check_moe),
-        (args.check_fused_moe, check_fused_moe),
-        (args.check_embed, check_embed),
-        (args.check_head, check_head),
-        (args.check_state_bf16, check_state_bf16),
-        (args.chain, check_chain),
-        (args.replays, check_replays),
-        (args.verify, check_verify),
-    ):
-        if flag:
+    on_dense = (check_band, check_kda_step, check_boundary, check_digest)
+    for name, check in CHECKS:
+        if getattr(args, name):
             if args.shuffled and not (
-                (check is check_band and args.kind == "dense")
+                (check in on_dense and args.kind == "dense")
                 or (check is check_embed and args.verify > 1)
+                or (
+                    check is check_replays
+                    and args.verify > 1
+                    and args.kind in ("dense", "embed")
+                )
             ):
                 raise SystemExit(shuffled_with)
             return 0 if check(args, rank, tp, group, device) else 1
     if args.shuffled:
         raise SystemExit(shuffled_with)
+    # the state a launch writes is its KDA layer's: the MoE alone and the tail have
+    # none, and no pad rows that this check would see
+    if (args.writes or args.pad_rows) and args.kind not in ("kda", "dense", "embed"):
+        raise SystemExit(
+            "--writes and --pad-rows take a launch with a KDA state here: --kind "
+            "kda, dense or embed"
+        )
     rt, launches, _, ins = build(args, args.kind, rank, tp, group, device)
     op, extra = launches[0]
     outs, written = [], True
     for n in range(args.launches):
-        if args.writes and n == 0 and args.kind in ("kda", "dense"):
+        if args.writes and n == 0:
             from msgspec.structs import asdict
 
             held = asdict(extra["state"])
@@ -4447,7 +4798,7 @@ def run_check(argv, rank, tp, group, device) -> int:
         print(f"rank {rank} launch {n}: error words {words}", flush=True)
         if any(words):
             return 1
-        if args.writes and n == 0 and args.kind in ("kda", "dense"):
+        if args.writes and n == 0:
             written = writes_only_its_rows(extra, before)
             print(f"rank {rank}: writes only its rows {written}", flush=True)
     xs = [torch.zeros_like(outs[-1][0]) for _ in range(tp)]

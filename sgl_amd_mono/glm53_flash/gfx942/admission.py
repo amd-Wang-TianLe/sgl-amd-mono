@@ -6,9 +6,10 @@ refused.
 
 They are built for one setup: the block-FP8 checkpoint on four cards with expert
 parallel across them (``--tp-size 4 --ep-size 4``: a card holds 72 whole routed
-experts and its slice of the shared one), and MTP verify steps of 6 rows a request,
-of as many requests as the widest launch holds (``WIDTHS``: two). Every other step
-runs SGLang's forward.
+experts and its slice of the shared one), each expert in the slot of its own number
+(SGLang's ``trivial`` expert location, without redundant experts), and MTP verify
+steps of 6 rows a request, of as many requests as the widest launch holds
+(``WIDTHS``: two). Every other step runs SGLang's forward.
 
 A served step is mixed (``forward.py``). The layers with KDA attention run as
 launches: the dense layers 0 to 2 and the 31 KDA MoE layers; so does the tail. The
@@ -20,10 +21,12 @@ SGLang's own KV cache and index. So the launches read no MLA cache, and any
 ``spec.py`` reads the values below and the build's MoE side from its ISA's
 directory (``isa_module("admission")``); ``gfx950/admission.py`` states gfx950's.
 
-``config_reasons`` is gfx942's part of the spec's ``config_disable_reasons``.
-SGLang collects every rank's reasons before a launch is built and refuses the
-start on all ranks when one has any, so nothing here raises: a condition that does
-not hold is a reason.
+``config_reasons`` is gfx942's part of the spec's ``config_disable_reasons``, which
+SGLang asks once, while it resolves the server's arguments: before a rank runs or
+the weights load. ``experts_reason`` is part of the reasons after the weights load,
+which SGLang asks of every rank and collects before a launch is built, and it
+refuses the start on all ranks when one has any. So nothing here raises: a
+condition that does not hold is a reason.
 """
 
 from __future__ import annotations
@@ -37,6 +40,11 @@ SGLANG_READS = {
         "ep_size",
         "speculative_algorithm",
         "speculative_num_draft_tokens",
+        # where SGLang places the experts (``NARROW_ARGS``, read by ``spec.py``)
+        "init_expert_location",
+        "ep_num_redundant_experts",
+        # whether SGLang changes the EP ranks while it serves (``NARROW_ARGS``)
+        "elastic_ep_backend",
     ),
     # the parallel context's fields (``experts_reason``)
     "srt/runtime_context.py": ('"tp_rank"', '"tp_size"'),
@@ -84,6 +92,17 @@ NO_WIDE = (
 # the launches serve, and judge their values against the spec's bounds
 # (``spec.NUMERICS``)
 CHECK_VERIFY = True
+# the bounds of those checks that are this ISA's own, on top of the ones the spec
+# holds every ISA to. What an expert reads as FP8 these launches quantize as SGLang
+# does, so the streams a KDA launch writes and the FFN input rows it routes stay far
+# closer to SGLang's than the bound every ISA's streams are held to allows (a cosine,
+# set where gfx950's kernel quantizes otherwise). Each is 3x the largest relative
+# distance this check measured in serving on MI300X (as the dense bounds are of
+# theirs), rounded up to two digits
+BOUNDS = {
+    "kda.streams.rel": 0.23,
+    "kda.mlp_in.rel": 9.5e-3,
+}
 # the launches' server args. No gfx942 launch reads the MLA cache (the sparse-attention
 # layers run SGLang's own layer), so its dtype is SGLang's to choose: --kv-cache-dtype
 # is not among them
@@ -92,6 +111,16 @@ NARROW_ARGS = {
     "enable_linear_replayssm": (False,),
     # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
     "enable_hisparse": (False,),
+    # a launch reads the expert its router picks from the slot of that number (card
+    # id // experts, at id - card * experts). Another initial location loads the
+    # experts into other slots, and SGLang's own top-k renames its picks to them
+    "init_expert_location": ("trivial",),
+    # redundant experts are slots beyond the model's experts, which SGLang's top-k
+    # renames its picks to as well; the launches are built for the model's alone
+    "ep_num_redundant_experts": (0,),
+    # elastic EP can retire and join EP ranks while SGLang serves, and a retirement
+    # places the experts anew; the launches are built for the ranks of the start
+    "elastic_ep_backend": (None,),
 }
 # FP8 on gfx942: the type SGLang holds the weights in there, and the one the ISA's
 # FP8 instructions read and write. A byte stands for half its E4M3FN value, which

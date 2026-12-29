@@ -45,7 +45,9 @@ GFX942 = ARCH.startswith("gfx94")
 WAVE = 32 if GFX1250 else 64
 # A workgroup's LDS in bytes, by ISA. LLVM reports "local memory (N) exceeds limit"
 # for a kernel past it; FlyDSL up to 0.5.0 still hands the code back and 0.5.5 aborts
-# the process, so a builder checks its layout first (``check_lds``).
+# the process, so a builder holds its layout to its ISA's entry before it compiles
+# (``lds_plan`` in ``glm53_flash/gfx942/layout.py``); ``check_lds`` is that
+# comparison for a caller that has the byte count alone.
 LDS_BYTES_BY_ISA = {"gfx942": 64 << 10, "gfx950": 160 << 10, "gfx1250": 320 << 10}
 # the process's target's
 LDS_BYTES = LDS_BYTES_BY_ISA["gfx1250" if GFX1250 else "gfx942" if GFX942 else "gfx950"]

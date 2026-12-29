@@ -9,26 +9,32 @@ requests runs SGLang's forward.
 
 - Against stock, the same server without the flag, one after the other on this host
   (AGENTS.md, "The comparison protocol"): GSM8K question by question, the draft's
-  accept length on the same greedy prompts, their tokens of covered steps scored
-  again by the prefill path (KL consistency), and the same for a second turn whose
-  prefill starts from the KDA states the first turn's verify steps wrote. Once with
-  every verify step covered, once with up to 4 requests at a time, which steps
-  past the launches and back.
+  accept length on the same greedy prompts, and their tokens of covered steps scored
+  again by the prefill path (KL consistency). A second turn, whose prefill starts
+  from the KDA states the first turn's verify steps wrote, is scored the same way
+  and held to that KL's bound alone: a guard that it started from such a state and
+  is not broken, not a comparison with stock. Once with every verify step covered,
+  once with up to 4 requests at a time, which steps past the launches and back.
 - Every rank's startup lines name the launched layers, the widths and the routed
   steps, and its line for the first mixed step of each width shows steps of one
   and of two requests and of no other rows; the decode graphs of 1 to 4 requests
   each replay, past the two the launches cover and back.
-- Eager verify steps of one and of two requests on every rank, where a step checks
-  that each request's page-table row is repeated.
+- Eager verify steps of one and of two requests on every rank, where every step runs
+  the host's checks of a step, which a decode graph replays without.
 - The launches' numerics on eager verify steps of one and of two requests
   (SGLANG_AMD_MONO_CHECK): each launched layer against SGLang's own layer on the
   launch's input and the tail against SGLang's final norm and logits, every value
-  within its bound in ``spec.NUMERICS``.
+  within its bound in ``spec.NUMERICS``, on a repeated sentence and on real text.
 - A bf16 KDA state (``--mamba-ssm-dtype bfloat16``), against stock.
 - The hidden states a verify step returns give the tokens it emitted, through the LM
   head of the checkpoint on this host: its directory or the local Hugging Face cache
   (nothing is fetched; the test skips where the head is in neither).
-- A fault on one rank stops the server before any token of the failed step is sent.
+- A stall on one rank stops the server: the request that met it comes back without
+  text, and every GPU fault the server logs is at the null page.
+
+The greedy prompts, which are also the check's real text, are the KL test's
+LongBench-v2 prompts: ``sglang.test.kl_test_utils`` reads them from
+``~/.cache/sglang/longbench`` and fetches them where a host has none.
 
 The first server the file starts is stock: on a cold kernel cache SGLang compiles
 its own kernels there, before a launch waits on a rank that still does (README.md).
@@ -44,6 +50,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from math import comb
 from pathlib import Path
 from types import SimpleNamespace
@@ -110,7 +117,8 @@ ACCEPT_REQUESTS = 48
 # a regression below it, a multiple of stock's on the same prompts. Two measurements
 # of stock differ from each other, so the multiple leaves room for that. A second
 # turn's is small in both arms and varies tenfold from run to run, so it has the
-# bound only
+# bound only: there the bound guards against a broken state and compares nothing
+# with stock
 KL_BOUND, KL_RATIO = 0.06, 3
 # the prompts a KL is the mean over (each decoded in batches of 1, then of 2), and a
 # second turn's
@@ -162,8 +170,32 @@ def _logs():
     return tuple(tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err"))
 
 
+def _started(logs, **launch):
+    """``_launch(**launch)`` with the server's output in ``logs``. A start that fails
+    closes them: its lines are on this process's own output as well."""
+    try:
+        return _launch(log=logs, **launch)
+    except Exception:
+        for f in logs:
+            f.close()
+        raise
+
+
 def _text(files) -> str:
     return "".join(Path(f.name).read_text(errors="replace") for f in files)
+
+
+def _settled(files, timeout=30) -> str:
+    """``_text(files)`` once it has stopped growing: a server's lines reach its files
+    through SGLang's copying threads, which may still be writing when it has exited."""
+    text, deadline = _text(files), time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1)
+        again = _text(files)
+        if again == text:
+            break
+        text = again
+    return text
 
 
 def _post(json_data, timeout=1800):
@@ -175,7 +207,8 @@ def _post(json_data, timeout=1800):
 
 
 def _flush():
-    requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache").raise_for_status()
+    r = requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache", timeout=600)
+    r.raise_for_status()
 
 
 def _routed(log: str, graphs=None) -> list:
@@ -205,6 +238,28 @@ def _steps(log: str) -> list:
             if f" TP{rank} " in line:
                 steps[rank].add((int(m.group(1)), int(m.group(2))))
     return [sorted(s) for s in steps]
+
+
+# the server's line once its warm-up request is answered
+READY = "The server is fired up and ready to roll!"
+# its line of a decode step (it logs one step in 40 unless told otherwise)
+DECODE = re.compile(r"Decode batch, #running-req: (\d+), ")
+
+
+def _crossings(log: str) -> tuple:
+    """Of the decode steps a server logged once it was ready: how many were of 1 to
+    ``COVERED`` requests (the launches') and how many of more (SGLang's forward), and
+    how often two that follow each other went from more to the launches', and back."""
+    ready = log.find(READY)
+    requests_of = DECODE.findall(log[ready:]) if ready >= 0 else []
+    ours = [int(n) <= COVERED for n in requests_of]
+    pairs = list(zip(ours, ours[1:]))
+    return (
+        sum(ours),
+        len(ours) - sum(ours),
+        pairs.count((False, True)),
+        pairs.count((True, False)),
+    )
 
 
 # ---------------------------------------------------------------- against stock
@@ -256,7 +311,7 @@ def _gsm8k(threads: int, out_dir: str):
 
 
 def _accept_length() -> float:
-    info = requests.get(DEFAULT_URL_FOR_TEST + "/get_server_info").json()
+    info = requests.get(DEFAULT_URL_FOR_TEST + "/server_info", timeout=600).json()
     return info["internal_states"][0]["avg_spec_accept_length"]
 
 
@@ -399,11 +454,11 @@ class _AgainstStock:
                 got[name] = e
 
         logs = _logs()
-        process = _launch(
-            cls.SERVER_ARGS,
+        process = _started(
+            logs,
+            args=cls.SERVER_ARGS,
             mono=mono,
             extra_env={"HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"},
-            log=logs,
         )
         try:
             for n in cls.batches:
@@ -439,6 +494,18 @@ class _AgainstStock:
         # steps of 1 and of 2 requests on every rank, and of no other rows
         self.assertEqual(_steps(on), [MIXED_STEPS] * RANKS)
         self.assertNotIn("monokernel glm53_flash", self.arms[False]["log"])
+        if self.THREADS > COVERED:
+            # with more requests at a time than the launches cover, the batch stepped
+            # past them and back while the arm was measured: of the steps the server
+            # logged, some were the launches' and some SGLang's, and it went from
+            # one to the other both ways
+            crossed = _crossings(on)
+            print(
+                f"decode steps logged, {self.THREADS} requests at a time: {crossed[0]} "
+                f"of 1 to {COVERED} requests, {crossed[1]} of more; from more to those "
+                f"{crossed[2]} times, back {crossed[3]} times"
+            )
+            self.assertGreater(min(crossed), 0, crossed)
 
     def test_gsm8k_question_by_question(self):
         (m_off, off), (m_on, on) = self._both("gsm8k")
@@ -538,7 +605,10 @@ class TestMonokernelRouting(CustomTestCase):
     def setUpClass(cls):
         cls.batches = list(range(1, 2 * COVERED + 1))
         cls.logs = _logs()
-        cls.process = _launch(
+        # (not named ``process``: the base class watches a test's ``process`` and ends
+        # the whole run when that server exits with an error, the later classes unrun;
+        # a server that dies here fails this class's tests, as any other class's does)
+        cls.server = _launch(
             ARGS_C2,
             extra_env={"HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"},
             extra_args=[
@@ -552,8 +622,8 @@ class TestMonokernelRouting(CustomTestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if getattr(cls, "process", None) is not None:
-            terminate_and_kill_process_tree(cls.process)
+        if getattr(cls, "server", None) is not None:
+            terminate_and_kill_process_tree(cls.server)
         for log in getattr(cls, "logs", ()):
             log.close()
 
@@ -607,7 +677,10 @@ class TestMonokernelRouting(CustomTestCase):
                 self.assertEqual(out["meta_info"]["completion_tokens"], NEW_TOKENS)
                 self.assertGreater(out["meta_info"]["spec_verify_ct"], 0)
             self.assertGreater(len(replay.findall(_text(self.logs))), before, n)
-        # the steps of 3 and of 4 requests were no rank's mixed step
+        # no rank has logged a mixed step it had not logged at its start. (A step of
+        # 3 or of 4 requests is not a mixed step by SGLang's dispatch, which keeps a
+        # step that is not served on its own forward: in a mixed step, which has no
+        # width for its rows, the requests above would have failed)
         self.assertEqual(_steps(_text(self.logs)), [MIXED_STEPS] * RANKS)
 
 
@@ -622,15 +695,15 @@ class TestMonokernelPastTheLaunches(_AgainstStock, CustomTestCase):
 # ---------------------------------------------------------------- eager steps
 class TestMonokernelEager(CustomTestCase):
     def test_eager_verify_steps_of_one_and_two_requests(self):
-        # no decode graph: every verify step runs eagerly, where layer 0's launch
-        # checks that the DSA backend repeats a request's page-table row for each of
-        # its rows (a graph replays unchecked). 2 requests of 2 and 5 pages, so the
-        # rows differ between them; then one alone
+        # no decode graph: every verify step runs eagerly, with the host's checks of
+        # a step (each launched layer's KDA state is the one its launch was built
+        # for; a verify step reads the committed state), which a graph replays
+        # without. 2 requests of 2 and 5 pages, so their rows differ; then one alone
         para = "The river valley archive lists the flood height of every year. "
         logs = _logs()
-        process = _launch(
+        process = _started(
+            logs,
             extra_args=["--disable-decode-cuda-graph", "--decode-log-interval", "1"],
-            log=logs,
         )
         try:
             verify = []
@@ -671,56 +744,97 @@ class TestMonokernelEager(CustomTestCase):
 
 
 # ---------------------------------------------------------------- the launch checks
-# rank 0's line of a launched layer's check (the layer, its step's rows, its values)
-# and of the tail's (``check.py``)
+# rank 0's line of a launched layer's check (the layer, its kind, its step's rows, its
+# values) and of the tail's (``check.py``). A value ends before the stamp of another
+# rank's line, which may stand behind it on the same line of the log
 CHECK_LAYER = re.compile(
-    r"monokernel check layer (\d+) \((?:kda|dense), (\d+) rows, positions "
-    r"\d+\.\.\d+\): (.*)"
+    r"monokernel check layer (\d+) \((kda|dense), (\d+) rows, positions "
+    r"\d+\.\.\d+\): ([^\n\[]*)"
 )
-CHECK_TAIL = re.compile(r"monokernel check tail \((\d+) rows\): (.*)")
-# the values of a verify step that ``spec.NUMERICS`` bounds: what a launch writes
-# (the streams, the verify scratch), the committed state it must leave, its routing
-# of its own FFN input rows, a dense layer's MLP, and the tail's logits
-JUDGED = {
-    "kda.streams.cosine",
-    "kda.inter_rec.rel",
-    "kda.inter_conv.rel",
-    "kda.committed.max_abs",
-    "kda.route_same_input_missed.max_abs",
-    "dense.streams.rel",
-    "dense.inter_rec.rel",
-    "dense.inter_conv.rel",
-    "dense.committed.max_abs",
-    "dense.x_vs_fp32.rel",
-    "dense.mlp_in.rel",
-    "head.logits.rel",
-    "head.logits_vs_fp32.rel",
-}
+CHECK_TAIL = re.compile(r"monokernel check tail \((\d+) rows\): ([^\n\[]*)")
 
 
-def _checked(log: str) -> dict:
+def _numerics() -> dict:
+    """The bounds of ``spec.NUMERICS`` by name, read in a process of its own, as
+    ``_devices`` asks for the cards: importing the spec asks for the device, and this
+    process holds no GPU context while its servers fill the cards."""
+    code = (
+        "import json\n"
+        "from sgl_amd_mono.glm53_flash.spec import NUMERICS\n"
+        "print(json.dumps(dict(NUMERICS.bounds)))"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    if run.returncode != 0:
+        raise AssertionError(f"spec.NUMERICS could not be read: {run.stderr[-2000:]}")
+    return json.loads(run.stdout.strip().splitlines()[-1])
+
+
+def _judged(bounds: dict) -> dict:
+    """{the kind of a check line: {a value's name: its bound}}: the bounds of
+    ``spec.NUMERICS`` a mixed step's lines are held to. A KDA layer's, a dense layer's
+    and the tail's (``head``): gfx942 builds no sparse-attention launch. Not those of
+    the state a decode step writes (``conv``, ``state``): a verify step writes the
+    scratch instead (``inter_rec``, ``inter_conv``)."""
+    judged = {"kda": {}, "dense": {}, "head": {}}
+    for name, bound in bounds.items():
+        kind, out, _ = name.split(".")
+        if kind in judged and out not in ("conv", "state"):
+            judged[kind][name] = bound
+    return judged
+
+
+def _inside(name: str, value: float, bound: float) -> bool:
+    """As ``check.py`` judges a value: a cosine at least its bound, any other at most
+    its bound; one that is not a number is past it."""
+    return value >= bound if name.endswith(".cosine") else value <= bound
+
+
+def _worst(name: str, values: list) -> float:
+    """The worst of a name's values: one that is not a number where there is one,
+    else the smallest of a cosine and the largest of any other."""
+    for value in values:
+        if value != value:
+            return value
+    return min(values) if name.endswith(".cosine") else max(values)
+
+
+def _checked(log: str, bounds: dict) -> dict:
     """What a server's log says of its launch checks: the layers checked, by the rows
     of their step; the rows of the steps whose tail was checked; every value, by its
-    name; the violations; and the check's own lines (an error of the check, or a
-    comparison it could not make)."""
-    layers, tails, values = {}, set(), {}
-    lines = log.splitlines()
-    for line in lines:
-        layer = CHECK_LAYER.search(line)
-        tail = None if layer else CHECK_TAIL.search(line)
-        if layer:
-            layers.setdefault(int(layer.group(2)), set()).add(int(layer.group(1)))
-        elif tail:
-            tails.add(int(tail.group(1)))
+    name; the lines that lack a value ``bounds`` holds for their kind (``_judged``),
+    with the names they lack; the values past their bound; the violations the server
+    logged; and the check's own lines (an error of the check, or a comparison it
+    could not make)."""
+    judged = _judged(bounds)
+    layers, tails, values, lacking, outside = {}, set(), {}, [], []
+    found = [
+        (kind, f"layer {layer}", int(rows), fields)
+        for layer, kind, rows, fields in CHECK_LAYER.findall(log)
+    ]
+    found += [("head", "tail", int(rows), f) for rows, f in CHECK_TAIL.findall(log)]
+    for kind, what, rows, fields in found:
+        if kind == "head":
+            tails.add(rows)
         else:
-            continue
-        fields = layer.group(3) if layer else tail.group(2)
-        for name, value in re.findall(r"(\S+)=(\S+)", fields):
-            values.setdefault(name, []).append(float(value))
+            layers.setdefault(rows, set()).add(int(what.split()[1]))
+        got = {name: float(v) for name, v in re.findall(r"(\S+)=(\S+)", fields)}
+        for name, value in got.items():
+            values.setdefault(name, []).append(value)
+        missing = sorted(judged[kind].keys() - got.keys())
+        if missing:
+            lacking.append((what, rows, missing))
+        for name, bound in judged[kind].items():
+            if name in got and not _inside(name, got[name], bound):
+                outside.append((what, rows, name, got[name], bound))
+    lines = log.splitlines()
     return {
         "layers": {rows: sorted(found) for rows, found in layers.items()},
         "tails": tails,
         "values": values,
+        "lacking": lacking,
+        "outside": outside,
         "violations": [x for x in lines if "monokernel check violation: " in x],
         "own": [x for x in lines if "monokernel check: " in x],
     }
@@ -731,23 +845,29 @@ class TestMonokernelCheck(CustomTestCase):
         # SGLANG_AMD_MONO_CHECK, eager: next to each launch of a verify step SGLang's
         # own layer runs on the launch's input, and next to the tail SGLang's final
         # norm and logits; a value past its bound is logged as a violation. Two
-        # requests together (steps of 12 rows; of 2 and 5 pages, so their rows
-        # differ), then one alone (steps of 6 rows)
+        # requests together (steps of 12 rows), then one alone (steps of 6 rows):
+        # first of one sentence repeated (of 2 and 5 pages, so their rows differ),
+        # then of real text, the long prompts the stock-against-flag classes decode
+        bounds = _numerics()  # (first: a spec that cannot be read costs no start)
         para = "The river valley archive lists the flood height of every year. "
+        repeated = [f"Record {i}. " + para * (40 + 60 * i) for i in range(COVERED)]
+        real = get_input_ids(tokenizer_path=MODEL, trust_remote_code=True)
         logs = _logs()
-        process = _launch(
+        process = _started(
+            logs,
             extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
             extra_args=["--disable-decode-cuda-graph"],
-            log=logs,
         )
         try:
-            for texts in (
-                [f"Record {i}. " + para * (40 + 60 * i) for i in range(COVERED)],
-                ["Record 9. " + para * 40],
+            for prompts in (
+                {"text": repeated},
+                {"text": ["Record 9. " + para * 40]},
+                {"input_ids": real[:COVERED]},
+                {"input_ids": real[COVERED : COVERED + 1]},
             ):
                 _post(
                     {
-                        "text": texts,
+                        **prompts,
                         "sampling_params": {
                             "max_new_tokens": 32,
                             "temperature": 0,
@@ -761,20 +881,26 @@ class TestMonokernelCheck(CustomTestCase):
             log = _text(logs)
             for f in logs:
                 f.close()
-        got = _checked(log)
+        got = _checked(log, bounds)
         for name, values in sorted(got["values"].items()):
-            worst = min(values) if name.endswith(".cosine") else max(values)
-            print(f"{name}: worst {worst:.6g} of {len(values)}")
+            print(f"{name}: worst {_worst(name, values):.6g} of {len(values)}")
         # every launched layer and the tail, in steps of one request and of two
         launched = [i for i in range(45) if i not in OWN_LAYERS]
         self.assertEqual(got["layers"], {rows: launched for rows in WIDTHS})
         self.assertEqual(got["tails"], set(WIDTHS))
-        # the check made every comparison (its own lines say where it could not: a
-        # MoE's routing only where SGLang's router can be asked a second time), so
-        # each value that has a bound was reported; and none is past its bound
+        # the check made every comparison: its own lines say where it could not, and
+        # every line of a layer and of the tail holds every value of its kind that
+        # ``spec.NUMERICS`` bounds (each of the three kinds has such values)
         self.assertEqual(got["own"], [])
-        self.assertLessEqual(JUDGED, set(got["values"]))
+        self.assertEqual(
+            {kind for kind, held in _judged(bounds).items() if held},
+            {"kda", "dense", "head"},
+        )
+        self.assertEqual(got["lacking"], [], got["lacking"][:20])
+        # and none is past its bound: by the server's own lines, and by the lines'
+        # values against the same bounds
         self.assertEqual(got["violations"], [], "\n".join(got["violations"][:20]))
+        self.assertEqual(got["outside"], [], got["outside"][:20])
 
 
 # ---------------------------------------------------------------- bf16 KDA state
@@ -842,7 +968,7 @@ class TestMonokernelHiddenStates(CustomTestCase):
             "Write a haiku about the sea.",
         ]
         logs = _logs()
-        process = _launch(extra_args=["--enable-return-hidden-states"], log=logs)
+        process = _started(logs, extra_args=["--enable-return-hidden-states"])
         try:
             outs = []
             for texts in (prompts[:COVERED], prompts[COVERED:]):
@@ -890,10 +1016,15 @@ FAULT_AFTER = 400
 # the request that meets the stall: a verify step gives a request ``VERIFY_ROWS``
 # tokens at most, so this many are more than ``FAULT_AFTER`` steps of its width
 FAULT_TOKENS = 4096
-# the server's line once its warm-up request is answered
-READY = "The server is fired up and ready to roll!"
 # a GPU fault's address, as ROCm prints it
 FAULT = re.compile(r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))")
+# the card of the server's a fault is on, in ROCm's line that names its address
+FAULT_CARD = re.compile(r"GPU index: (\d+), faulting addr: (0x[0-9a-fA-F]+)")
+# the kernel that line names, and how this model's launches are named
+FAULT_KERNEL = re.compile(r"faulting addr: 0x[0-9a-fA-F]+, kernel: ([^\]\s]+)")
+LAUNCH_KERNEL = re.compile(r"glm53_flash_(?:layer|tail)_")
+# the time of a line the server stamps
+STAMP = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 EARLY = (
     "the injected stall met a launch before the server was ready: a start runs "
     f"{FAULT_AFTER} launches of one width on this tree"
@@ -914,6 +1045,26 @@ def _not_ready(process, logs, timeout=600) -> str:
             return "the server stopped before it was ready"
         time.sleep(1)
     return f"the server did not log its ready line in {timeout} s"
+
+
+def _stalled(log: str) -> float:
+    """How long a server's last steps stood before its first GPU fault: the seconds
+    from the last decode step it logged before that fault to its first stamped line
+    after it. Not a number where the log has no such step or no such line."""
+    fault = FAULT.search(log)
+    steps = list(DECODE.finditer(log, 0, fault.start())) if fault else []
+    before = list(STAMP.finditer(log, 0, steps[-1].start())) if steps else []
+    after = STAMP.search(log, fault.end()) if fault else None
+    if not before or not after:
+        return float("nan")
+    form = "%Y-%m-%d %H:%M:%S"
+    last, then = (datetime.strptime(m.group(1), form) for m in (before[-1], after))
+    return (then - last).total_seconds()
+
+
+def _fault_cards(log: str) -> set:
+    """The cards of a server that ROCm names with a fault at the null page."""
+    return {int(i) for i, addr in FAULT_CARD.findall(log) if addr == "0x0"}
 
 
 class TestMonokernelFault(CustomTestCase):
@@ -970,18 +1121,37 @@ class TestMonokernelFault(CustomTestCase):
                     texts.extend(item.get("text") for item in r.json())
             except requests.RequestException:
                 pass
-            self.assertFalse(any(texts), "a failed step's tokens reached the client")
+            # (the request is not streamed: this sees only that it did not come back
+            # with text, as it would have where no stall met it)
+            self.assertFalse(any(texts), "the request was answered: no stall met it")
             deadline = time.time() + 300
             while process.poll() is None and time.time() < deadline:
                 time.sleep(2)
             self.assertIsNotNone(process.poll(), "the server kept running")
-            log = _text(logs)
+            log = _settled(logs)
             # a launch never runs on after a failed wait: it stops with a store to
             # the null page, so the only faults are at address 0x0 (ROCm prints
             # "faulting addr: 0x0" or "on address (nil)")
             faults = FAULT.findall(log)
             self.assertTrue(faults, log[-2000:])
             self.assertEqual(set(faults) - {"0x0", "(nil)"}, set(), faults)
+            # and they are the stalled launch's: the server's steps stood for the
+            # wait's deadline (60 s) before the first of them, ROCm names them on
+            # cards of the server's, and the kernel it names is a launch of this
+            # model. Not every rank's card has one: SGLang kills its other
+            # schedulers once the first has died, so a peer that has not reached
+            # its own stop by then leaves no line. That every rank stops by itself
+            # is the fail-stop case of the kernel tests, which run without that
+            # parent
+            self.assertGreaterEqual(_stalled(log), 50, log[-2000:])
+            cards = _fault_cards(log)
+            self.assertTrue(cards, faults)
+            self.assertEqual(cards - set(range(RANKS)), set(), faults)
+            kernels = FAULT_KERNEL.findall(log)
+            self.assertTrue(kernels, faults)
+            self.assertEqual(
+                [k for k in kernels if not LAUNCH_KERNEL.search(k)], [], kernels
+            )
         finally:
             terminate_and_kill_process_tree(process)
             for f in logs:

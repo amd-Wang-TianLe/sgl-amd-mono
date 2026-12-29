@@ -31,7 +31,8 @@ is a point of the step's arithmetic:
 Before a step's first launch every launched layer's state is bound, with the
 forward's own checks (it runs them again at each launch, where they then find
 nothing to do): a state the launches were not built for stops the step on every
-rank before any of them launches, not in the middle of it."""
+rank before any of them launches, not in the middle of it. So does a verify
+scratch that SGLang addresses by other rows than the launches write (``_bind``)."""
 
 from __future__ import annotations
 
@@ -48,7 +49,16 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
-    "srt/layers/attention/hybrid_linear_attn_backend.py": ("linear_attn_backend",),
+    # the KDA backend, its step's metadata and the pool of its states (``_bind``)
+    "srt/layers/attention/hybrid_linear_attn_backend.py": (
+        "linear_attn_backend",
+        "forward_metadata",
+        "state_pool",
+    ),
+    # how SGLang addresses the verify scratch: by request unit on a pool that says
+    # so, and then with the rows the step carries
+    "srt/mem_cache/memory_pool.py": ("verify_scratch_by_request_unit",),
+    "srt/layers/attention/mamba/mamba2_metadata.py": ("verify_scratch_rows",),
     "srt/layers/layer_boundary/residual/batch.py": ("set_written", "take_output"),
     # what Glm5NextModel.forward hands each layer (test_glm53_flash_forward_drift.py)
     "srt/models/glm5_next.py": (
@@ -111,10 +121,27 @@ class Built(_Built):
 
     def _bind(self) -> None:
         """Every launched layer's KDA state (a layer SGLang runs binds its own
-        caches; the launches read none)."""
+        caches; the launches read none), after the step's verify scratch is seen
+        to be addressed as the launches write it."""
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
         kda = get_attn_backend().linear_attn_backend
+        # a verify launch writes request r's scratch at row r, its position in the
+        # step, and SGLang's commit after the step reads the rows its own writers
+        # address (``select_verify_intermediate_state_indices``). They are the same
+        # rows only on a pool that keeps the scratch by batch position, in a step
+        # that carries no scratch rows of its own. The spec refuses the servers
+        # where they are not (unified memory, PP spec); this holds every step the
+        # host runs to it, and here that is every step the launches serve
+        if self.verify > 1 and (
+            kda.state_pool.verify_scratch_by_request_unit
+            or kda.forward_metadata.verify_scratch_rows is not None
+        ):
+            raise RuntimeError(
+                "GLM-5.3-Flash monokernel: SGLang addresses the KDA verify scratch by "
+                "request unit; a verify launch writes a request's at its position in "
+                "the step"
+            )
         for i in sorted(self._layers):
             L = self._layers[i]
             if L.ops and L.kda:
