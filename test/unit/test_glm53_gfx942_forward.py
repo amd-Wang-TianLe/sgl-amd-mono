@@ -5,7 +5,10 @@ top-k are launches: which layer runs where, what is settled and handed over at e
 change of side, the keys a run of launches attends, what the tail and the logits
 processor get, the width a step of 1 to 8 rows runs at, and what check mode compares:
 each launch layer with SGLang's layer on the launch's input rows and the run's top-k,
-no layer SGLang runs. Where every layer is a launch: one run from the step's tokens
+no layer SGLang runs; the allocators SGLang's layers are handed, which are its own
+forward's; and the two layer orders the step refuses, a run that reuses a top-k no
+layer of SGLang's handed on and a tail after a layer of SGLang's. Where every layer
+is a launch: one run from the step's tokens
 (SGLang's embedding is not run) or, where layer 0 is a dense launch, from SGLang's
 embedding rows, no layer of SGLang's, the keys the layers that run their indexer
 select, and check mode's reference of every layer. Check mode reads FP8 as gfx942's
@@ -54,20 +57,25 @@ def _seed(i, rows):
     return topk
 
 
-def _mixed_step(rows, checking=False, before=0):
+def _mixed_step(rows, checking=False, before=0, gemm=0, launched=None, no_topk=()):
     """A step of ``rows`` rows; ``before``: after a step of that many rows on the
-    same object, whose events are dropped."""
+    same object, whose events are dropped. ``gemm``: the model's size of the GEMM
+    outputs' zero allocator. ``launched``: the launch layers, where not ``LAUNCHED``;
+    ``no_topk``: SGLang's layers that hand no top-k on."""
     import sglang.srt.model_executor.forward_context as forward_context
 
     from sgl_amd_mono.glm53.gfx942.config import HIDDEN
 
-    events, boundary, grads = [], [], set()
+    events, boundary, grads, allocators = [], [], set(), []
+    launched = LAUNCHED if launched is None else launched
 
     def layer_fn(i):
         def call(positions, hidden, fb, zero, gemm_zero, scaling, **kw):
             # the layer before a run of launches hands its top-k on; 0 and 1 do not
-            topk = _seed(i, hidden.shape[0]) if i + 1 in LAUNCHED else None
+            hands = i + 1 in launched and i not in no_topk
+            topk = _seed(i, hidden.shape[0]) if hands else None
             events.append(("sglang", i, hidden.float().clone(), kw))
+            allocators.append([zero, gemm_zero])
             grads.add(torch.is_grad_enabled())
             return (hidden.float() + 1).bfloat16(), topk
 
@@ -77,7 +85,7 @@ def _mixed_step(rows, checking=False, before=0):
         embed_tokens=lambda ids: ids.float()[:, None].expand(-1, HIDDEN).bfloat16(),
         layers=[layer_fn(i) for i in range(78)],
         next_full_attention_layer_id={i: i + 100 for i in range(78)},
-        gemm_output_zero_allocator_size=0,
+        gemm_output_zero_allocator_size=gemm,
     )
 
     def fold(hidden, fb):
@@ -106,7 +114,7 @@ def _mixed_step(rows, checking=False, before=0):
     runtimes = {(w, k): _Rt() for w in WIDTHS for k in ("shared", "head")}
     epochs = {w: _Epochs() for w in WIDTHS}
     layers = {}
-    for i in LAUNCHED:
+    for i in launched:
         layers[i] = glm53._Layer(i, None, SimpleNamespace(index=None, dense=False))
         for w in WIDTHS:
             layers[i].ops[w] = _Launch(i, events, runtimes[w, "shared"])
@@ -149,7 +157,7 @@ def _mixed_step(rows, checking=False, before=0):
             IndexTopKShareState=Share
         ),
         "sglang.srt.utils.common": SimpleNamespace(
-            BumpAllocator=lambda **kw: ("zeros", kw["buffer_size"])
+            BumpAllocator=lambda **kw: ["zeros", kw["buffer_size"], str(kw["dtype"])]
         ),
     }
     with (
@@ -232,6 +240,8 @@ def _mixed_step(rows, checking=False, before=0):
         "cleared": built._logits is None and boundary == ["start", "clear"],
         "epochs": {w: e.steps for w, e in epochs.items()},
         "HIDDEN": HIDDEN,
+        # the pairs of allocators SGLang's layers were handed, each once
+        "allocators": [a for n, a in enumerate(allocators) if a not in allocators[:n]],
     }
 
 
@@ -257,6 +267,43 @@ def _interpreted_rows_after(rows, before):
 
 def _expected_where():
     return [["sglang" if i in SGLANG else "launch", i] for i in range(78)]
+
+
+def _interpreted_allocators(gemm):
+    return _mixed_step(2, gemm=gemm)["allocators"]
+
+
+def _interpreted_refused(launched, no_topk):
+    try:
+        _mixed_step(2, launched=launched, no_topk=no_topk)
+    except RuntimeError as e:
+        return str(e)
+    return None
+
+
+@pytest.mark.parametrize("gemm", [0, 96])
+def test_sglangs_layers_get_the_allocators_its_own_forward_makes(gemm):
+    # DeepseekV2Model.forward's: f32 zeros for two a layer and, where the model sizes
+    # one, the GEMM outputs'; one pair a step, made at the first of SGLang's layers
+    made = triton_interpreter.run(__file__, "_interpreted_allocators", gemm)
+    zeros = ["zeros", 2 * 78, "torch.float32"]
+    assert made == [[zeros, ["zeros", gemm, "torch.float32"] if gemm else None]]
+
+
+def test_a_run_that_reuses_a_top_k_needs_the_one_sglangs_layer_handed_on():
+    # layer 2 hands none on: layer 3, which reuses it, has no keys to attend
+    why = triton_interpreter.run(__file__, "_interpreted_refused", None, [2])
+    assert why == (
+        "GLM-5.3 monokernel: layer 3 reuses a top-k, and SGLang's layer before it "
+        "handed none on"
+    )
+
+
+def test_the_tail_follows_a_launch_layer():
+    # the last layer on SGLang's side: the tail has no launch's rows to read
+    launched = [i for i in LAUNCHED if i != 77]
+    why = triton_interpreter.run(__file__, "_interpreted_refused", launched, [])
+    assert why == "GLM-5.3 monokernel: the tail follows a launch layer"
 
 
 def test_one_row_runs_at_width_2_with_a_pad_row():
