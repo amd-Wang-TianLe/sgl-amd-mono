@@ -522,3 +522,48 @@ def test_a_step_of_one_row_has_a_bound_of_its_own_on_that_ratio(monkeypatch, cap
     assert values["dense.excess_sym.rel"] == pytest.approx(0.12)
     (violation,) = violations
     assert "layer 0 dense.excess_sym.rel = " in violation and "bound 0.11" in violation
+
+
+# ------------------------------------------------------- corners of the reasons
+def test_a_dense_layer_without_its_indexer_is_not_a_launch_layer():
+    # where the layers that run their indexer are SGLang's, the launch layers are the
+    # MoE layers that reuse a top-k: a dense layer is not one, with its indexer or
+    # (no GLM-5.3 layer) without
+    layers = _launch_layers()
+    layers[2] = _absorbed(_dense_layer(indexer=False, dtype=FNUZ))
+    assert A.kernel_layers(layers) == A.kernel_layers(_launch_layers())
+
+
+def test_a_reason_several_layers_share_counts_them_from_the_first():
+    layers = _layers()
+    layers[4], layers[8] = _moe(shuffled=False), _moe(shuffled=False)
+    (why,) = A.layer_reasons(_model(layers), HEADS)
+    assert why.startswith("fused_qkv_a_proj_with_mqa of 2 layers from 4: needs AITER")
+
+
+def test_an_mxfp4_dense_mlp_is_a_reason_of_the_indexer_layers():
+    layers = _launch_layers()
+    layers[1].mlp.gate_up_proj = SimpleNamespace(
+        weight=torch.zeros(8, 4, dtype=torch.uint8),
+        weight_scale=torch.zeros(8, 1, dtype=torch.uint8),
+    )
+    assert _indexer_reasons(layers) == [
+        "layer 1: an MXFP4 dense MLP: gfx942 has no scaled FP4 MFMA"
+    ]
+
+
+def test_layer_0_from_the_tokens_reads_no_fewer_rows_than_the_tail():
+    # the other side of the count above: an LM head shard of more rows than the
+    # embedding's
+    head = _vocab_module(TP)
+    head.weight = torch.zeros(128, head.weight.shape[1], dtype=torch.bfloat16)
+    assert A.embed_reasons(_served(head=head), TP, RANK) == [
+        "the input embedding's shard holds 64 rows, the LM head's 128"
+    ]
+
+
+def test_the_checkpoint_is_fp8_whatever_its_block_size():
+    blocks = {"quant_method": "quark", "weight_block_size": [128, 128]}
+    other = SimpleNamespace(**{**vars(GLM53), "quantization_config": blocks})
+    (why,) = A.config_reasons(CFG, other)
+    assert "got quant_method 'quark', weight_block_size [128, 128]" in why
