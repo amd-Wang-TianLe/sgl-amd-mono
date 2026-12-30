@@ -72,7 +72,7 @@ KL_BOUND = 0.06
 # MTP (3 draft tokens): gfx950's bound, for gross failures
 MTP_ACCEPT_BOUND = 2.5
 # the startup lines of a build whose every layer is a launch, layer 0 from the
-# step's tokens (``glm53/mixed.py``)
+# step's tokens (``glm53/gfx942/forward.py``)
 EVERY_LAYER = (
     "the 78 layers and the tail run as launches (1 embed, 2 dense, 18 index, 57 shared)"
 )

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3's routed step on gfx942 (``sgl_amd_mono/glm53/mixed.py``), on CPU with
-stand-in launches and stand-in SGLang layers. Where only the layers that reuse a
-top-k are launches: which layer runs where, what is settled and handed over at each
-change of side, the keys a run of launches attends, what the tail and the logits
-processor get, the width a step of 1 to 8 rows runs at, and what check mode compares:
-each launch layer with SGLang's layer on the launch's input rows and the run's top-k,
-no layer SGLang runs; the allocators SGLang's layers are handed, which are its own
-forward's; and the two layer orders the step refuses, a run that reuses a top-k no
-layer of SGLang's handed on and a tail after a layer of SGLang's. Where every layer
-is a launch: one run from the step's tokens
-(SGLang's embedding is not run) or, where layer 0 is a dense launch, from SGLang's
-embedding rows, no layer of SGLang's, the keys the layers that run their indexer
-select, and check mode's reference of every layer. Check mode reads FP8 as gfx942's
-launches write it. The step tables run under Triton's interpreter."""
+"""GLM-5.3's routed step on gfx942 (``sgl_amd_mono/glm53/gfx942/forward.py``), on
+CPU with stand-in launches and stand-in SGLang layers. Where only the layers that
+reuse a top-k are launches: which layer runs where, what is settled and handed over
+at each change of side, the keys a run of launches attends, what the tail and the
+logits processor get, the width a step of 1 to 8 rows runs at, and what check mode
+compares: each launch layer with SGLang's layer on the launch's input rows and the
+run's top-k, no layer SGLang runs; the allocators SGLang's layers are handed, which
+are its own forward's; and the two layer orders the step refuses, a run that reuses
+a top-k no layer of SGLang's handed on and a tail after a layer of SGLang's. Where
+every layer is a launch: one run from the step's tokens (SGLang's embedding is not
+run) or, where layer 0 is a dense launch, from SGLang's embedding rows, no layer of
+SGLang's, the keys the layers that run their indexer select, and check mode's
+reference of every layer. Check mode reads FP8 as gfx942's launches write it. The
+step tables run under Triton's interpreter."""
 
 import contextlib
 import sys
@@ -24,8 +24,9 @@ import torch
 import triton_interpreter
 from test_glm53_spec import _Epochs, _Head, _Lm, _Processor, _Rt, registry
 
-from sgl_amd_mono.glm53 import check, mixed
+from sgl_amd_mono.glm53 import check
 from sgl_amd_mono.glm53 import spec as glm53
+from sgl_amd_mono.glm53.gfx942 import forward
 
 # the layers SGLang runs: the dense layers, then every fourth layer from 6
 SGLANG = [0, 1, 2] + list(range(6, 78, 4))
@@ -121,7 +122,7 @@ def _mixed_step(rows, checking=False, before=0, gemm=0, launched=None, no_topk=(
     lm = _Lm()
     lm.model, lm.lm_head = model, "lm_head"
     lm.logits_processor = _Processor()
-    built = mixed.MixedBuilt(
+    built = forward.Built(
         lm,
         layers,
         runtimes,
@@ -492,7 +493,7 @@ def _full_step(rows, checking=False, before=0, tokens=False):
     lm = _Lm()
     lm.model, lm.lm_head = model, "lm_head"
     lm.logits_processor = _Processor()
-    built = mixed.MixedBuilt(
+    built = forward.Built(
         lm,
         layers,
         runtimes,
@@ -778,7 +779,7 @@ def test_layer_0_starts_from_the_tokens_only_where_every_layer_launches():
     lm.logits_processor = _Processor()
     runtimes = {(2, "embed"): _Rt(), (2, "shared"): _Rt()}
     with pytest.raises(ValueError, match="only where every layer is a launch"):
-        mixed.MixedBuilt(lm, layers, runtimes, {}, None, None, "cpu", context_len=1)
+        forward.Built(lm, layers, runtimes, {}, None, None, "cpu", context_len=1)
 
 
 def test_a_layer_that_runs_its_indexer_launches_only_where_every_layer_does():
@@ -790,7 +791,7 @@ def test_a_layer_that_runs_its_indexer_launches_only_where_every_layer_does():
     lm.model = SimpleNamespace(layers=[None] * 78)
     lm.logits_processor = _Processor()
     with pytest.raises(ValueError, match="only where every layer is one"):
-        mixed.MixedBuilt(
+        forward.Built(
             lm, layers, {(2, "shared"): _Rt()}, {}, None, None, "cpu", context_len=1
         )
 

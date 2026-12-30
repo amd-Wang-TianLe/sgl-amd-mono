@@ -28,6 +28,14 @@ ROWS = tuple(range(1, max(WIDTHS) + 1))
 TP_SIZES = (2, 4, 8)
 # layer 0 is a launch from the step's tokens: it reads the embedding's shard
 FROM_TOKENS = True
+# Check mode counts the keys of its step SGLang selects that a row's selection lacks
+# (``layer.topk_own``, ``check._topk_outputs``); gfx942 counts on the launch's own
+# scores instead
+OWN_KEYS_FROM_SCORES = False
+# Check mode holds the launch's dense MLP output to SGLang's MLP's own, which no
+# residual add has rounded (``dense.excess``, ``check.dense_excess``); gfx942 reads
+# SGLang's off the stream too
+STOCK_OFF_THE_STREAM = False
 
 
 def quant_reason(quant: dict) -> Optional[str]:

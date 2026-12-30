@@ -4,7 +4,7 @@ the widths a step runs at, the reasons it refuses a setup with and the gfx950 on
 does not ask for, what its build launches (every layer and the tail, layer 0 from
 the step's tokens or, where its launch cannot read the embedding, from SGLang's
 embedding rows; or, where the layers that run their own indexer cannot launch, the
-layers that reuse a top-k and the tail, on ``mixed.MixedBuilt``) and with which
+layers that reuse a top-k and the tail, on ``forward.Built``) and with which
 deadline, the rotary table it refuses (one shorter than the served context), the
 caches a launch binds (the FNUZ MLA cache, a layer's index cache), and the NextN
 draft, which keeps SGLang's path there: its build builds nothing and leaves the
@@ -329,7 +329,7 @@ def _built_on_gfx942(
     import sglang.srt.runtime_context as runtime_context
     from test_glm53_spec import _Lm
 
-    from sgl_amd_mono.glm53 import mixed
+    from sgl_amd_mono.glm53.gfx942 import forward
 
     runner, weights = glm53.isa_module("runner"), glm53.isa_module("weights")
     admission = glm53.isa_module("admission")
@@ -396,8 +396,8 @@ def _built_on_gfx942(
             mock.patch.object(weights, "layer_weights", layer_weights),
             mock.patch.object(admission, "indexer_reasons", lambda m, tp: list(why)),
             mock.patch.object(admission, "embed_reasons", embed_reasons),
-            mock.patch.object(mixed.logger, "warning", warning),
-            mock.patch.object(mixed.logger, "info", info),
+            mock.patch.object(forward.logger, "warning", warning),
+            mock.patch.object(forward.logger, "info", info),
             mock.patch.object(weights, "rope_tables", rope_tables),
             mock.patch.object(weights, "embedding", embedding),
             mock.patch.object(weights, "head_weights", lambda *a: head),
@@ -428,7 +428,7 @@ def _built_on_gfx942(
         "said": [c.args[0] % c.args[1:] for c in info.call_args_list],
         "warned": [c.args[0] % c.args[1:] for c in warning.call_args_list],
         "kinds": sorted(set(kind_of.values())),
-        "mixed": type(built) is mixed.MixedBuilt,
+        "forward": type(built) is forward.Built,
         "widths": list(built.widths),
         "max_rows": built.max_rows,
         "launched": sorted(built._layers),
@@ -528,7 +528,7 @@ SHARED_KEY = {
 
 def test_the_gfx942_build_launches_every_layer_and_the_tail(monkeypatch):
     r = _on_gfx942(monkeypatch, "_decode_build")
-    assert r["mixed"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
+    assert r["forward"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
     assert r["launched"] == list(range(78))
     # every layer's weights are read and copied; one rotary table for them
     assert r["read"] == list(range(78)) and r["tables"] == [78] and r["copies"] == 78
@@ -601,7 +601,7 @@ def test_the_gfx942_build_keeps_layer_0_on_the_embedding_rows_when_it_cannot_rea
     monkeypatch,
 ):
     r = _on_gfx942(monkeypatch, "_decode_build_on_the_embedding_rows")
-    assert r["mixed"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
+    assert r["forward"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
     assert r["launched"] == list(range(78))
     assert r["read"] == list(range(78)) and r["tables"] == [78] and r["copies"] == 78
     # the reason is logged, not a refusal: layer 0 is a dense launch on SGLang's
@@ -650,7 +650,7 @@ def test_the_gfx942_build_keeps_the_indexer_layers_on_sglang_when_they_cannot_la
     monkeypatch,
 ):
     r = _on_gfx942(monkeypatch, "_decode_build_without_the_indexer_layers")
-    assert r["mixed"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
+    assert r["forward"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
     assert r["launched"] == LAUNCHED and len(LAUNCHED) == 57
     # the reasons are logged, not a refusal
     assert r["warned"] == [

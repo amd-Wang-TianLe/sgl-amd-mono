@@ -9,7 +9,7 @@ that reuse the previous layer's top-k and the tail run as launches. The layers t
 run their own indexer (the dense layers 0 to 2 and every fourth layer from 6) do too
 when a launch can read their tensors in place and share SGLang's index key cache
 (``indexer_reasons``); else those layers run SGLang's layer forward
-(``glm53/mixed.py``). Where every layer is a launch, layer 0's starts from the step's
+(``forward.py``). Where every layer is a launch, layer 0's starts from the step's
 tokens when it can read this rank's rows of SGLang's embedding in place
 (``embed_reasons``); else it is a dense launch on the rows SGLang's embedding and its
 all-reduce give. The NextN (MTP draft) layer's steps are not launches on gfx942: the
@@ -64,7 +64,7 @@ ROWS = tuple(range(1, max(WIDTHS) + 1))
 # where a rank's 16 heads would not fit a launch into gfx942's LDS either
 TP_SIZES = (8,)
 # An embedding shard a launch cannot read does not refuse the setup: layer 0 is then a
-# dense launch on SGLang's embedding rows (``embed_reasons``, ``glm53/mixed.py``)
+# dense launch on SGLang's embedding rows (``embed_reasons``, ``forward.py``)
 FROM_TOKENS = False
 # Check mode counts the keys of its step a row scored through a poisoned cached scale
 # on the launch's own scores (``check._own_outputs``; a key whose sum is 0 or NaN does
@@ -155,8 +155,8 @@ def index_cache_reason(indexer) -> str | None:
 
 def indexer_reasons(model, tp: int) -> list[str]:
     """Why the layers that run their own indexer cannot run as launches; none when
-    they can. Those layers then run SGLang's layer forward (``glm53/mixed.py``): a
-    reason here is logged, it does not refuse the setup."""
+    they can. Those layers then run SGLang's layer forward (``forward.py``): a reason
+    here is logged, it does not refuse the setup."""
     from sglang.srt.layers.attention.dsa.utils import (
         aiter_can_use_preshuffle_paged_mqa,
     )
@@ -337,9 +337,8 @@ def model_reasons(model, hf_config, tp: int) -> list[str]:
 
 
 def build(model, hf_config, ctx):
-    """gfx942's build (``glm53/mixed.py``): every layer a launch, layer 0 from the
-    step's tokens or from SGLang's embedding rows, or only the layers that reuse a
-    top-k."""
-    from sgl_amd_mono.glm53 import mixed
+    """gfx942's build (``forward.py``): every layer a launch, layer 0 from the step's
+    tokens or from SGLang's embedding rows, or only the layers that reuse a top-k."""
+    from . import forward
 
-    return mixed.build(model, hf_config, ctx)
+    return forward.build(model, hf_config, ctx)
