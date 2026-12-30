@@ -194,7 +194,8 @@ def _compile_flags(npes: int) -> None:
 @pytest.mark.parametrize("npes", [2, 4, 8])
 def test_the_peer_flags_compile_at_every_tp_size(npes):
     """TP 8 is the width ``FLAG_WORDS`` allows, and a single system-scope load
-    that wide has no instruction on gfx950, so the read is split.
+    that wide has no instruction on gfx950, so the read is split. The split read
+    must compile on gfx942 as well, where this test runs too.
 
     Two things about this test. It fails by aborting the process, not by
     failing an assertion, because LLVM aborts when it cannot select a pattern.

@@ -522,3 +522,137 @@ def test_a_step_of_one_row_has_a_bound_of_its_own_on_that_ratio(monkeypatch, cap
     assert values["dense.excess_sym.rel"] == pytest.approx(0.12)
     (violation,) = violations
     assert "layer 0 dense.excess_sym.rel = " in violation and "bound 0.11" in violation
+
+
+# ------------------------------------------------------- corners of the reasons
+def test_a_dense_layer_without_its_indexer_is_not_a_launch_layer():
+    # where the layers that run their indexer are SGLang's, the launch layers are the
+    # MoE layers that reuse a top-k: a dense layer is not one, with its indexer or
+    # (no GLM-5.3 layer) without
+    layers = _launch_layers()
+    layers[2] = _absorbed(_dense_layer(indexer=False, dtype=FNUZ))
+    assert A.kernel_layers(layers) == A.kernel_layers(_launch_layers())
+
+
+def test_a_reason_several_layers_share_counts_them_from_the_first():
+    layers = _layers()
+    layers[4], layers[8] = _moe(shuffled=False), _moe(shuffled=False)
+    (why,) = A.layer_reasons(_model(layers), HEADS)
+    assert why.startswith("fused_qkv_a_proj_with_mqa of 2 layers from 4: needs AITER")
+
+
+def test_an_mxfp4_dense_mlp_is_a_reason_of_the_indexer_layers():
+    layers = _launch_layers()
+    layers[1].mlp.gate_up_proj = SimpleNamespace(
+        weight=torch.zeros(8, 4, dtype=torch.uint8),
+        weight_scale=torch.zeros(8, 1, dtype=torch.uint8),
+    )
+    assert _indexer_reasons(layers) == [
+        "layer 1: an MXFP4 dense MLP: gfx942 has no scaled FP4 MFMA"
+    ]
+
+
+def test_layer_0_from_the_tokens_reads_no_fewer_rows_than_the_tail():
+    # the other side of the count above: an LM head shard of more rows than the
+    # embedding's
+    head = _vocab_module(TP)
+    head.weight = torch.zeros(128, head.weight.shape[1], dtype=torch.bfloat16)
+    assert A.embed_reasons(_served(head=head), TP, RANK) == [
+        "the input embedding's shard holds 64 rows, the LM head's 128"
+    ]
+
+
+def test_the_checkpoint_is_fp8_whatever_its_block_size():
+    blocks = {"quant_method": "quark", "weight_block_size": [128, 128]}
+    other = SimpleNamespace(**{**vars(GLM53), "quantization_config": blocks})
+    (why,) = A.config_reasons(CFG, other)
+    assert "got quant_method 'quark', weight_block_size [128, 128]" in why
+
+
+def test_the_layers_fp8_weights_are_in_one_layout():
+    # the launches of a build read every layer's FP8 weights in one layout: AITER's
+    # (16, 16) one, or row-major; the build refuses layers that differ
+    from sgl_amd_mono.glm53 import spec
+
+    def layers(*shuffled):
+        return {
+            i: SimpleNamespace(w=SimpleNamespace(shuffled=s))
+            for i, s in enumerate(shuffled)
+        }
+
+    assert spec._fp8_layout(layers(True, True)) is True
+    assert spec._fp8_layout(layers(False, False)) is False
+    with pytest.raises(ValueError, match="FP8 layouts differ"):
+        spec._fp8_layout(layers(True, False))
+
+
+def test_the_dense_check_hands_its_excess_to_the_bounds(monkeypatch):
+    # ``check.dense`` on stand-ins for what it reads off the launch: the values it
+    # hands ``_bounds`` hold the ratio the ISA bounds. One it left out would pass
+    # unseen: ``_bounds`` skips a name that has no value
+    import sglang.srt.distributed.communication_op as comm
+    import sglang.srt.runtime_context as runtime_context
+
+    from sgl_amd_mono.glm53 import check, isa
+
+    hidden, inter = isa("config").HIDDEN, 2
+    g = torch.Generator().manual_seed(0)
+    slices = {
+        "ug": torch.randn(1, 2 * inter, hidden, generator=g),
+        "dn": torch.randn(1, hidden, inter, generator=g),
+    }
+
+    class Mlp:
+        gate_up_proj = SimpleNamespace(weight=SimpleNamespace(dtype=FNUZ))
+        down_proj = SimpleNamespace(reduce_results=True)
+
+        def __call__(self, x):
+            return 0.5 * x.float()
+
+    module = SimpleNamespace(
+        mlp=Mlp(),
+        self_attn=SimpleNamespace(o_proj=SimpleNamespace(reduce_results=True)),
+        post_attention_layernorm=SimpleNamespace(weight=torch.ones(hidden)),
+    )
+    w = SimpleNamespace(
+        mxfp4=False, w_ug="ug", s_ug=None, w_dn="dn", s_dn=None, shuffled=True
+    )
+    layer = SimpleNamespace(i=0, module=module, w=w)
+    seen, rows_in = [], []
+
+    def parts(runtime, w, S):
+        return {
+            "down": torch.zeros(S, hidden),
+            "mid": torch.ones(1),
+            "mid_ref": torch.ones(1),
+        }
+
+    monkeypatch.setattr(check, "ffn_input", lambda runtime, S: rows_in[-1][:S])
+    monkeypatch.setattr(check, "dense_parts", parts)
+    monkeypatch.setattr(check, "slices_f32", lambda w, s, shuffled: slices[w])
+    monkeypatch.setattr(check, "launch_o_proj", lambda op, S: torch.zeros(S, hidden))
+    monkeypatch.setattr(check, "attn_values", lambda o, ref, positions: {})
+    monkeypatch.setattr(check, "_bounds", lambda where, v: seen.append(dict(v)))
+    monkeypatch.setattr(comm, "tensor_model_parallel_all_reduce", lambda t: t)
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
+    )
+    symmetric = getattr(isa("admission"), "STOCK_OFF_THE_STREAM", False)
+    for rows in (1, 2):
+        a = torch.randn(rows, hidden, generator=g).bfloat16()
+        rows_in.append(a)
+        ref = {
+            "o_proj": torch.zeros(rows, hidden),
+            "mlp_in": torch.ones(rows, hidden).bfloat16(),
+        }
+        out = (a.float() + 0.25).bfloat16()
+        check.dense(layer, SimpleNamespace(rt=None), ref, out, torch.arange(rows))
+        values = seen[-1]
+        assert {"dense.x_vs_fp32.rel", "dense.stock_vs_fp32.rel"} <= set(values)
+        if not symmetric:
+            assert "dense.excess.rel" in values
+        elif rows == 1:
+            assert "dense.excess_sym_1row.rel" in values
+        else:
+            assert "dense.excess_sym.rel" in values
+    assert len(seen) == 2

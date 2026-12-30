@@ -17,7 +17,7 @@ from typing import Optional
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/models/deepseek_v2.py": ("layers", "self_attn", "mlp", "indexer"),
+    "srt/models/deepseek_v2.py": ("model", "layers", "self_attn", "mlp", "indexer"),
     "srt/layers/attention/dsa/dsa_indexer.py": ("use_gfx950_fused_indexer",),
 }
 

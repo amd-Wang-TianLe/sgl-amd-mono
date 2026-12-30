@@ -38,9 +38,11 @@ A pre-activation that has no bias after its projection (beta, the output gate) i
 put at a point by a weight row with one element: the launch is run once to read the
 normed input's element (``steering``), then with the row that makes the point.
 
-``--report-kda`` (``kda_report``) takes the same functions on weights and a state as
-drawn: how many head outputs of the launch's KDA step are SGLang's bits, a number and
-not a test."""
+``--check-kda-step`` (``kda_step``) takes the same functions on weights and a state
+as drawn, where the launch and SGLang round apart in the order of a sum and in the
+last place of an exp or of a reciprocal square root: every row of the head outputs
+of the launch's KDA step within a bound of SGLang's whole step, and the state the
+step writes within the spec's bounds for it."""
 
 import math
 import os
@@ -213,7 +215,11 @@ def sglang_refs(
     128] and its recurrent state after row 0 of request 0 [H, 128, 128] (decode: the
     conv and ``TritonKDAKernel.decode``; verify: the fused chain-verify kernel, and
     the conv with ``target_verify``); ``y`` [n, P]: the gated output norm of the
-    served path's read-outs; ``post``: the post gates [n, HC_MULT] of the attention
+    served path's read-outs; ``writes``: the state the served path's step writes,
+    by the name the spec's ``NUMERICS`` gives it (verify: the scratch rows of the
+    step's U requests, ``inter_rec`` [U, L, H, 128, 128] and ``inter_conv`` [U, L, 3,
+    3P]; decode: the requests' slots after the step, ``state`` [U, H, 128, 128] and
+    ``conv`` [U, 3, 3P]); ``post``: the post gates [n, HC_MULT] of the attention
     mHC (``hc_pre``) and of the FFN mHC (the fused boundary); ``post_pre``: the FFN's
     from ``hc_pre``."""
     # SGLANG_USE_AITER is the recipe's variable (a server runs with it): with it
@@ -251,10 +257,12 @@ def sglang_refs(
 
     paths = {}
     if L == 1:
-        rec = rec0.clone()
+        # SGLang's kernels take the conv state as a view of its rows with the taps
+        # last, and write the rows through it
+        rec, conv = rec0.clone(), conv0.clone()
         silu = causal_conv1d_update(
             x,
-            conv0.clone().transpose(-1, -2),
+            conv.transpose(-1, -2),
             attn.conv_w,
             None,
             activation="silu",
@@ -274,6 +282,7 @@ def sglang_refs(
         )
         paths["decode"] = (o, rec[int(req[0])])
         served = "decode"
+        writes = {"state": rec[req.long()], "conv": conv[req.long()]}
     else:
         win, inter = scratch()
         o = fused_kda_conv_gating_verify(
@@ -298,6 +307,7 @@ def sglang_refs(
             **gates,
         )
         paths["fused verify"] = (o, inter[0, 0])
+        writes = {"inter_rec": inter[:U], "inter_conv": win[:U]}
         win, inter = scratch()
         silu = causal_conv1d_update(
             x.view(U, L, 3 * P).transpose(1, 2),
@@ -345,6 +355,7 @@ def sglang_refs(
             for name, (o, st) in paths.items()
         },
         y=y.reshape(n, P).cpu(),
+        writes={name: t.cpu() for name, t in writes.items()},
     )
     if streams is None:
         torch.cuda.synchronize()
@@ -478,29 +489,72 @@ def bf16_steps(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (line(a) - line(b)).abs()
 
 
-def kda_report(d: dict, what: str) -> None:
-    """Print, and judge nothing: how far a launch's KDA step on weights and a state
-    as drawn is from SGLang's whole step (conv, recurrence, gated output norm) on the
-    same projections and the same committed state. ``d``: ``y`` [n, P] the launch's
-    head outputs (bf16), ``state`` [H, 128, 128] its recurrent state after row 0 of
-    request 0, ``ref`` (``sglang_refs``). The two differ where they round apart: in
-    the order of a sum, in the last place of an exp or of a reciprocal square root."""
+def kda_step(d: dict, what: str, kind: str) -> bool:
+    """Print and judge how far a launch's KDA step on weights and a state as drawn
+    is from SGLang's whole step (conv, recurrence, gated output norm) on the same
+    projections and the same committed state. ``d``: ``y`` [n, P] the launch's head
+    outputs (bf16), ``writes`` the state its step wrote, by name and in the shapes
+    of ``sglang_refs``' ``writes``, ``ref`` (``sglang_refs``); ``kind``: the
+    launch's (``kda`` or ``dense``). True when
+
+    - every row of the head outputs is within ``bounds_gfx942.KDA_STEP_ROW_REL`` of
+      SGLang's row (relative L2, the package's ``check._by_row``);
+    - each written state, as one value (the package's ``check._metrics``, as its
+      check mode takes a layer's state), is within every bound the spec's
+      ``NUMERICS`` has for ``<kind>.<name>``, SGLang's own rows are written (no NaN
+      left of the scratch's fill, not all zero), and the spec has a bound for it.
+
+    How many values are SGLang's bits is printed and not judged."""
+    import bounds_gfx942 as bounds
+
+    from sgl_amd_mono.glm53_flash.check import _by_row, _metrics
+    from sgl_amd_mono.glm53_flash.spec import NUMERICS
+
     ref = d["ref"]
-    steps = bf16_steps(d["y"], ref["y"])
-    st, sr = d["state"], ref["paths"][ref["served"]][1]
-    apart = (st - sr).abs() / sr.abs().clamp_min(1e-30)
+    y, yr = d["y"], ref["y"]
+    ok = bounds.judge_rows(
+        what,
+        "the head outputs of the KDA step against SGLang's whole step "
+        f"({ref['served']}), a row's relative L2",
+        _by_row(y, yr, y.shape[0]),
+        bounds.KDA_STEP_ROW_REL,
+    )
+    steps = bf16_steps(y, yr)
     print(
-        f"{what}: (a report, nothing is judged) of the {steps.numel()} head outputs "
-        f"of the launch's KDA step {int((steps == 0).sum())} are the bits of SGLang's "
-        f"whole step ({ref['served']}) on the same inputs "
+        f"{what}: (not judged) of the {steps.numel()} head outputs "
+        f"{int((steps == 0).sum())} are SGLang's bits "
         f"({100.0 * float((steps == 0).float().mean()):.3f} %), "
         f"{int((steps == 1).sum())} are one bf16 value off, {int((steps > 1).sum())} "
-        f"farther (the farthest {int(steps.max())}); of the {st.numel()} elements of "
-        f"the recurrent state after the first row of the first request "
-        f"{int((_bits(st) == _bits(sr)).sum())} are SGLang's bits, the largest "
-        f"relative difference {float(apart.max()):.2e}",
+        f"farther (the farthest {int(steps.max())})",
         flush=True,
     )
+    for name, theirs in ref["writes"].items():
+        mine = d["writes"][name]
+        t32 = theirs.float()
+        written = bool(torch.isfinite(t32).all()) and bool((t32 != 0).any())
+        values = _metrics(mine, theirs)
+        judged = []
+        for metric, v in values.items():
+            bound = NUMERICS.bounds.get(f"{kind}.{name}.{metric}")
+            if bound is None:
+                continue
+            within = v >= bound if metric == "cosine" else v <= bound
+            judged.append(within)
+            print(
+                f"{what}: the step's {name} against SGLang's: {kind}.{name}.{metric} "
+                f"{v:.6g}, the spec's bound {bound:g}: within {within}",
+                flush=True,
+            )
+        same = int((_bits(mine) == _bits(theirs.to(mine.dtype))).sum())
+        print(
+            f"{what}: the step's {name}: SGLang's own rows are written {written}; "
+            f"the spec has {len(judged)} bound(s) for {kind}.{name}; (not judged) "
+            f"{same} of {mine.numel()} values are SGLang's bits, "
+            + " ".join(f"{k} {v:.6g}" for k, v in values.items()),
+            flush=True,
+        )
+        ok = ok and written and bool(judged) and all(judged)
+    return ok
 
 
 def verdict(d: dict, what: str) -> bool:

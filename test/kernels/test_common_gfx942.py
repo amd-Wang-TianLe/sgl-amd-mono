@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
     not (
         torch.cuda.is_available()
         and torch.version.hip
-        and "gfx94" in torch.cuda.get_device_properties(0).gcnArchName
+        and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx942"
     ),
     reason="needs a gfx942 GPU",
 )

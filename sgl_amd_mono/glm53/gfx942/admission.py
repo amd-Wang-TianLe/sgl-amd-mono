@@ -31,7 +31,15 @@ SGLANG_READS = {
     "srt/arg_groups/fields/*.py": ("dcp_size",),
     # the served context, which SGLang's model config sets on the HF config
     "srt/configs/model_config.py": ("context_len",),
-    "srt/models/deepseek_v2.py": ("self_attn", "mlp", "indexer", "lm_head"),
+    "srt/models/deepseek_v2.py": (
+        "model",
+        "layers",
+        "self_attn",
+        "mlp",
+        "indexer",
+        "gate_up_proj",
+        "lm_head",
+    ),
     # the index key cache as SGLang's indexer writes and reads it
     "srt/layers/attention/dsa/dsa_indexer.py": (
         "use_dsa_indexer_fusion",

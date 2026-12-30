@@ -9,7 +9,10 @@ what it wrote is put back (the verify scratch, and the committed conv state its
 verify step rolls the draft tokens into), so the launch finds the layer's caches as
 the step found them; a launch that moves the committed state is an error of its
 own. The values are logged, a line a layer and a line of its rows, and judged against
-their bounds. With each distance of the streams comes the share of values
+their bounds; the verify scratch on every rank's own KDA heads, the worst of the
+ranks reported by rank 0 (the ranks' collective is a stand-in here). The streams of
+a KDA launch and its FFN input rows are held to bounds of gfx942's own besides. With
+each distance of the streams comes the share of values
 that differ as bf16. Where a layer's FFN output parts from SGLang's is told by two
 values of a layer and of each of its rows: the launch's FFN input rows against the
 rows SGLang's MLP or MoE is called with, and, of a MoE, the experts the launch
@@ -17,10 +20,14 @@ routed a row to (read from its scratch) against the ones SGLang's top-k picked, 
 row's 8 as a set. SGLang's layer routes its own FFN input rows; what its gate and
 top-k give for the LAUNCH's rows is asked of the layer's MoE a second time
 (``gate_and_topk``, after the check's hooks are off), unless that call would not be
-the forward's own or would leave a trace. The f32 MLP the dense launches are held
-against reads its FP8 weights as gfx942 holds them (E4M3FNUZ)."""
+the forward's own or would leave a trace; without its answer the value that is
+judged of it is not a number, which misses its bound. Every rank asks that router
+with its own launch's rows, and rank 0 reports the most a row leaves out on any
+rank. The f32 MLP the dense launches are held against reads its FP8 weights as
+gfx942 holds them (E4M3FNUZ)."""
 
 import importlib
+import math
 import re
 from types import SimpleNamespace
 
@@ -170,7 +177,17 @@ class _CheckedLaunch(_Launch):
         return self.out
 
 
-def _checked_step(flash, monkeypatch, requests, off=(), moves=(), far=()):
+def _checked_step(
+    flash,
+    monkeypatch,
+    requests,
+    off=(),
+    moves=(),
+    far=(),
+    rank=0,
+    others=(),
+    missed=(),
+):
     """``_verify_step`` with the check on: every launched layer has SGLang's layer
     (``_SglangLayer``) and a state (``_Cache``); the tail's check, the launch's FFN
     input rows and the dense layers' f32 MLP (collective, on the launch's scratch)
@@ -179,7 +196,14 @@ def _checked_step(flash, monkeypatch, requests, off=(), moves=(), far=()):
     a dense layer's f32 MLP stand 1 / 128 above the rows SGLang's layer called its
     MLP with and the launch's MLP output. ``off``: the layers whose SGLang layer
     hands on other streams; ``moves``: those whose launch writes the committed
-    state; ``far``: those whose launch writes the recurrent state 1 / 64 above."""
+    state; ``far``: those whose launch writes the recurrent state 1 / 64 above.
+    ``rank``: the rank of the TP group the step runs as. ``others``: the group's
+    other ranks, each as how many times this rank's distances of the verify scratch
+    its own are: the stand-in of the ranks' collective (``_gather``) keeps what this
+    rank brought to it (``gathered``) and hands it back with theirs behind it.
+    ``missed``: the group's other ranks, each as the most of SGLang's router's 8
+    experts a row of its step leaves out: what they bring to the collective of a MoE
+    layer's routing (``routed`` keeps what this rank brought to it)."""
     import sglang.srt.model_executor.forward_context as forward_context
     import sglang.srt.runtime_context as runtime_context
 
@@ -205,9 +229,27 @@ def _checked_step(flash, monkeypatch, requests, off=(), moves=(), far=()):
     r.lm.model.embed_tokens = embed_tokens
     r.built.check_layers = True
     monkeypatch.setattr(
-        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=rank)
     )
     monkeypatch.setattr(check, "tail", lambda *args: r.tails.append(args))
+    r.gathered, r.routed = [], []
+
+    def gather(mine):
+        if mine.dim() == 1:
+            # a MoE layer's routing: the most of the router's 8 a row leaves out
+            r.routed.append(mine.clone())
+            return torch.stack([mine, *(torch.tensor([float(m)]) for m in missed)])
+        # a row a region of the scratch: cosine, rel, max_abs, then a rel a row of
+        # the step. Another rank's distances are so many times this rank's
+        r.gathered.append(mine.clone())
+        parts = [mine]
+        for times in others:
+            part = mine.clone()
+            part[:, 1:] *= times
+            parts.append(part)
+        return torch.stack(parts)
+
+    monkeypatch.setattr(check, "_gather", gather)
 
     def dense_mlp_fp32(L, W, S):
         # the launch's MLP output, 1 / 128 above
@@ -275,6 +317,19 @@ def test_the_other_isa_s_check_is_as_it_was(monkeypatch, caplog):
     assert [m for m in caplog.messages if "violation" in m] == [
         "monokernel check violation: layer 1 dense.x_vs_fp32.rel = 1, bound 0.012"
     ]
+    # gfx942's own bounds are not this ISA's: its KDA streams are judged by their
+    # cosine alone, as they were
+    from sgl_amd_mono.glm53_flash.spec import NUMERICS
+
+    assert "kda.streams.rel" not in NUMERICS.bounds
+    assert "kda.mlp_in.rel" not in NUMERICS.bounds
+    caplog.clear()
+    with caplog.at_level("INFO", logger="sgl_amd_mono.glm53_flash.check"):
+        check._report(
+            "layer 4 (kda, 2 rows, positions 5..6)",
+            {"kda.streams.cosine": 0.96, "kda.streams.rel": 1.0},
+        )
+    assert len(caplog.messages) == 1 and "violation" not in caplog.messages[0]
 
 
 def test_the_check_runs_on_gfx942_s_verify_steps(flash, monkeypatch):
@@ -375,7 +430,7 @@ def test_each_layer_is_logged_by_layer_and_by_row_and_judged(
     flash, monkeypatch, caplog
 ):
     # SGLang's layers 5 and 44 hand on row s of their streams 1 + s times the
-    # launch's: far past the bound the KDA streams are held to. The launches of
+    # launch's: far past the two bounds the KDA streams are held to. The launches of
     # layers 1 and 9 write the recurrent state 1 / 64 above SGLang's: past the
     # bound the verify scratch is held to
     far = (1, 9)
@@ -435,6 +490,9 @@ def test_each_layer_is_logged_by_layer_and_by_row_and_judged(
         assert len(by_row["streams.rel"]) == 12
         assert by_row["inter_rec.rel"] == pytest.approx([above] * 12, rel=1e-5)
         assert by_row["inter_conv.rel"] == [0] * 12
+        # and by rank (here the ranks' collective holds this rank alone)
+        assert by_row["inter_rec.rel_by_rank"] == pytest.approx([above], rel=1e-5)
+        assert by_row["inter_conv.rel_by_rank"] == [0]
         if i == 44:
             # the last layer's streams are contracted to one
             assert "stream.rel" not in by_row and "stream.bf16_diff" not in by_row
@@ -457,25 +515,30 @@ def test_each_layer_is_logged_by_layer_and_by_row_and_judged(
             assert got[f"{kind}.streams.bf16_diff"] == 0
             # (the cosine of two equal f32 vectors of 200,000 values is 1 to 1e-4)
             assert got[f"{kind}.streams.cosine"] == pytest.approx(1, abs=1e-3)
-    # judged: each of the four layers violates the bound of its one value that is
-    # past it, in the order of the layers; no other value of the step does, and
-    # nothing else of the step is an error
+    # judged: each of the four layers violates the bounds of its values that are
+    # past them (the KDA streams have two: the cosine of every ISA and gfx942's own
+    # relative distance), in the order of the layers; no other value of the step
+    # does, and nothing else of the step is an error
     bounds = flash.NUMERICS.bounds
     violations = _violations(caplog)
     assert [(what, name, bound) for what, name, _, bound in violations] == [
         ("layer 1", "dense.inter_rec.rel", bounds["dense.inter_rec.rel"]),
         ("layer 5", "kda.streams.cosine", bounds["kda.streams.cosine"]),
+        ("layer 5", "kda.streams.rel", bounds["kda.streams.rel"]),
         ("layer 9", "kda.inter_rec.rel", bounds["kda.inter_rec.rel"]),
         ("layer 44", "kda.streams.cosine", bounds["kda.streams.cosine"]),
+        ("layer 44", "kda.streams.rel", bounds["kda.streams.rel"]),
     ]
     values = [value for _, _, value, _ in violations]
     assert values[0] == pytest.approx(1 / 64, rel=1e-5)
-    assert values[2] == pytest.approx(1 / 64, rel=1e-5)
-    cosine = bounds["kda.streams.cosine"]
+    assert values[3] == pytest.approx(1 / 64, rel=1e-5)
+    cosine, rel = bounds["kda.streams.cosine"], bounds["kda.streams.rel"]
     assert values[1] == lines[5]["kda.streams.cosine"][0] < cosine
-    assert values[3] == lines[44]["kda.streams.cosine"][0] < cosine
+    assert values[2] == lines[5]["kda.streams.rel"][0] > rel
+    assert values[4] == lines[44]["kda.streams.cosine"][0] < cosine
+    assert values[5] == lines[44]["kda.streams.rel"][0] > rel
     errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
-    assert len(errors) == 4 and all(re.match(VIOLATION, m) for m in errors)
+    assert len(errors) == 6 and all(re.match(VIOLATION, m) for m in errors)
 
 
 def test_a_step_inside_its_bounds_has_no_violation(flash, monkeypatch, caplog):
@@ -497,12 +560,131 @@ def test_a_step_inside_its_bounds_has_no_violation(flash, monkeypatch, caplog):
         "dense.x_vs_fp32.rel",
         "dense.mlp_in.rel",
         "kda.streams.cosine",
+        "kda.streams.rel",
+        "kda.mlp_in.rel",
         "kda.inter_rec.rel",
         "kda.inter_conv.rel",
         "kda.committed.max_abs",
     }
     assert _violations(caplog) == []
     assert not [rec for rec in caplog.records if rec.levelname == "ERROR"]
+
+
+def test_the_verify_scratch_is_judged_on_every_rank_s_heads(flash, monkeypatch, caplog):
+    # a rank's verify scratch holds the KDA heads that rank holds, so rank 0 reports
+    # the worst of the group's four ranks. Rank 2's recurrent state is four times as
+    # far from SGLang's as the others': 1 / 256, past the scratch's bound, where
+    # rank 0's own (1 / 1024) is inside it
+    r = _checked_step(flash, monkeypatch, 2, others=(1, 4, 1))
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
+    assert sorted(lines) == sorted(rows) == LAUNCHED
+    by_rank = [1 / 1024, 1 / 1024, 1 / 256, 1 / 1024]
+    want = []
+    for i in LAUNCHED:
+        kind = "dense" if i < 3 else "kda"
+        # the layer's line holds the worst of the ranks
+        assert lines[i][f"{kind}.inter_rec.rel"] == pytest.approx([1 / 256], rel=1e-5)
+        assert lines[i][f"{kind}.inter_conv.rel"] == [0]
+        # by row: a row's largest over the ranks, then each rank's over the rows
+        by_row = rows[i]
+        assert by_row["inter_rec.rel"] == pytest.approx([1 / 256] * 12, rel=1e-5)
+        assert by_row["inter_rec.rel_by_rank"] == pytest.approx(by_rank, rel=1e-5)
+        assert by_row["inter_conv.rel"] == [0] * 12
+        assert by_row["inter_conv.rel_by_rank"] == [0] * 4
+        want.append((f"layer {i}", f"{kind}.inter_rec.rel"))
+    # the worst is what is judged: each launched layer's is past its bound, and its
+    # violation names the value of the layer's line; nothing else is an error
+    violations = _violations(caplog)
+    assert [(what, name) for what, name, _, _ in violations] == want
+    for what, name, value, bound in violations:
+        assert value == lines[int(what.split()[1])][name][0] > bound
+    errors = [rec for rec in caplog.records if rec.levelname == "ERROR"]
+    assert len(errors) == len(LAUNCHED)
+    # the ranks met once a layer
+    assert len(r.gathered) == len(LAUNCHED)
+
+
+def test_a_rank_that_reports_nothing_still_compares_its_scratch(
+    flash, monkeypatch, caplog
+):
+    # every rank of the group brings its own distances to the scratch's collective,
+    # a layer; rank 0 alone writes the lines
+    r = _checked_step(flash, monkeypatch, 1, rank=2)
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    assert len(r.gathered) == len(LAUNCHED)
+    for mine in r.gathered:
+        # the recurrent state and the conv window, each: cosine, rel, max_abs, then
+        # a rel a row of the step. This rank's launch writes the recurrent state
+        # 1 / 1024 above SGLang's and the conv window SGLang's
+        assert mine.shape == (2, 3 + 6)
+        assert mine[0, 1].item() == pytest.approx(1 / 1024, rel=1e-5)
+        assert mine[0, 3:].tolist() == pytest.approx([1 / 1024] * 6, rel=1e-5)
+        assert mine[1, 1:].tolist() == [0] * 8
+    assert not [m for m in caplog.messages if m.startswith("monokernel check")]
+
+
+def test_a_rank_whose_scratch_could_not_be_compared_is_the_worst(
+    flash, monkeypatch, caplog
+):
+    # one rank's distances are not numbers: the layer's are not numbers either, which
+    # is past their bounds, and the line by row shows which rank it is
+    r = _checked_step(flash, monkeypatch, 1, others=(1, float("nan"), 1))
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
+    want = []
+    for i in LAUNCHED:
+        kind = "dense" if i < 3 else "kda"
+        for name in ("inter_rec", "inter_conv"):
+            assert math.isnan(lines[i][f"{kind}.{name}.rel"][0])
+            assert all(math.isnan(v) for v in rows[i][f"{name}.rel"])
+            by_rank = rows[i][f"{name}.rel_by_rank"]
+            assert [math.isnan(v) for v in by_rank] == [False, False, True, False]
+            want.append((f"layer {i}", f"{kind}.{name}.rel"))
+    violations = _violations(caplog)
+    assert [(what, name) for what, name, _, _ in violations] == want
+    assert all(math.isnan(value) for _, _, value, _ in violations)
+
+
+def test_the_worst_of_the_ranks_values(flash):
+    check = importlib.import_module(f"{PACKAGE}.check")
+    # of a distance the largest, of a cosine the smallest
+    assert check._worst([0.25, 1.5, 0.5]) == 1.5
+    assert check._worst([0.99, 0.5, 0.75], least=True) == 0.5
+    assert check._worst([float("inf"), 1.0]) == float("inf")
+    # a rank whose value is not a number is the worst, either way
+    assert math.isnan(check._worst([0.25, float("nan"), 0.5]))
+    assert math.isnan(check._worst([0.99, float("nan")], least=True))
+
+
+def test_the_ranks_values_are_gathered_over_the_tp_group(flash, monkeypatch):
+    # the collective itself, with torch's all-gather a stand-in: a part a rank of the
+    # TP group, gathered over the group's device group, stacked in the ranks' order
+    import sglang.srt.runtime_context as runtime_context
+
+    check = importlib.import_module(f"{PACKAGE}.check")
+    asked = []
+
+    def all_gather(parts, mine, group=None):
+        asked.append((len(parts), group))
+        for rank, part in enumerate(parts):
+            part.copy_(mine + rank)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather, raising=False)
+    group = SimpleNamespace(device_group="the TP group's device group")
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(tp_size=4, tp_group=group),
+    )
+    got = check._gather(torch.tensor([[1.0, 2.0]]))
+    assert got.shape == (4, 1, 2)
+    assert got[:, 0, 0].tolist() == [1, 2, 3, 4]
+    assert got[:, 0, 1].tolist() == [2, 3, 4, 5]
+    assert asked == [(4, "the TP group's device group")]
 
 
 def test_what_a_verify_step_s_own_outputs_are_held_to(flash):
@@ -514,6 +696,12 @@ def test_what_a_verify_step_s_own_outputs_are_held_to(flash):
         assert bounds[f"{kind}.inter_conv.rel"] == bounds["dense.conv.rel"]
         assert bounds[f"{kind}.committed.max_abs"] == 0
     assert bounds["kda.route_same_input_missed.max_abs"] == 0
+    # the streams a KDA launch writes and the FFN input rows it routes: bounds of
+    # gfx942's own (``gfx942/admission.py``), in the spec's table with the others
+    own = flash.admission.BOUNDS
+    assert set(own) == {"kda.streams.rel", "kda.mlp_in.rel"}
+    assert {name: bounds[name] for name in own} == own
+    assert all(0 < bound < 1 for bound in own.values())
 
 
 def test_a_value_past_its_bound_is_a_violation(flash, caplog):
@@ -523,6 +711,8 @@ def test_a_value_past_its_bound_is_a_violation(flash, caplog):
     kda, dense = "layer 4 (kda, 6 rows, positions 34..39)", "layer 1 (dense, 12 rows)"
     at_bound = (
         "streams.cosine",
+        "streams.rel",
+        "mlp_in.rel",
         "inter_rec.rel",
         "inter_conv.rel",
         "committed.max_abs",
@@ -546,8 +736,11 @@ def test_a_value_past_its_bound_is_a_violation(flash, caplog):
                 "kda.committed.max_abs": float("inf"),
                 # one of the router's 8 experts left out of a row
                 "kda.route_same_input_missed.max_abs": 1.0,
-                # values without a bound: logged only
+                # gfx942's own bounds of a KDA launch
                 "kda.streams.rel": 0.5,
+                "kda.mlp_in.rel": 0.05,
+                # values without a bound: logged only
+                "kda.streams.max_abs": 3.0,
                 "kda.route.differ": 1.0,
             },
         )
@@ -568,6 +761,8 @@ def test_a_value_past_its_bound_is_a_violation(flash, caplog):
             said("layer 4", "kda.inter_conv.rel", "0.0031", "0.003"),
             said("layer 4", "kda.committed.max_abs", "inf", "0"),
             said("layer 4", "kda.route_same_input_missed.max_abs", "1", "0"),
+            said("layer 4", "kda.streams.rel", "0.5", f"{bounds['kda.streams.rel']:g}"),
+            said("layer 4", "kda.mlp_in.rel", "0.05", f"{bounds['kda.mlp_in.rel']:g}"),
             said("layer 1", "dense.committed.max_abs", "1e-09", "0"),
             said("layer 1", "dense.inter_rec.rel", "nan", "0.0035"),
             said("tail", "head.logits_vs_fp32.rel", "0.07", "0.06"),
@@ -605,6 +800,31 @@ def test_the_share_of_values_that_differ_as_bf16(flash):
     assert check._bf16_differ(a, b, 2) == [0.5, 0.5]
     assert check._bf16_differ(a.bfloat16(), a) == [0.0]
     assert check._bf16_differ(a[:, :0], b[:, :0], 2) == [0.0, 0.0]
+
+
+def test_a_decode_step_s_line_has_no_share_of_bf16_values(flash, monkeypatch, caplog):
+    # the share of values that differ as bf16 is a verify step's: a decode step's
+    # line, the other ISA's, names the streams' three distances as it did
+    import sglang.srt.runtime_context as runtime_context
+
+    check = importlib.import_module(f"{PACKAGE}.check")
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
+    )
+    monkeypatch.setattr(check, "_regions", lambda *args: {})
+    # (a stand-in layer: no module, no state rows to compare)
+    L = SimpleNamespace(i=4, kind="kda", kda=False, module=None)
+    streams = torch.arange(8.0).view(2, 4)
+    ref, positions = {"streams": streams + 1}, torch.tensor([5, 6])
+    names = {}
+    for verify in (1, 2):
+        caplog.clear()
+        with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+            check.compare(L, ref, streams, None, positions, None, 2, None, verify)
+        names[verify] = list(_logged(caplog, LAYER)[4])
+    distances = ["kda.streams.cosine", "kda.streams.rel", "kda.streams.max_abs"]
+    assert names[1] == distances
+    assert names[2] == distances + ["kda.streams.bf16_diff"]
 
 
 def test_a_committed_state_is_held_to_the_bit(flash):
@@ -820,6 +1040,10 @@ def test_a_moe_layer_s_routing_is_logged_by_layer_and_by_row(
         "bound 0"
     ]
     assert rows[8]["route_same_input.missed"] == [0] * 5 + [1] + [0] * 6
+    # and by rank (here the ranks' collective holds this rank alone, with its one
+    # number: the most a row of its step leaves out)
+    assert rows[8]["route_same_input.missed_by_rank"] == [1]
+    assert [mine.tolist() for mine in r.routed] == [[1.0]]
     share = rows[8]["route_same_input.missed_weight"]
     assert share[5] == pytest.approx(3 / 36, rel=1e-5) and sum(share) == share[5]
     assert rows[8]["route_same_input.gap89"] == pytest.approx([GAP89] * 12, rel=1e-4)
@@ -866,9 +1090,24 @@ def test_sglang_s_router_is_not_asked_again_where_that_is_not_its_own_call(
     lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
     # the layer's own picks are compared as before; its router is not asked again
     assert "kda.route.differ" in lines[8] and "route.missed" in rows[8]
-    assert not [n for n in list(lines[8]) + list(rows[8]) if "route_same_input" in n]
     assert mlp.asked == []
-    said = [m for m in caplog.messages if "route_same_input" in m]
+    # so the one value that is judged of that comparison is not a number, which is
+    # past its bound: the bound is not skipped in silence. Nothing else of it is there
+    # but the rank that brought no number
+    same_input = [n for n in list(lines[8]) + list(rows[8]) if "route_same_input" in n]
+    assert same_input == [
+        "kda.route_same_input_missed.max_abs",
+        "route_same_input.missed_by_rank",
+    ]
+    assert math.isnan(lines[8]["kda.route_same_input_missed.max_abs"][0])
+    assert math.isnan(rows[8]["route_same_input.missed_by_rank"][0])
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check violation: layer 8 kda.route_same_input_missed.max_abs = "
+        "nan, bound 0"
+    ]
+    # and why is said, once
+    said = [m for m in caplog.messages if m.startswith("monokernel check: ")]
     assert said == [
         "monokernel check: SGLang's router is not run on the launch's FFN input "
         f"rows (route_same_input): {why}"
@@ -895,17 +1134,27 @@ def test_a_router_that_raises_when_asked_again_is_an_error_of_its_own(
     with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
         r.forward()
     lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
-    # both layers' other values are there, the comparison is not; the error is said
-    # once, not a layer
+    # both layers' other values are there; of the comparison only the value that is
+    # judged, which is not a number. The error is said of each layer, and each
+    # layer's value is past its bound
+    want = []
     for i in (8, 9):
         assert "kda.route.differ" in lines[i] and "kda.streams.rel" in lines[i]
-        assert not [n for n in list(lines[i]) + list(rows[i]) if "same_input" in n]
+        same_input = [n for n in list(lines[i]) + list(rows[i]) if "same_input" in n]
+        assert same_input == [
+            "kda.route_same_input_missed.max_abs",
+            "route_same_input.missed_by_rank",
+        ]
+        assert math.isnan(lines[i]["kda.route_same_input_missed.max_abs"][0])
+        want += [
+            f"monokernel check: layer {i}: SGLang's router could not be run on the "
+            "launch's FFN input rows (route_same_input): its call raised "
+            "RuntimeError: no such kernel for 12 rows",
+            f"monokernel check violation: layer {i} "
+            "kda.route_same_input_missed.max_abs = nan, bound 0",
+        ]
     errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
-    assert errors == [
-        "monokernel check: SGLang's router could not be run on the launch's FFN "
-        "input rows (route_same_input): its call raised RuntimeError: no such kernel "
-        "for 12 rows"
-    ]
+    assert errors == want
 
 
 def test_a_top_k_that_returns_no_ids_is_not_compared(flash, monkeypatch, caplog):
@@ -915,8 +1164,142 @@ def test_a_top_k_that_returns_no_ids_is_not_compared(flash, monkeypatch, caplog)
     monkeypatch.setattr(r.check, "moe_slots", lambda L, W, S: pytest.fail("not read"))
     with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
         r.forward()
-    assert not [name for name in _logged(caplog, LAYER)[8] if "route" in name]
-    assert not [name for name in _logged(caplog, BY_ROW)[8] if "route" in name]
+    # no routing is compared, which is said; the one value of it that has a bound is
+    # not a number, past that bound
+    line = _logged(caplog, LAYER)[8]
+    judged = "kda.route_same_input_missed.max_abs"
+    assert [name for name in line if "route" in name] == [judged]
+    assert math.isnan(line[judged][0])
+    by_row = _logged(caplog, BY_ROW)[8]
+    assert [name for name in by_row if "route" in name] == [
+        "route_same_input.missed_by_rank"
+    ]
+    assert math.isnan(by_row["route_same_input.missed_by_rank"][0])
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check: layer 8: SGLang's layer left no picks of its top-k (no "
+        "hook on it, no call of it, or a call that returned none): the launch's "
+        "routing is not compared",
+        f"monokernel check violation: layer 8 {judged} = nan, bound 0",
+    ]
+
+
+def test_a_routing_whose_ffn_input_rows_were_not_seen_is_not_judged_in_silence(
+    flash, monkeypatch, caplog
+):
+    # the layer's own picks came back, the rows its MoE was called with did not: the
+    # picks are compared, the router is not asked for the launch's rows, and the
+    # value that is judged of that comparison is not a number
+    import sglang.srt.runtime_context as runtime_context
+
+    check = importlib.import_module(f"{PACKAGE}.check")
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
+    )
+    monkeypatch.setattr(check, "_regions", lambda *args: {})
+    # (the ranks' collective: this rank alone)
+    monkeypatch.setattr(check, "_gather", lambda mine: mine[None])
+    theirs, mine = _routing()
+    monkeypatch.setattr(check, "moe_slots", lambda L, W, S: mine)
+    # (a stand-in layer whose MoE has a router; no state rows to compare)
+    module = SimpleNamespace(mlp=SimpleNamespace(topk=object()))
+    L = SimpleNamespace(i=8, kind="kda", kda=False, module=module)
+    streams = torch.arange(48.0).view(12, 4)
+    ref = {"streams": streams + 1, "route": theirs}
+    out, positions = (torch.zeros(12, 1),), torch.arange(12)
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        check.compare(L, ref, streams, out, positions, None, 12, None, 6)
+    line = _logged(caplog, LAYER)[8]
+    judged = "kda.route_same_input_missed.max_abs"
+    assert "kda.route.differ" in line and math.isnan(line[judged][0])
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check: layer 8: the FFN input rows of SGLang's layer were not "
+        "seen: its router is not asked for the launch's rows",
+        f"monokernel check violation: layer 8 {judged} = nan, bound 0",
+    ]
+
+
+def _routed_as_the_router_routes(flash, monkeypatch, **step):
+    """A checked step of two requests whose layer 8 is a MoE: this rank's launch
+    routes its own FFN input rows to the experts SGLang's router gives for them."""
+    r = _checked_step(flash, monkeypatch, 2, **step)
+    theirs, mine = _routing()
+    again = (mine[0].clone(), mine[1].clone())
+    r.mlp = _MoE(theirs[0].clone(), theirs[1].clone(), again=again)
+    r.built._layers[8].module.mlp = r.mlp
+    _no_recorder(monkeypatch)
+    monkeypatch.setattr(r.check, "_NOT_AGAIN", set())
+    monkeypatch.setattr(r.check, "moe_slots", lambda L, W, S: mine)
+    r.mine, r.again = mine, again
+    return r
+
+
+def test_a_moe_layer_s_routing_is_judged_on_every_rank(flash, monkeypatch, caplog):
+    # with expert parallel every rank routes for itself, so every rank asks SGLang's
+    # router with its own launch's rows and rank 0 reports the most a row leaves out
+    # on any rank. This rank's launch routes as the router does; rank 2's leaves out
+    # two of a row's 8
+    r = _routed_as_the_router_routes(flash, monkeypatch, missed=(0, 2, 0))
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
+    # this rank's own comparison: every row is routed as the router routes it
+    assert lines[8]["kda.route_same_input.differ"] == [0]
+    assert rows[8]["route_same_input.missed"] == [0] * 12
+    # the layer's value is the worst of the ranks, and the line by row says whose
+    assert lines[8]["kda.route_same_input_missed.max_abs"] == [2]
+    assert rows[8]["route_same_input.missed_by_rank"] == [0, 0, 2, 0]
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check violation: layer 8 kda.route_same_input_missed.max_abs = 2, "
+        "bound 0"
+    ]
+    # the ranks met once for the layer's routing, this rank with its one number
+    assert [mine.tolist() for mine in r.routed] == [[0.0]]
+
+
+def test_a_rank_that_reports_nothing_still_asks_the_router_with_its_own_rows(
+    flash, monkeypatch, caplog
+):
+    # rank 2 of the group writes no line of values, but it asks SGLang's router with
+    # its own launch's rows and brings the most a row leaves out to the ranks'
+    # collective. Its row 5 leaves out one of the router's 8: said with the rank
+    r = _routed_as_the_router_routes(flash, monkeypatch, rank=2)
+    r.again[0][5, 2] = 203
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    assert len(r.mlp.asked) == 1
+    fed = r.built._layers[8].module.fed[:12] * (1 + 1 / 128)
+    assert torch.equal(r.mlp.asked[0]["rows"], fed)
+    assert [mine.tolist() for mine in r.routed] == [[1.0]]
+    said = [m for m in caplog.messages if m.startswith("monokernel check")]
+    assert len(said) == 1
+    assert said[0].startswith(
+        "monokernel check layer 8 row 5 on rank 2: on its own FFN input the launch "
+        f"routes to {sorted(r.mine[0][5].tolist())}, SGLang's router to "
+        f"{sorted(r.again[0][5].tolist())}; SGLang's keys at the boundary: 8th "
+    )
+
+
+def test_a_rank_whose_router_gave_no_answer_is_the_worst(flash, monkeypatch, caplog):
+    # one rank brings no number (SGLang's router gave it no answer for its rows): the
+    # layer's value is not a number either, which is past its bound, and the line by
+    # row shows which rank it is
+    r = _routed_as_the_router_routes(flash, monkeypatch, missed=(0, float("nan"), 0))
+    with caplog.at_level("INFO", logger=f"{PACKAGE}.check"):
+        r.forward()
+    lines, rows = _logged(caplog, LAYER), _logged(caplog, BY_ROW)
+    assert math.isnan(lines[8]["kda.route_same_input_missed.max_abs"][0])
+    by_rank = rows[8]["route_same_input.missed_by_rank"]
+    assert [math.isnan(v) for v in by_rank] == [False, False, True, False]
+    # this rank's own rows are compared as they are
+    assert rows[8]["route_same_input.missed"] == [0] * 12
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelname == "ERROR"]
+    assert errors == [
+        "monokernel check violation: layer 8 kda.route_same_input_missed.max_abs = "
+        "nan, bound 0"
+    ]
 
 
 def test_a_row_s_experts_are_compared_as_a_set(flash):

@@ -26,6 +26,8 @@ import re
 import tempfile
 import time
 import unittest
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -486,71 +488,211 @@ class TestMonokernelHiddenStates(CustomTestCase):
         )
 
 
+# The fault test reads the server's log as test_glm53_flash_mi300x_server.py does (its
+# _logs, _text, _settled, _not_ready, _stalled and _fault_cards, and the kernel its
+# FAULT_KERNEL reads), with this server's numbers and names.
+
+# the server's line once its warm-up request is answered
+READY = "The server is fired up and ready to roll!"
+# its line of a step: every prefill, and one decode step in 40 unless told otherwise
+STEP = re.compile(r"(?:Prefill|Decode) batch, #")
+# ROCm's lines of a memory fault: "<its clock> us:  Memory Fault Error [host: ..., GPU
+# index: 2, faulting addr: 0x0, kernel: glm5_monokernel_0]", or "... on address (nil)"
+FAULT = re.compile(r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))")
+# the card of the server's a fault is on, in the line that names its address
+FAULT_CARD = re.compile(r"GPU index: (\d+), faulting addr: (0x[0-9a-fA-F]+)")
+# the kernel that line names, and how this model's launches are named: every layer's
+# and the tail's are builds of gfx942/kernel.py's one kernel function, whose name a
+# number follows
+FAULT_KERNEL = re.compile(r"faulting addr: 0x[0-9a-fA-F]+, kernel: ([^\]\s]+)")
+LAUNCH_KERNEL = re.compile(r"^glm5_monokernel_")
+# that line's clock, in microseconds, with the card of a fault at the null page
+FAULT_CLOCK = re.compile(r"(\d+) us:[^\n]*?GPU index: (\d+), faulting addr: 0x0\b")
+STAMP = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+# the server's ranks, a card each
+RANKS = int(ARGS[ARGS.index("--tp-size") + 1])
+# the rank whose wait stalls
+FAULT_RANK = 1
+# The stall is armed once this many steps of the request's width (2) have run. A start
+# runs about ten of them (SGLang warms each decode graph of 1 and 2 requests twice,
+# and its warm-up request decodes 8 tokens), and the server logs one decode step in
+# 40: the request has logged decode steps before its stall.
+FAULT_AFTER = 200
+# of each of the request's two prompts: a decode step is one token of each (no MTP),
+# so the request alone runs more steps than FAULT_AFTER
+FAULT_TOKENS = 1024
+# the stalled wait's deadline is half of it (``spec._first_deadline``)
+FAULT_WATCHDOG = 20
+EARLY = (
+    "the injected stall met a step before the server was ready: its start ran "
+    f"{FAULT_AFTER} steps of one width"
+)
+
+
+def _logs():
+    return tuple(tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err"))
+
+
+def _text(files) -> str:
+    return "".join(Path(f.name).read_text(errors="replace") for f in files)
+
+
+def _settled(files, timeout=30) -> str:
+    """``_text(files)`` once it has stopped growing: a server's lines reach its files
+    through SGLang's copying threads, which may still be writing when it has exited."""
+    text, deadline = _text(files), time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1)
+        again = _text(files)
+        if again == text:
+            break
+        text = again
+    return text
+
+
+def _not_ready(process, logs, timeout=600) -> str:
+    """Why the server cannot take the test's request, or "" once it has logged its
+    ready line with no memory fault before it."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        log = _text(logs)
+        if FAULT.search(log):
+            return EARLY
+        if READY in log:
+            return ""
+        if process.poll() is not None:
+            return "the server stopped before it was ready"
+        time.sleep(1)
+    return f"the server did not log its ready line in {timeout} s"
+
+
+def _stalled(log: str) -> float:
+    """Seconds from the server's last logged step before its first memory fault to
+    its first stamped line after that fault; nan without them."""
+    fault = FAULT.search(log)
+    steps = list(STEP.finditer(log, 0, fault.start())) if fault else []
+    before = list(STAMP.finditer(log, 0, steps[-1].start())) if steps else []
+    after = STAMP.search(log, fault.end()) if fault else None
+    if not before or not after:
+        return float("nan")
+    form = "%Y-%m-%d %H:%M:%S"
+    last, then = (datetime.strptime(m.group(1), form) for m in (before[-1], after))
+    return (then - last).total_seconds()
+
+
+def _fault_cards(log: str) -> set:
+    """The cards with a memory fault at the null page."""
+    return {int(i) for i, addr in FAULT_CARD.findall(log) if addr == "0x0"}
+
+
+def _card_times(log: str) -> str:
+    """Those cards in the order they faulted in, each with its delay after the first
+    one, for the test's log."""
+    clocks = {}
+    for us, card in FAULT_CLOCK.findall(log):
+        clocks.setdefault(int(card), int(us))
+    first = min(clocks.values(), default=0)
+    return ", ".join(
+        f"card {card} +{(us - first) / 1000:.1f} ms"
+        for card, us in sorted(clocks.items(), key=lambda item: item[1])
+    )
+
+
 class TestMonokernelFault(CustomTestCase):
     expect_server_exit = True
 
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
-        # past the warmup (20 steps of a width), rank 1 stalls at its first wait;
-        # at the deadline (half the watchdog) it stops, and its peers stop on its flag
-        with (
-            tempfile.NamedTemporaryFile("w+", suffix=".out") as out,
-            tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
-        ):
-            process = _launch(
-                extra_env={
-                    "SGLANG_AMD_MONO_FAULT_INJECT": "1:1:20",
-                    # the crash dumps (each rank's VRAM, py-spy of each scheduler with
-                    # no timeout, a 60 s wait) can outlast the wait for the stop below
-                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
-                    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
-                    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
-                },
-                extra_args=["--watchdog-timeout", "20"],
-                log=(out, err),
-            )
+        # once FAULT_AFTER steps of the request's width have run, rank 1 stalls at its
+        # first wait; at the deadline (half the watchdog) it stops, and its peers stop
+        # on its flag
+        self.assertGreater(FAULT_TOKENS - 1, FAULT_AFTER)
+        logs = _logs()
+        process = None
+        try:
             try:
-                texts = []
-
-                def generate():
-                    r = requests.post(
-                        DEFAULT_URL_FOR_TEST + "/generate",
-                        json={
-                            "text": ["Write a long essay about lighthouses."] * 2,
-                            "sampling_params": {
-                                "max_new_tokens": 1024,
-                                "temperature": 0,
-                                "ignore_eos": True,
-                            },
+                process = _launch(
+                    extra_env={
+                        "SGLANG_AMD_MONO_FAULT_INJECT": f"{FAULT_RANK}:1:{FAULT_AFTER}",
+                        # the crash dumps (each rank's VRAM, py-spy of each scheduler
+                        # with no timeout, a 60 s wait) can outlast the wait for the
+                        # stop below
+                        "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                        "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+                        "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+                    },
+                    extra_args=["--watchdog-timeout", str(FAULT_WATCHDOG)],
+                    log=logs,
+                )
+            except Exception:
+                # a server that stalls in its start never answers the launcher
+                if FAULT.search(_text(logs)):
+                    self.fail(EARLY)
+                raise
+            # the stall is to meet this test's request: the server is ready, and no
+            # launch has stopped yet
+            why = _not_ready(process, logs)
+            self.assertFalse(why, why)
+            texts = []
+            try:
+                r = requests.post(
+                    DEFAULT_URL_FOR_TEST + "/generate",
+                    json={
+                        "text": ["Write a long essay about lighthouses."] * 2,
+                        "sampling_params": {
+                            "max_new_tokens": FAULT_TOKENS,
+                            "temperature": 0,
+                            "ignore_eos": True,
                         },
-                        timeout=300,
-                    )
-                    if r.status_code == 200:
-                        texts.extend(item.get("text") for item in r.json())
-
-                try:
-                    generate()
-                except requests.RequestException:
-                    pass
-                self.assertFalse(
-                    any(texts), "a failed step's tokens reached the client"
+                    },
+                    timeout=300,
                 )
-                deadline = time.time() + 300
-                while process.poll() is None and time.time() < deadline:
-                    time.sleep(2)
-                self.assertIsNotNone(process.poll(), "the server kept running")
-                err.seek(0)
-                out.seek(0)
-                log = err.read() + out.read()
-                # a launch never runs on after a failed wait: it stops with a store
-                # to the null page, so the only faults are at address 0x0 (ROCm
-                # prints "faulting addr: 0x0" or "on address (nil)")
-                faults = re.findall(
-                    r"(?:faulting addr: |on address )(0x[0-9a-fA-F]+|\(nil\))", log
-                )
-                self.assertTrue(faults, log[-2000:])
-                self.assertEqual(set(faults) - {"0x0", "(nil)"}, set(), faults)
-            finally:
+                if r.status_code == 200:
+                    texts.extend(item.get("text") for item in r.json())
+            except requests.RequestException:
+                pass
+            self.assertFalse(any(texts), "the request was answered: no stall met it")
+            deadline = time.time() + 300
+            while process.poll() is None and time.time() < deadline:
+                time.sleep(2)
+            self.assertIsNotNone(process.poll(), "the server kept running")
+            log = _settled(logs)
+            # a launch never runs on after a failed wait: it stops with a store to
+            # the null page, so the only faults are at address 0x0
+            faults = FAULT.findall(log)
+            self.assertTrue(faults, log[-2000:])
+            self.assertEqual(set(faults) - {"0x0", "(nil)"}, set(), faults)
+            # and they are the stalled launch's: the server's steps stood for the
+            # wait's deadline before the first of them (less 2 s for the log's
+            # whole-second stamps), ROCm names them on cards of the server's, and
+            # the kernel it names is a launch of this model. Not every rank's card
+            # has one: SGLang kills its other schedulers once the first has died, so
+            # a rank that has not reached its own stop by then leaves no line (the
+            # stalled rank's may be one of those). Whether every rank stops by
+            # itself is for ranks run without that parent to show, not this test
+            stalled = _stalled(log)
+            self.assertGreaterEqual(
+                stalled,
+                0.5 * FAULT_WATCHDOG - 2,
+                f"the steps stood {stalled:g} s before the first fault",
+            )
+            cards = _fault_cards(log)
+            print(
+                f"null-page faults named on {len(cards)} of {RANKS} cards: "
+                f"{_card_times(log)} (the stalled rank's is card {FAULT_RANK})",
+                flush=True,
+            )
+            self.assertTrue(cards, faults)
+            self.assertEqual(cards - set(range(RANKS)), set(), faults)
+            kernels = FAULT_KERNEL.findall(log)
+            self.assertTrue(kernels, faults)
+            self.assertEqual(
+                [k for k in kernels if not LAUNCH_KERNEL.search(k)], [], kernels
+            )
+        finally:
+            if process is not None:
                 terminate_and_kill_process_tree(process)
+            for f in logs:
+                f.close()
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The stage marks of a timeline build of the GLM-5.3-Flash gfx942 launch
 (``FlashBuild.timeline``; ``check_layer_gfx942.py --timeline``), read on the CPU.
 

@@ -12,14 +12,13 @@ embedding rows where its launch cannot read them (``glm53/mixed.py``)."""
 
 from __future__ import annotations
 
-import os
 from functools import partial
-from pathlib import Path
 from typing import Optional
 
 import msgspec
 import torch
 
+from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 from sgl_amd_mono.common.precompile import compile_only
 
 from .config import (
@@ -38,6 +37,14 @@ TOPK = 2048
 INDEX_PAGE_TOKENS = 64
 INDEX_PAGE_BYTES = INDEX_PAGE_TOKENS * (INDEX_DIM + 4)
 KV_ROW = KV_LORA + PE_DIM
+
+
+def topk_entries(width: int) -> int:
+    """The int32 entries of a ``width``-row step's top-k buffer, as the spec
+    allocates it: ``TOPK`` a row and a last one, which takes the copies of a row's
+    unused keys (``tables.step_rows``). ``Glm53LayerOp.launch`` takes this count and
+    no other."""
+    return width * TOPK + 1
 
 
 class Glm53Build(msgspec.Struct, frozen=True):
@@ -171,7 +178,7 @@ class Glm53Step(msgspec.Struct, frozen=True):
     int64 positions and MLA slots (-1: a pad row), int32 ``indptr`` [W + 1] (row
     s attends keys indptr[s] ..< indptr[s + 1]), int32 request rows of
     ``page_table`` (SGLang's int32 64-token page table), and the int32 top-k
-    buffer the indexer layers write and the others read."""
+    buffer [``topk_entries(W)``] the indexer layers write and the others read."""
 
     positions: torch.Tensor
     slots: torch.Tensor
@@ -179,16 +186,6 @@ class Glm53Step(msgspec.Struct, frozen=True):
     req_ids: torch.Tensor
     page_table: torch.Tensor
     topk: torch.Tensor
-
-
-def ensure_writable_flydsl_cache() -> None:
-    """Point FlyDSL at a writable cache (aiter sets a read-only one)."""
-    cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
-    if cur and os.access(cur, os.W_OK):
-        return
-    path = Path.home() / ".flydsl" / "cache"
-    path.mkdir(parents=True, exist_ok=True)
-    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(path)
 
 
 class Glm53Epochs:
@@ -354,8 +351,7 @@ class Glm53LayerOp:
         _check("slots", step.slots, (W,), torch.int64)
         _check("indptr", step.indptr, (W + 1,), torch.int32)
         _check("req_ids", step.req_ids, (W,), torch.int32)
-        if step.topk.dtype != torch.int32 or step.topk.numel() < W * TOPK:
-            raise ValueError("needs an int32 top-k buffer of W x 2048 entries")
+        _check("top-k", step.topk, (topk_entries(W),), torch.int32)
         pt = step.page_table
         if pt.dtype != torch.int32 or pt.dim() != 2 or pt.stride(1) != 1:
             raise ValueError("needs an int32 page table with contiguous rows")

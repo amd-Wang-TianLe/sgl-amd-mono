@@ -19,8 +19,10 @@ state is put back after the normal layer, the launch reads it as that layer foun
 it, and the launch is held to leaving it as it was, to the bit (``committed``). The
 values are judged as a decode step's are, the scratch rows and the committed state
 against bounds of their own, and a second line a layer gives each row's distances
-and each stream's. Besides the distances, the share of values that differ as bf16
-(``bf16_diff``) of the written streams. The layer's FFN output after
+and each stream's. A rank's scratch holds the KDA heads that rank holds, so every
+rank compares its own scratch rows and rank 0 reports the worst of the ranks; the
+second line gives each rank's. Besides the distances, the share of values that
+differ as bf16 (``bf16_diff``) of the written streams. The layer's FFN output after
 the ranks' sum is not compared: SGLang's layer hands it to its own write-back with
 no module in between, and the check reads a layer only through what its modules
 are called with and return. Two values of a verify step's layer say where its FFN
@@ -36,9 +38,13 @@ launch's experts against what SGLang's own gate and top-k give for the LAUNCH's 
 input rows (the layer's MoE called a second time, routing only: ``gate_and_topk``),
 which is 0 rows for a launch that routes as SGLang does; the most of that router's
 8 experts a row of the step leaves out is judged (``route_same_input_missed``, which
-must be 0). With both comes the distance between the 8th and the 9th key of a row
-(``gap89``): a row routed elsewhere with a wide gap is a rule that differs, one with
-a narrow gap an input that does."""
+must be 0; where that router gives no answer for a MoE layer of a verify step it is
+not a number, which is a miss as well). Where the experts are split over the ranks
+every rank routes for itself, so every rank asks SGLang's router with its own
+launch's rows; rank 0 reports the most a row leaves out on any rank, and the second
+line gives each rank's (``missed_by_rank``). With both comes the distance between
+the 8th and the 9th key of a row (``gap89``): a row routed elsewhere with a wide gap
+is a rule that differs, one with a narrow gap an input that does."""
 
 from __future__ import annotations
 
@@ -442,9 +448,10 @@ def _route_again(L, fed: torch.Tensor, ref: dict):
     trace: the layer's own call had keyword arguments (hash ids, split-K partials),
     a waterfill balancer expands the picks, or the expert distribution recorder's
     hooks would count the rows twice. The hooks of ``reference`` are off by now. A
-    call that raises is logged as an error once and leaves the step's other checks
-    as they are: this comparison is the only one that calls into SGLang after the
-    launch."""
+    call that raises, or one that returns no picks, is logged as an error of its
+    layer, each time, and leaves the step's other checks as they are: this
+    comparison is the only one that calls into SGLang after the launch. Without an
+    answer the layer's ``route_same_input_missed`` is not a number (``compare``)."""
     mlp = L.module.mlp
     topk = getattr(mlp, "topk", None)
     why = None
@@ -471,20 +478,106 @@ def _route_again(L, fed: torch.Tensor, ref: dict):
     try:
         out = mlp.gate_and_topk(fed, None, None, False)
     except Exception as exc:  # noqa: BLE001 (whatever SGLang's router raises)
-        why = f"its call raised {type(exc).__name__}: {str(exc)[:200]}"
-        if why not in _NOT_AGAIN:
-            _NOT_AGAIN.add(why)
-            logger.error(
-                "monokernel check: SGLang's router could not be run on the launch's "
-                "FFN input rows (route_same_input): %s",
-                why,
-            )
+        logger.error(
+            "monokernel check: layer %d: SGLang's router could not be run on the "
+            "launch's FFN input rows (route_same_input): its call raised %s: %s",
+            L.i,
+            type(exc).__name__,
+            str(exc)[:200],
+        )
         return None
     ids = getattr(out, "topk_ids", None)
     weights = getattr(out, "topk_weights", None)
     if ids is None or weights is None:
+        logger.error(
+            "monokernel check: layer %d: SGLang's router returned no picks for the "
+            "launch's FFN input rows (route_same_input)",
+            L.i,
+        )
         return None
     return ids, weights, getattr(out, "router_logits", None)
+
+
+def _routes(L) -> bool:
+    """Whether the layer's FFN is a MoE with a router: its ``mlp`` has a top-k (the
+    one ``reference`` hooks)."""
+    return getattr(getattr(L.module, "mlp", None), "topk", None) is not None
+
+
+def _same_input(L, W: int, S: int, ref: dict, fed) -> tuple:
+    """A verify step's MoE layer on this rank: the experts the launch routed its rows
+    to (``moe_slots``) against SGLang's router on the launch's own FFN input rows
+    ``fed``: (the launch's routing, (the router's answer, the step's values, each
+    row's)). The comparison is None where there is none to make, and why is logged
+    as an error of the layer, each time: SGLang's layer left no picks of its own
+    top-k (then nothing of the launch's routing is read either: None), its FFN input
+    rows were not seen (``fed`` is None), or its router gives no answer for the
+    launch's rows (``_route_again`` says why)."""
+    if "route" not in ref:
+        logger.error(
+            "monokernel check: layer %d: SGLang's layer left no picks of its top-k "
+            "(no hook on it, no call of it, or a call that returned none): the "
+            "launch's routing is not compared",
+            L.i,
+        )
+        return None, None
+    mine = moe_slots(L, W, S)
+    if fed is None:
+        logger.error(
+            "monokernel check: layer %d: the FFN input rows of SGLang's layer "
+            "were not seen: its router is not asked for the launch's rows",
+            L.i,
+        )
+        return mine, None
+    again = _route_again(L, fed, ref)
+    if again is None:
+        return mine, None
+    values, rows = _route(mine, again[:2])
+    return mine, (again, values, rows)
+
+
+def _parted(L, mine: tuple, answer: tuple, rank: int):
+    """Each row's ``gap89`` on SGLang's router's logits for the launch's rows (None
+    where its answer has no logits). A row that leaves out one of that router's 8
+    experts is logged with both sets and the two keys at its boundary, on the rank
+    it parts on (a rank other than 0 is named)."""
+    again, _, rows = answer
+    if again[2] is None:
+        return None
+    gap, k8, k9, e8, e9 = _gap89(L, again[2])
+    theirs = again[0].long().sort(dim=1).values
+    ours = mine[0].long().sort(dim=1).values
+    where = "" if rank == 0 else f" on rank {rank}"
+    for s, left_out in enumerate(rows["route.missed"]):
+        if left_out:
+            logger.info(
+                "monokernel check layer %d row %d%s: on its own FFN input the "
+                "launch routes to %s, SGLang's router to %s; SGLang's keys "
+                "at the boundary: 8th %.9g (expert %d), 9th %.9g (expert %d)",
+                L.i,
+                s,
+                where,
+                ours[s].tolist(),
+                theirs[s].tolist(),
+                k8[s].item(),
+                e8[s].item(),
+                k9[s].item(),
+                e9[s].item(),
+            )
+    return gap
+
+
+def _missed_over_ranks(answer, device) -> list:
+    """Each rank's ``route_same_input_missed`` of a verify step's MoE layer
+    (collective): the most of SGLang's router's 8 experts a row of the step leaves
+    out on that rank, each rank against the router's answer for its own launch's
+    rows (``_same_input``'s ``answer``). Not a number for a rank without one."""
+    if answer is None:
+        mine = float("nan")
+    else:
+        mine = float(max(answer[2]["route.missed"]))
+    got = _gather(torch.tensor([mine], dtype=torch.float32, device=device))
+    return got[:, 0].tolist()
 
 
 def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
@@ -511,7 +604,8 @@ def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
 # step's KDA state: the verify scratch (``inter_rec``, ``inter_conv``) and how far
 # the launch moved the committed state (``committed``, which must be 0); of a MoE's
 # routing of the launch's own FFN input rows, the most of SGLang's 8 experts a row
-# leaves out (``route_same_input_missed``, which must be 0)
+# leaves out (``route_same_input_missed``, which must be 0, and is not a number
+# where SGLang's router gives no answer)
 REPORTED = {
     "kda": (
         "streams",
@@ -587,6 +681,54 @@ def _by_row(a: torch.Tensor, b: torch.Tensor, rows: int) -> list:
     return ((a - b).norm(dim=1) / b.norm(dim=1).clamp_min(1e-30)).tolist()
 
 
+def _gather(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as each rank of the TP group holds it, [ranks, ...] (collective: every
+    rank calls it, with a tensor of the same shape)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    p = get_parallel()
+    parts = [torch.empty_like(t) for _ in range(p.tp_size)]
+    torch.distributed.all_gather(parts, t, group=p.tp_group.device_group)
+    return torch.stack(parts)
+
+
+def _worst(values: list, least: bool = False) -> float:
+    """The largest of ``values`` (the smallest with ``least``), and not a number
+    where one of them is not one: a rank that could not compare is the worst."""
+    if any(v != v for v in values):
+        return float("nan")
+    return min(values) if least else max(values)
+
+
+def _scratch_over_ranks(regions: dict, ref: dict, S: int) -> dict:
+    """A verify step's scratch against SGLang's on every rank (collective). The KDA
+    heads are split over the TP group, and a rank's scratch holds the heads that
+    rank holds: each rank compares its own. Name -> (the worst of the ranks'
+    cosine, rel and max_abs, each row's largest rel over the ranks, each rank's
+    rel over the step's rows)."""
+    names = list(regions)
+    mine = []
+    for name in names:
+        t, idx = regions[name]
+        m = _metrics(t[idx], ref[name])
+        own = [m.get(k, float("nan")) for k in ("cosine", "rel", "max_abs")]
+        mine.append(own + _by_row(t[idx], ref[name], S))
+    # the values are f32 already: they cross the ranks as they are
+    device = regions[names[0]][0].device
+    got = _gather(torch.tensor(mine, dtype=torch.float32, device=device))
+    over = {}
+    for j, name in enumerate(names):
+        cosine, rel, max_abs = (got[:, j, k].tolist() for k in range(3))
+        worst = {
+            "cosine": _worst(cosine, least=True),
+            "rel": _worst(rel),
+            "max_abs": _worst(max_abs),
+        }
+        by_row = [_worst(row) for row in got[:, j, 3:].t().tolist()]
+        over[name] = (worst, by_row, rel)
+    return over
+
+
 def _report_rows(
     L,
     S: int,
@@ -595,6 +737,7 @@ def _report_rows(
     ref: dict,
     regions: dict,
     more: dict,
+    scratch: dict,
 ) -> None:
     """A verify step's distances by row (a request's rows are its draft tokens, in
     order), one line a layer: the written streams of each row, each of the four
@@ -602,7 +745,9 @@ def _report_rows(
     verify scratch after each row, and what SGLang's layer did to the committed
     state (which the check put back). The streams' distances come with the share
     of values that differ as bf16. ``more``: the layer's other values by row (its
-    FFN input, its routing), as they are."""
+    FFN input, its routing), as they are. ``scratch``: the verify scratch over
+    the ranks (``_scratch_over_ranks``): a row's distance is the largest of the
+    ranks', and ``rel_by_rank`` gives each rank's over the step's rows."""
     config = isa_module("config")
     HC, HIDDEN = config.HC_MULT, config.HIDDEN
     a, b = streams.float().reshape(S, -1), ref["streams"].float().reshape(S, -1)
@@ -619,7 +764,10 @@ def _report_rows(
             _bf16_differ(a[:, j], b[:, j])[0] for j in range(HC)
         ]
     for name, (t, idx) in regions.items():
-        detail[f"{name}.rel"] = _by_row(t[idx], ref[name], S)
+        if name in scratch:
+            _, detail[f"{name}.rel"], detail[f"{name}.rel_by_rank"] = scratch[name]
+        else:
+            detail[f"{name}.rel"] = _by_row(t[idx], ref[name], S)
     detail.update(more)
     if "rolled" in ref:
         # how far SGLang's layer left the committed state from where it found it
@@ -650,6 +798,7 @@ def compare(
 ) -> None:
     from sglang.srt.runtime_context import get_parallel
 
+    rank = get_parallel().tp_rank
     x32 = dense_mlp_fp32(L, out[0].shape[0], S) if L.kind == "dense" else None
     moved = None
     if "committed" in ref:
@@ -662,63 +811,71 @@ def compare(
                 L.i,
                 moved,
             )
-    if get_parallel().tp_rank != 0:
+    # a verify step's KDA scratch: every rank compares the heads it holds, before
+    # any but rank 0 leaves (the ranks meet in one collective a layer)
+    regions, scratch = None, {}
+    if verify > 1 and L.kda:
+        regions = _regions(L, forward_batch, S, state_idx, verify)
+        scratch = _scratch_over_ranks(regions, ref, S)
+    # a verify step's MoE: with the experts split over the ranks every rank routes
+    # for itself, so every rank asks SGLang's router with its own launch's FFN
+    # input rows, and the ranks meet once more a layer
+    routes = verify > 1 and _routes(L)
+    fed = None
+    if "mlp_in" in ref and (routes or rank == 0):
+        fed = ffn_input(L, out[0].shape[0], S)
+    mine, answer, gap, by_rank = None, None, None, None
+    if routes:
+        mine, answer = _same_input(L, out[0].shape[0], S, ref, fed)
+        if answer is not None:
+            gap = _parted(L, mine, answer, rank)
+        by_rank = _missed_over_ranks(answer, streams.device)
+    if rank != 0:
         return
     outputs = _outputs("streams", streams, ref["streams"])
-    outputs["streams"]["bf16_diff"] = _bf16_differ(streams, ref["streams"])[0]
-    regions = _regions(L, forward_batch, S, state_idx, verify)
+    if verify > 1:
+        # a verify step's line; a decode step's names the three distances only
+        outputs["streams"]["bf16_diff"] = _bf16_differ(streams, ref["streams"])[0]
+    if regions is None:
+        regions = _regions(L, forward_batch, S, state_idx, verify)
     for name, (t, idx) in regions.items():
-        outputs.update(_outputs(name, t[idx], ref[name]))
+        if name in scratch:
+            # the worst of the ranks: what is judged, and what a violation names
+            outputs[name] = scratch[name][0]
+        else:
+            outputs.update(_outputs(name, t[idx], ref[name]))
     if moved is not None:
         outputs["committed"] = {"max_abs": moved}
     more = {}
-    fed = None
     if x32 is not None:
         outputs["x_vs_fp32"] = _metrics(out[0][:S], x32)
     if "mlp_in" in ref:
         # the launch's FFN input rows against the rows SGLang's MLP or MoE got
-        fed = ffn_input(L, out[0].shape[0], S)
         outputs["mlp_in"] = _metrics(fed, ref["mlp_in"])
         if verify > 1:
             outputs["mlp_in"]["bf16_diff"] = _bf16_differ(fed, ref["mlp_in"])[0]
             more["mlp_in.rel"] = _by_row(fed, ref["mlp_in"], S)
             more["mlp_in.bf16_diff"] = _bf16_differ(fed, ref["mlp_in"], S)
-    if "route" in ref:
-        mine = moe_slots(L, out[0].shape[0], S)
+    if mine is not None:
         # against SGLang's layer's own picks, made on ITS FFN input rows
         outputs["route"], rows = _route(mine, ref["route"])
         more.update(rows)
         if ref.get("route_logits") is not None:
             more["route.gap89"] = _gap89(L, ref["route_logits"])[0]
-        # against SGLang's router on the LAUNCH's FFN input rows
-        again = None if fed is None else _route_again(L, fed, ref)
-        if again is not None:
-            outputs["route_same_input"], rows = _route(mine, again[:2])
-            # the most of that router's 8 experts a row of the step leaves out
-            missed = max(rows["route.missed"])
-            outputs["route_same_input_missed"] = {"max_abs": float(missed)}
-            for name, values in rows.items():
-                more[name.replace("route.", "route_same_input.", 1)] = values
-            if again[2] is not None:
-                gap, k8, k9, e8, e9 = _gap89(L, again[2])
-                more["route_same_input.gap89"] = gap
-                theirs = again[0].long().sort(dim=1).values
-                ours = mine[0].long().sort(dim=1).values
-                for s, missed in enumerate(rows["route.missed"]):
-                    if missed:
-                        logger.info(
-                            "monokernel check layer %d row %d: on its own FFN input the "
-                            "launch routes to %s, SGLang's router to %s; SGLang's keys "
-                            "at the boundary: 8th %.9g (expert %d), 9th %.9g (expert %d)",
-                            L.i,
-                            s,
-                            ours[s].tolist(),
-                            theirs[s].tolist(),
-                            k8[s].item(),
-                            e8[s].item(),
-                            k9[s].item(),
-                            e9[s].item(),
-                        )
+    if answer is not None:
+        # against SGLang's router on the LAUNCH's FFN input rows, on this rank
+        _, outputs["route_same_input"], rows = answer
+        for name, values in rows.items():
+            more[name.replace("route.", "route_same_input.", 1)] = values
+        if gap is not None:
+            more["route_same_input.gap89"] = gap
+    if by_rank is not None:
+        # the most of that router's 8 experts a row of the step leaves out, on the
+        # rank that leaves out most. A rank without an answer of the router (each
+        # says why, ``_same_input``) is not a number, and so is the layer's value,
+        # which is past its bound: the bound is not skipped in silence
+        outputs["route_same_input_missed"] = {"max_abs": _worst(by_rank)}
+        more["route_same_input.missed_by_rank"] = by_rank
     values = {
         f"{L.kind}.{out}.{metric}": v
         for out, ms in outputs.items()
@@ -731,7 +888,7 @@ def compare(
         values,
     )
     if verify > 1:
-        _report_rows(L, S, verify, streams, ref, regions, more)
+        _report_rows(L, S, verify, streams, ref, regions, more, scratch)
 
 
 def tail_fp32(owed, g_norm, eps: float, w_head) -> torch.Tensor:

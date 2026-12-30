@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The GLM-5.3-Flash gfx942 launch's timeline marks on CPU: the names the kernel
 marks are the layout's (``layout.TL_MARKS``), and the reader of a timeline build's
 rows (``test/kernels/glm53_flash/timeline_gfx942.py``) reduces rows of known ticks to

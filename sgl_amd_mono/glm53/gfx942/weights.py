@@ -37,6 +37,10 @@ _FP8 = getattr(torch, FP8_DTYPE)
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/models/deepseek_v2.py": (
+        "model",
+        "embed_tokens",
+        "norm",
+        "lm_head",
         "self_attn",
         "mlp",
         "input_layernorm",
@@ -107,11 +111,6 @@ SGLANG_READS = {
     "srt/layers/quantization/unquant.py": ("_aiter_runner",),
     "srt/layers/moe/fused_moe_triton/layer.py|srt/layers/quantization/unquant.py": (
         "_skip_aiter_moe_shuffle",
-    ),
-    "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
-        "is_shuffled",
-        "w13_weight_scale",
-        "w2_weight_scale",
     ),
 }
 
