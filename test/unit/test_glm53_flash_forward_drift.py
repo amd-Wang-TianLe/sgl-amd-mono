@@ -11,8 +11,10 @@ moves the four streams in and out through the batch's residual stream.
 ``SGLANG_READS`` catches a rename. It cannot catch a parameter that moved, a loop
 that hands its layers something else, or a layer that returns something else: those
 give wrong tokens on routed steps and right tokens everywhere else. So the layer's
-parameters are pinned by name and place, and the functions by source digest. A
-digest fails on any change, including a comment.
+parameters are pinned by name and place, and the functions by a digest of their
+parsed source (``ast_drift.ast_digest``): comments, docstrings and formatting are
+stripped first, so a digest fails on any change of a function's code and on no
+change of those alone.
 
 Around the layers a routed step stands in for SGLang's own forward on both ISAs
 (``sgl_amd_mono/glm53_flash/spec.py``): ``_Built.forward`` for the model's outer
@@ -36,16 +38,21 @@ affected, update that code if it is, then put the new digest here, in the same
 commit. Never put a digest here without that reading.
 """
 
-import hashlib
 import inspect
 
+import ast_drift
 import pytest
-from sglang.srt.layers.layer_boundary.residual import batch
 from sglang.srt.models import glm5_next
 
 FILE = "sgl_amd_mono/glm53_flash/gfx942/forward.py"
 MIRROR = f"{FILE}'s Built._own_layer"
 SPEC = "sgl_amd_mono/glm53_flash/spec.py"
+
+# where the pinned functions are defined, under ``sglang/``: the model's classes,
+# and the functions of the residual batch module
+MODEL_FILE = "srt/models/glm5_next.py"
+BATCH_FILE = "srt/layers/layer_boundary/residual/batch.py"
+BATCH = "sglang.srt.layers.layer_boundary.residual.batch"
 
 # what ``_own_layer`` passes the layer, in the model's loop's order: these by place
 POSITIONAL = (
@@ -58,43 +65,45 @@ POSITIONAL = (
 # and this by name
 KEYWORD = "prev_topk_indices"
 
-# function -> sha256 prefix of inspect.getsource, the code that stands in for it or
-# calls it, and what of the function that code depends on (the failure names both)
+# (a class of the model's file or the residual batch module, a method that class
+# defines itself or a function of that module) -> the sha256 prefix of its
+# normalized AST, the code that stands in for it or calls it, and what of the
+# function that code depends on (the failure names both)
 PINNED = {
-    (glm5_next.Glm5NextModel, "forward"): (
-        "a466b2ff24b83e45",
+    ("Glm5NextModel", "forward"): (
+        "703f2204932ac758",
         MIRROR,
         "the loop over the layers: the two allocators it makes and their sizes, the "
         "arguments it calls a layer with and their order, the top-k it passes from "
         "one layer to the next",
     ),
-    (glm5_next.Glm5NextDecoderLayer, "forward"): (
-        "a2b273d80f7537d8",
+    ("Glm5NextDecoderLayer", "forward"): (
+        "6f14264502c7ec68",
         MIRROR,
         "the layer: it takes the batch's written streams and returns (its own four "
         "streams with its residual update written, its top-k)",
     ),
-    (glm5_next.Glm5NextDecoderLayer, "_run_attn"): (
-        "e391df078cf3c6eb",
+    ("Glm5NextDecoderLayer", "_run_attn"): (
+        "91db8c75271178fb",
         MIRROR,
         "a KDA or dense layer returns no top-k, so the layer after a launch is "
         "passed none; its layer-split KV prefetch acts only on context-parallel "
         "extend batches, never on a verify step, so a launch may skip it",
     ),
-    (batch, "set_written"): (
-        "f2415c6cc7ea96be",
+    (BATCH, "set_written"): (
+        "61bd8ac4a14b9ab7",
         MIRROR,
         "how a launch's output becomes the batch's written residual stream before "
         "the layer",
     ),
-    (batch, "take_output"): (
-        "33e9b02cedc6f0f0",
+    (BATCH, "take_output"): (
+        "af9b856199a3fe3f",
         MIRROR,
         "how the layer's streams are taken back once its residual update is "
         "written (it raises on a pending one)",
     ),
-    (glm5_next.Glm5NextForConditionalGeneration, "forward"): (
-        "23a3ccde1063a994",
+    ("Glm5NextForConditionalGeneration", "forward"): (
+        "3d512418e2b726eb",
         f"{SPEC}'s _Built.forward",
         "the model's outer forward: the input-scattered context it calls the model "
         "in, and what it hands the logits processor (the tokens, the model's hidden "
@@ -102,16 +111,16 @@ PINNED = {
         "input embeds a routed step leaves to SGLang; the spec refuses a model with "
         "mrope positions at startup",
     ),
-    (batch, "complete_output"): (
-        "07e9db3b0a9bb92f",
+    (BATCH, "complete_output"): (
+        "917d4c07cdedc9e3",
         f"{SPEC}'s normed_rows and the tail launch (_Built._backbone)",
         "the model's forward completes the last layer's output and keeps its "
         "residual update pending for the final norm: both build that pair "
         "themselves from the last layer's owed output (the owed post applied, the "
         "four streams contracted)",
     ),
-    (batch, "final_norm"): (
-        "242e96d61e14bc1e",
+    (BATCH, "final_norm"): (
+        "f914d8c9d47b15b7",
         f"{SPEC}'s normed_rows and the tail launch (_Built._backbone)",
         "the model's last call: it clears the batch's residual stream, which "
         "_backbone does itself, then adds the pending update and applies the "
@@ -121,8 +130,11 @@ PINNED = {
 }
 
 
-def _name(owner, function: str) -> str:
-    return f"{getattr(owner, '__qualname__', owner.__name__)}.{function}"
+def _where(owner: str, function: str) -> tuple:
+    """(the file under ``sglang/``, the name ``ast_drift`` knows the function by)."""
+    if owner == BATCH:
+        return BATCH_FILE, function
+    return MODEL_FILE, f"{owner}.{function}"
 
 
 def test_the_layer_takes_the_mixed_step_s_arguments_where_it_passes_them():
@@ -146,17 +158,12 @@ def test_the_layer_takes_the_mixed_step_s_arguments_where_it_passes_them():
     )
 
 
-@pytest.mark.parametrize(
-    ("owner", "function"),
-    sorted(PINNED, key=lambda k: _name(*k)),
-    ids=lambda p: p if isinstance(p, str) else getattr(p, "__name__", str(p)),
-)
+@pytest.mark.parametrize(("owner", "function"), sorted(PINNED))
 def test_what_the_mixed_step_takes_from_sglang_has_not_drifted(owner, function):
     want, mirror, depends = PINNED[owner, function]
-    src = inspect.getsource(getattr(owner, function))
-    got = hashlib.sha256(src.encode()).hexdigest()[:16]
+    got = ast_drift.ast_digest(*_where(owner, function))
     assert got == want, (
-        f"SGLang's {_name(owner, function)} changed ({want} -> {got}). "
+        f"SGLang's {owner}.{function} changed ({want} -> {got}). "
         f"GLM-5.3-Flash's routed step (the mixed step on gfx942 / MI300X) depends "
         f"on it: {mirror} takes from it {depends}. Read the SGLang diff next to "
         f"that code (for _own_layer, _leave and _enter in {FILE} as well), update "
