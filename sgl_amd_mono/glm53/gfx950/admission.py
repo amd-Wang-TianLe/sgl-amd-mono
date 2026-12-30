@@ -3,9 +3,9 @@
 why a setup is refused.
 
 ``glm53/spec.py`` takes these names from the directory of the process's ISA
-(``glm53.isa("admission")``): the widths and TP sizes, the reasons that depend on the
-ISA's kernels, and the build. ``gfx942/admission.py`` has gfx942's under the same
-names.
+(``glm53.target.isa_module("admission")``): the widths and TP sizes, the reasons that
+depend on the ISA's kernels, and the build. ``gfx942/admission.py`` has gfx942's
+under the same names.
 
 On gfx950 every layer is a launch, layer 0 from the step's tokens, on the FP8
 block-128 or the MXFP4 checkpoint, with SGLang's gfx950 fused DSA indexer.

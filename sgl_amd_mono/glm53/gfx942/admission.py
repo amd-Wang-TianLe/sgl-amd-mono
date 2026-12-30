@@ -16,9 +16,9 @@ all-reduce give. The NextN (MTP draft) layer's steps are not launches on gfx942:
 draft runs SGLang's forward (``glm53/draft.py``).
 
 ``glm53/spec.py`` takes these names from the directory of the process's ISA
-(``glm53.isa("admission")``; ``gfx950/admission.py`` has gfx950's under the same
-names). ``config_reasons`` and ``model_reasons`` are gfx942's part of the spec's
-``config_disable_reasons`` and ``model_disable_reasons``. SGLang collects every
+(``glm53.target.isa_module("admission")``; ``gfx950/admission.py`` has gfx950's under
+the same names). ``config_reasons`` and ``model_reasons`` are gfx942's part of the
+spec's ``config_disable_reasons`` and ``model_disable_reasons``. SGLang collects every
 rank's reasons before a launch is built and refuses the start on all ranks when one
 has any, so nothing here raises: a condition that does not hold is a reason.
 """

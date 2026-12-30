@@ -26,10 +26,11 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.glm53 import ISA, check, isa
+from sgl_amd_mono.glm53 import check
 from sgl_amd_mono.glm53 import spec as glm53
 from sgl_amd_mono.glm53.config import HF_CONFIG
 from sgl_amd_mono.glm53.gfx950.weights import rope_tables
+from sgl_amd_mono.glm53.target import ISA, isa_module
 
 # The spec lists the ISA its process builds for alone, with that ISA's widths, TP
 # sizes and checkpoints: these are gfx950's (gfx942's are test_glm53_gfx942_*.py,
@@ -706,7 +707,9 @@ def test_the_layer_check_reports_the_scored_count_where_the_scales_were_poisoned
     # layer's) topk_own is that count; after one that restored them (the NextN
     # layer's, run after the launch) it is the keys of the step SGLang selects that a
     # row lacks
-    monkeypatch.setattr(isa("admission"), "OWN_KEYS_FROM_SCORES", True, raising=False)
+    monkeypatch.setattr(
+        isa_module("admission"), "OWN_KEYS_FROM_SCORES", True, raising=False
+    )
     messages = _compared(monkeypatch, caplog)
     line, violation = messages("layer", True)
     assert "layer.topk_own.max_abs=1" in line
@@ -722,7 +725,9 @@ def test_the_layer_check_keeps_the_selected_count_where_the_isa_does_not_ask(
     # keeps the keys of the step SGLang selects that a row lacks, also after a
     # reference that left the scales poisoned: 0 on this step, whose rows attend
     # under 2,048 keys
-    monkeypatch.setattr(isa("admission"), "OWN_KEYS_FROM_SCORES", False, raising=False)
+    monkeypatch.setattr(
+        isa_module("admission"), "OWN_KEYS_FROM_SCORES", False, raising=False
+    )
     messages = _compared(monkeypatch, caplog)
     (line,) = messages("layer", True)
     assert "layer.topk_own.max_abs=0" in line

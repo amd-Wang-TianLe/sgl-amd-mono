@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.3 on gfx942: the shapes and constants the kernels build in
-(``gfx942/config.py``) are the checkpoint's (``glm53.HF_CONFIG``, which the spec holds
-a served config to), at the TP size the profile is written for; and the two that no
-config field carries are the FP8 checkpoint's and the index cache writer's."""
+(``gfx942/config.py``) are the checkpoint's (``glm53.config.HF_CONFIG``, which the
+spec holds a served config to), at the TP size the profile is written for; and the
+two that no config field carries are the FP8 checkpoint's and the index cache
+writer's."""
 
-from sgl_amd_mono.glm53 import HF_CONFIG as HF
+from sgl_amd_mono.glm53.config import HF_CONFIG as HF
 from sgl_amd_mono.glm53.gfx942 import config as C
 
 

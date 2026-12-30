@@ -70,17 +70,17 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.glm53 import ISA, isa
 from sgl_amd_mono.glm53.config import HF_CONFIG
+from sgl_amd_mono.glm53.target import ISA, isa_module
 
 logger = logging.getLogger(__name__)
 
 # The kernel widths, the rows of a step the launches take and the TP sizes, as the
 # ISA's directory has them (``admission``; gfx942: fewer widths, TP8 alone). A step
 # of fewer rows runs at the next width, the rest pad rows
-WIDTHS = isa("admission").WIDTHS
-ROWS = isa("admission").ROWS
-TP_SIZES = isa("admission").TP_SIZES
+WIDTHS = isa_module("admission").WIDTHS
+ROWS = isa_module("admission").ROWS
+TP_SIZES = isa_module("admission").TP_SIZES
 # At TP2 the indexer faults below width 4. Only the A4W4 target has wider launches
 # at TP2; the ordinary decode and NextN paths stay at width 4. At TP4 a 16-row
 # launch outgrows the LDS, so a step past 12 rows runs SGLang's path.
@@ -368,7 +368,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     if cfg.enable_lmcache or cfg.enable_flexkv or cfg.disaggregation_decode_enable_offload_kvcache:  # fmt: skip
         reasons.append("KV offload other than HiCache")
     # the checkpoints the ISA's kernels run, and what else the ISA refuses
-    reasons += isa("admission").config_reasons(cfg, hf_config)
+    reasons += isa_module("admission").config_reasons(cfg, hf_config)
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
     return reasons
@@ -377,7 +377,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sglang.srt.runtime_context import get_parallel
 
-    admission, weights = isa("admission"), isa("weights")
+    admission, weights = isa_module("admission"), isa_module("weights")
     p = get_parallel()
     # why the launches cannot read the layers they run, as loaded
     reasons = admission.model_reasons(model, hf_config, p.tp_size)
@@ -438,7 +438,7 @@ class _Built:
         context_len,
         epochs=None,
     ):
-        Glm53Step = isa("runner").Glm53Step
+        Glm53Step = isa_module("runner").Glm53Step
         self.lm, self.model = lm, lm.model
         self._layers, self.runtimes, self.heads = layers, runtimes, heads
         # per width, the guard blocks of its runtimes: a step advances them at once
@@ -561,7 +561,7 @@ class _Built:
     def _bind(L: _Layer, kv_dtype: torch.dtype) -> None:
         from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
-        runner = isa("runner")
+        runner = isa_module("runner")
         KV_ROW, INDEX_PAGE_TOKENS = runner.KV_ROW, runner.INDEX_PAGE_TOKENS
         pool = get_token_to_kv_pool()
         # every launch: the getter waits for HiCache's H2D load of the layer
@@ -631,13 +631,13 @@ def _fp8_layout(layers: dict) -> bool:
 def _build(model, hf_config, ctx) -> _Built:
     """The ISA's build (``admission.build``): every layer a launch from the step's
     tokens (``_build_every_layer``), or gfx942's (``mixed.build``)."""
-    return isa("admission").build(model, hf_config, ctx)
+    return isa_module("admission").build(model, hf_config, ctx)
 
 
 def _build_every_layer(model, hf_config, ctx) -> _Built:
     from sglang.srt.runtime_context import get_parallel, get_spec
 
-    weights = isa("weights")
+    weights = isa_module("weights")
     embedding, head_weights = weights.embedding, weights.head_weights
     layer_weights, rope_tables = weights.layer_weights, weights.rope_tables
     p = get_parallel()
@@ -745,8 +745,8 @@ def _launches(
 
     from sgl_amd_mono.common import guard
 
-    runner = isa("runner")
-    INDEX_KEYS_PER_TASK = isa("layout").INDEX_KEYS_PER_TASK
+    runner = isa_module("runner")
+    INDEX_KEYS_PER_TASK = isa_module("layout").INDEX_KEYS_PER_TASK
     Glm53Build, Glm53Epochs = runner.Glm53Build, runner.Glm53Epochs
     Glm53HeadOp, Glm53LayerOp = runner.Glm53HeadOp, runner.Glm53LayerOp
     Glm53Runtime = runner.Glm53Runtime

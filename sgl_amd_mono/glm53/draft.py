@@ -68,11 +68,11 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.glm53 import ISA, isa
 from sgl_amd_mono.glm53 import spec as target
+from sgl_amd_mono.glm53.target import ISA, isa_module
 
 logger = logging.getLogger(__name__)
-HIDDEN = isa("config").HIDDEN
+HIDDEN = isa_module("config").HIDDEN
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
