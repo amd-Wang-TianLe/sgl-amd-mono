@@ -149,12 +149,14 @@ def launch_scores(runtime, rows: int) -> torch.Tensor:
 
 def split_scores(runtime) -> bool:
     """Whether the runtime's launch splits its rows among the ranks for index scoring:
-    where the ISA's layout has the split (``index_rank_rows``) and gives a rank fewer
-    rows than the launch's. Of a runtime whose launches run the indexer: only the
-    launch's rows and the TP size are read here."""
-    rank_rows = getattr(isa_module("layout"), "index_rank_rows", None)
+    where the ISA's admission says its launches do (``INDEX_SCORES_BY_RANK``) and its
+    layout gives a rank fewer rows than the launch's (``index_rank_rows``). Of a
+    runtime whose launches run the indexer: only the launch's rows and the TP size are
+    read here."""
+    if not isa_module("admission").INDEX_SCORES_BY_RANK:
+        return False
     key = runtime.key
-    return rank_rows is not None and rank_rows(key.rows, key.tp) < key.rows
+    return isa_module("layout").index_rank_rows(key.rows, key.tp) < key.rows
 
 
 def scored_rows(runtime, S: int) -> list:

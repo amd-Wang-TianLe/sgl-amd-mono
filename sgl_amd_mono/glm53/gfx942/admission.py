@@ -81,6 +81,10 @@ OWN_KEYS_FROM_SCORES = True
 # the launch's side alone carries the stream's rounding, the coarser step wherever the
 # FFN input is many times the MLP's output
 STOCK_OFF_THE_STREAM = True
+# A launch that runs its indexer scores each row on one rank where the layout deals
+# the rows to the ranks (``layout.index_rank_rows``, ``index_row_rank``): check mode
+# then reads on a rank the scores of that rank's rows (``check.split_scores``)
+INDEX_SCORES_BY_RANK = True
 
 
 def kernel_layers(layers) -> list[int]:

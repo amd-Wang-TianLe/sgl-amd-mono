@@ -36,6 +36,9 @@ OWN_KEYS_FROM_SCORES = False
 # residual add has rounded (``dense.excess``, ``check.dense_excess``); gfx942 reads
 # SGLang's off the stream too
 STOCK_OFF_THE_STREAM = False
+# Every rank scores every row of a launch that runs its indexer; gfx942 deals the
+# rows to the ranks (``check.split_scores``)
+INDEX_SCORES_BY_RANK = False
 
 
 def quant_reason(quant: dict) -> Optional[str]:

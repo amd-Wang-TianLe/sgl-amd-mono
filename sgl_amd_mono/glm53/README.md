@@ -235,8 +235,9 @@ bits of 4-row launches on the same rows, the order of each row's top-k list incl
 A server with MTP runs no 2-row launch, its target's verify steps being 4 rows or more: a 2-row launch is a decode
 step of one or two requests of a server without MTP.
 
-Tests: `test/unit/test_glm53_gfx942_*.py` (CPU; the budget test compiles the tightest launch of each kind for gfx942
-without a GPU), `test/unit/test_glm53_forward_drift.py` (the digests of the SGLang forward `gfx942/forward.py` reproduces), and
+Tests: `test/unit/test_glm53_gfx942_*.py` (CPU; the budget test compiles, for gfx942 without a GPU, the tightest launch
+of each kind up to 8 rows and each kind's launches at 12 and 16 rows), `test/unit/test_glm53_forward_drift.py` (the
+digests of the SGLang forward `gfx942/forward.py` reproduces), and
 `test/kernels/test_glm53_gfx942_compile.py` (every launch compiled for gfx942, without a GPU, in minutes: run it with
 a change to the gfx942 kernel, `common/ops.py` or the FlyDSL release).
 
