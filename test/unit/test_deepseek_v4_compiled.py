@@ -8,8 +8,8 @@ server without decode graphs. The hosts below hold their launchers behind
 the step's attention metadata, and of two requests a step the ``post`` launch and
 the draft's one FFN launch. (The assembled span launches compile in their assembler.)
 
-AITER's ``_run_compiled`` and the kernel modules are stood in for: a CPU job has
-neither, and nothing is compiled or launched here.
+``flydsl.compiler.compile`` and the kernel modules are stood in for: nothing is
+compiled or launched here.
 """
 
 import importlib.util
@@ -27,7 +27,6 @@ from sgl_amd_mono.deepseek_v4 import compiled
 
 PACKAGE = Path(sgl_amd_mono.__file__).parent / "deepseek_v4"
 BASE = "sgl_amd_mono.deepseek_v4"
-SHIM = "aiter.ops.flydsl.kernels.tensor_shim"
 STREAM = "the step's stream"
 
 
@@ -45,18 +44,60 @@ class Launcher:
 
 @pytest.fixture
 def dispatched(monkeypatch):
-    """AITER's ``_run_compiled`` stood in for: every (launcher, arguments, whether
-    FlyDSL's compile-only mode was on) it was called with."""
-    calls = []
-    for name in ("aiter", "aiter.ops", "aiter.ops.flydsl", "aiter.ops.flydsl.kernels"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    shim = types.ModuleType(SHIM)
-    shim._run_compiled = lambda exe, *args: calls.append(
-        (exe, args, os.environ.get("COMPILE_ONLY") == "1")
-    )
-    monkeypatch.setitem(sys.modules, SHIM, shim)
+    """``flydsl.compiler.compile`` stood in for: records every ``compile_only=True``
+    compilation in ``compiled`` and every ``CompiledFunction`` invocation in ``runs``."""
+    compiled_calls = []
+    runs = []
+    try:
+        import flydsl.compiler as flyc
+        from flydsl.expr.typing import Stream
+        from flydsl.utils import env as _flydsl_env  # noqa: F401
+    except ImportError:
+        for name in (
+            "flydsl",
+            "flydsl.compiler",
+            "flydsl.expr",
+            "flydsl.expr.typing",
+            "flydsl.utils",
+            "flydsl.utils.env",
+        ):
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        flyc = sys.modules["flydsl.compiler"]
+
+        class Stream:
+            def __init__(self, value=None):
+                self.value = value
+
+        class _CompileEnv:
+            @property
+            def compile_only(self) -> bool:
+                return os.environ.get("COMPILE_ONLY", "").lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                )
+
+        sys.modules["flydsl.expr.typing"].Stream = Stream
+        sys.modules["flydsl.utils.env"].compile = _CompileEnv()
+        sys.modules["flydsl.utils"].env = sys.modules["flydsl.utils.env"]
+        sys.modules["flydsl"].compiler = flyc
+        sys.modules["flydsl"].expr = sys.modules["flydsl.expr"]
+        sys.modules["flydsl"].utils = sys.modules["flydsl.utils"]
+        sys.modules["flydsl.expr"].typing = sys.modules["flydsl.expr.typing"]
+
+    def fake_compile(target, *args, compile_only=False, **kwargs):
+        assert compile_only is True
+        compiled_calls.append((target, args, kwargs))
+
+        def _compiled(*call_args):
+            runs.append((target, call_args))
+
+        return _compiled
+
+    monkeypatch.setattr(flyc, "compile", fake_compile, raising=False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: STREAM)
-    return calls
+    return NS(compiled=compiled_calls, runs=runs, Stream=Stream)
 
 
 def _load(monkeypatch, rel: str, name: str, fakes: dict):
@@ -102,18 +143,16 @@ def _pointers(*tensors) -> tuple:
 # ---------------------------------------------------------------------------------
 # the dispatch itself
 # ---------------------------------------------------------------------------------
-def test_a_launch_goes_through_aiters_compiled_dispatch_with_the_stream_last(
-    dispatched,
-):
+def test_a_launch_goes_through_compiled_dispatch_with_the_stream_last(dispatched):
     launcher = Launcher()
     launch = compiled.Launch(launcher)
     assert launch(1, 2, 3, stream=STREAM) is None
     launch(4, 5, 6, stream="another stream")
-    # the launcher itself is what AITER keeps the compiled function on: the same
-    # object at every call, with that call's arguments and stream
-    assert dispatched == [
-        (launcher, (1, 2, 3, STREAM), False),
-        (launcher, (4, 5, 6, "another stream"), False),
+    # compiled once on the launcher, then reused on every call with that call's arguments
+    assert dispatched.compiled == [(launcher, (1, 2, 3, STREAM), {})]
+    assert dispatched.runs == [
+        (launcher, (1, 2, 3, STREAM)),
+        (launcher, (4, 5, 6, "another stream")),
     ]
 
 
@@ -122,19 +161,30 @@ def test_a_launch_needs_its_stream():
         compiled.Launch(Launcher())(1, 2)
 
 
-def test_compile_only_compiles_a_wrapped_launch_and_launches_nothing(dispatched):
-    """``common.precompile.compile_only`` reads the launcher's own parameters and
-    calls the launch in FlyDSL's compile-only mode, where AITER's dispatch compiles
-    without launching."""
+def test_compile_only_compiles_a_wrapped_launch_and_launches_nothing(
+    monkeypatch, dispatched
+):
+    """``common.precompile.compile_only`` compiles via FlyDSL's native
+    ``compile_only=True`` without touching ``COMPILE_ONLY`` in ``os.environ``, and
+    caches the ``CompiledFunction`` so even the first real call does not retrace."""
     from sgl_amd_mono.common.precompile import compile_only
 
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
     launcher = Launcher()
     launch = compiled.Launch(launcher)
     assert launch.func is launcher.func
-    assert "COMPILE_ONLY" not in os.environ
     compile_only(launch)
-    assert dispatched == [(launcher, (0, 0, STREAM), True)]
     assert "COMPILE_ONLY" not in os.environ
+    assert len(dispatched.compiled) == 1
+    target, args, kwargs = dispatched.compiled[0]
+    assert target is launcher and args == (0, 0)
+    assert isinstance(kwargs["stream"], dispatched.Stream)
+    assert kwargs["stream"].value is None
+    assert dispatched.runs == []
+
+    launch(11, 12, stream=STREAM)
+    assert len(dispatched.compiled) == 1
+    assert dispatched.runs == [(launcher, (11, 12, STREAM))]
 
 
 # ---------------------------------------------------------------------------------
@@ -193,7 +243,8 @@ def test_the_drafts_boundary_launch_is_compiled_once(monkeypatch, dispatched):
     want = _pointers(
         x, residual, post, comb, *w, *outs, bnd.mbox, bnd.epoch, bnd.stamps
     )
-    assert dispatched == [(built[0], (*want, STREAM), False)] * 2
+    assert [t for t, _, _ in dispatched.compiled] == [built[0]]
+    assert dispatched.runs == [(built[0], (*want, STREAM))] * 2
 
 
 def _draft_stage(monkeypatch, fakes=None, **stages):
@@ -260,7 +311,8 @@ def test_the_drafts_tail_launch_is_compiled_once(monkeypatch, dispatched, rows):
         *_pointers(residual, post, comb, *w, *out),
         *_pointers(state.mbox, state.epoch, state.stamps),
     )
-    assert dispatched == [(launcher, (*want, STREAM), False)]
+    assert [t for t, _, _ in dispatched.compiled] == [launcher]
+    assert dispatched.runs == [(launcher, (*want, STREAM))]
 
 
 @pytest.mark.parametrize("rows", [6, 12])
@@ -299,7 +351,8 @@ def test_a_draft_stages_ffn_handle_carries_compiled_launches(monkeypatch, dispat
     # called as ``run_ffn`` calls them
     launch(1, 2, stream=STREAM)
     hf.down(3, stream=STREAM)
-    assert dispatched == [(route, (1, 2, STREAM), False), (down, (3, STREAM), False)]
+    assert [t for t, _, _ in dispatched.compiled] == [route, down]
+    assert dispatched.runs == [(route, (1, 2, STREAM)), (down, (3, STREAM))]
 
 
 def test_the_two_request_drafts_ffn_launch_is_compiled_once(monkeypatch, dispatched):
@@ -319,7 +372,8 @@ def test_the_two_request_drafts_ffn_launch_is_compiled_once(monkeypatch, dispatc
     assert key == (12, False, True, 8)
     assert isinstance(launch, compiled.Launch) and launch.launch is launcher
     launch(1, 2, stream=STREAM)  # as ``DraftFfn.run`` calls it
-    assert dispatched == [(launcher, (1, 2, STREAM), False)]
+    assert [t for t, _, _ in dispatched.compiled] == [launcher]
+    assert dispatched.runs == [(launcher, (1, 2, STREAM))]
 
 
 @pytest.mark.parametrize("rows", [6, 12])
@@ -383,7 +437,9 @@ def test_the_two_request_post_launch_is_compiled_once(monkeypatch, dispatched):
     # one kernel a route, shared by the layers' hosts
     assert ph.PostHost(key).launch is host.launch and len(built) == 1
     host.compile()
-    assert dispatched == [(built[0], (0, 0, STREAM), True)]
+    assert len(dispatched.compiled) == 1
+    assert dispatched.compiled[0][:2] == (built[0], (0, 0))
+    assert dispatched.runs == []
 
     ints = lambda n=4: torch.zeros(n, dtype=torch.int32)  # noqa: E731
     host.rt = NS(epoch=ints(), scratch=ints(), sym=11, peers=12, rank=3)
@@ -405,11 +461,12 @@ def test_the_two_request_post_launch_is_compiled_once(monkeypatch, dispatched):
     }
     for _ in range(2):  # two layers' calls: the same compiled launch
         assert host.run("post", handle, ins, {}) == outs
-    for exe, args, compile_only in dispatched[1:]:
-        assert exe is built[0] and not compile_only
+    assert len(dispatched.compiled) == 1
+    assert len(dispatched.runs) == 2
+    for exe, args in dispatched.runs:
+        assert exe is built[0]
         # the runtime's five, the launch's 28 tensors, the stream last
         assert args[2:5] == (11, 12, 3) and args[-1] == STREAM and len(args) == 34
-    assert len(dispatched) == 3
 
 
 def test_the_step_metadata_launch_is_compiled_once_a_layout(monkeypatch, dispatched):
@@ -466,10 +523,11 @@ def test_the_step_metadata_launch_is_compiled_once_a_layout(monkeypatch, dispatc
         "the metadata launch of a verify step",
         "the metadata launch of a draft step",
     ]
-    assert dispatched == [
-        (built[0], (*verify[0], STREAM), False),
-        (built[0], (*verify[1], STREAM), False),
-        (built[1], (*draft, STREAM), False),
+    assert [t for t, _, _ in dispatched.compiled] == [built[0], built[1]]
+    assert dispatched.runs == [
+        (built[0], (*verify[0], STREAM)),
+        (built[0], (*verify[1], STREAM)),
+        (built[1], (*draft, STREAM)),
     ]
 
 
@@ -520,8 +578,10 @@ def test_the_markov_block_launch_is_compiled_once_a_batch(monkeypatch, dispatche
     s.precompile(1)
     runner.run(1, 11, 12)
     runner.run(1, 13, 14)
-    assert dispatched == [
-        (runner.built[1], (0, 0, STREAM), True),
-        (runner.built[1], (11, 12, STREAM), False),
-        (runner.built[1], (13, 14, STREAM), False),
+    assert len(dispatched.compiled) == 1
+    assert dispatched.compiled[0][0] is runner.built[1]
+    assert dispatched.compiled[0][1] == (0, 0)
+    assert dispatched.runs == [
+        (runner.built[1], (11, 12, STREAM)),
+        (runner.built[1], (13, 14, STREAM)),
     ]
