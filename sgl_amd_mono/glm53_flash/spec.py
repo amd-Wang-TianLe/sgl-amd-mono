@@ -2,8 +2,8 @@
 """GLM-5.3-Flash on gfx950 and gfx942: the monokernel spec and its forward (RFC
 sgl-project/sglang#43949).
 
-Every layer is one launch for the whole decoder layer (``<isa>/kernel.py``: the
-package's ``__init__`` picks the ISA directory once, for the process); the
+Every layer is one launch for the whole decoder layer (``<isa>/kernel.py``:
+``target.py`` picks the ISA directory once, for the process); the
 dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. On gfx950 it serves
 the Quark checkpoint (MXFP4 experts) or the block-FP8 one (FP8 experts with 128 x 128
 scales); the rest of the layer is block FP8 in both. Layer 0 takes the
@@ -68,8 +68,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.glm53_flash import ISA, isa_module, wide, wide_spec
+from sgl_amd_mono.glm53_flash import wide, wide_spec
 from sgl_amd_mono.glm53_flash.config import checkpoint_reasons
+from sgl_amd_mono.glm53_flash.target import ISA, isa_module
 
 # what this process's launches serve, as its ISA's directory states it
 # (``<isa>/admission.py``): the kernel widths (a step of fewer rows runs at the next

@@ -172,11 +172,24 @@ class TestCheckRepoHygiene(unittest.TestCase):
                     "# SPDX-License-Identifier: Apache-2.0\n"
                     "import sgl_amd_mono.m.gfx950.k\n"
                 ),
+                "sgl_amd_mono/m/gfx942/k.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "from sgl_amd_mono.common.arch import GFX942\n"
+                    "from sgl_amd_mono.m.gfx950 import k\n"
+                ),
+                "sgl_amd_mono/m/gfx942/own.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "from sgl_amd_mono.common.arch import GFX942\n"
+                    "from sgl_amd_mono.m.gfx942 import k\n"
+                ),
             }
         )
         joined = "\n".join(errors)
         self.assertIn("NEW ISA_ISOLATION sgl_amd_mono/m/gfx950/k.py", joined)
         self.assertIn("NEW ISA_ISOLATION sgl_amd_mono/m/gfx1250/k.py", joined)
+        # an ISA directory's own constant and modules are its to import
+        self.assertIn("NEW ISA_ISOLATION sgl_amd_mono/m/gfx942/k.py:3 ", joined)
+        self.assertNotIn("sgl_amd_mono/m/gfx942/own.py", joined)
         self.assertIn("NEW SUBSTRING_ISA sgl_amd_mono/m/gfx950/k.py", joined)
 
     def test_rejects_silent_except_dead_docstring_and_missing_spdx(self):
@@ -269,6 +282,13 @@ class TestCheckRepoHygiene(unittest.TestCase):
                     "def ok_kernel():\n"
                     "    pass\n"
                 ),
+                "sgl_amd_mono/m/gfx942/k.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "import flydsl.compiler as flyc\n"
+                    "@flyc.kernel(name='ok')\n"
+                    "def ok_kernel():\n"
+                    "    pass\n"
+                ),
             }
         )
         self.assertEqual(len(errors), 2)
@@ -276,6 +296,7 @@ class TestCheckRepoHygiene(unittest.TestCase):
         self.assertIn("NEW HEAVY_CONFIG_IMPORT sgl_amd_mono/m/config.py", joined)
         self.assertIn("NEW FLYDSL_KERNEL_OUTSIDE_ISA sgl_amd_mono/m/k.py", joined)
         self.assertNotIn("sgl_amd_mono/m/gfx950/", joined)
+        self.assertNotIn("sgl_amd_mono/m/gfx942/", joined)
 
     def test_repo_passes_hygiene_check(self):
         self.assertEqual(check_repo_hygiene.check_against_baseline(), [])

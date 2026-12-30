@@ -299,9 +299,9 @@ def test_the_other_isa_s_check_is_as_it_was(monkeypatch, caplog):
     # this process's own launches (gfx950's on the CPU runners and MI355X), before
     # the ``flash`` fixture stands gfx942's modules in: the check runs on decode
     # steps only, and a value past its bound is a violation
-    import sgl_amd_mono.glm53_flash as package
+    from sgl_amd_mono.glm53_flash import target
 
-    if package.GFX942:
+    if target.GFX942:
         pytest.skip("this process's launches are gfx942's")
     from test_glm53_flash_spec import _built
 

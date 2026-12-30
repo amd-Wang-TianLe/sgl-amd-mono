@@ -53,7 +53,7 @@ import logging
 import torch
 import torch.nn.functional as F
 
-from sgl_amd_mono.glm53_flash import isa_module
+from sgl_amd_mono.glm53_flash.target import isa_module
 
 logger = logging.getLogger(__name__)
 

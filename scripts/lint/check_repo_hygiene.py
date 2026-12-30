@@ -29,7 +29,7 @@ BASELINE_PATH = Path(__file__).resolve().with_name("hygiene_baseline.json")
 EXCLUDED_PREFIXES = ("sgl_amd_mono/muse_spark/muse_tlx/kernels/",)
 SUBSTRING_ISA_LITERALS = frozenset({"gfx95", "gfx12", "gfx94", "gfx90"})
 HEAVY_CONFIG_IMPORTS = frozenset({"torch", "flydsl", "aiter", "triton", "sglang"})
-ISA_DIRS = frozenset({"gfx950", "gfx1250"})
+ISA_DIRS = frozenset({"gfx942", "gfx950", "gfx1250"})
 
 
 def _is_excluded(rel: str) -> bool:
@@ -138,19 +138,23 @@ def scan_file(source: str, rel: str) -> dict[str, list[int]]:
                     ):
                         findings["flydsl_kernel_outside_isa"].append(node.lineno)
 
-    if "gfx950" in parts or "gfx1250" in parts:
-        other_dir = "gfx1250" if "gfx950" in parts else "gfx950"
-        other_const = "GFX1250" if "gfx950" in parts else "GFX950"
+    own_isa = ISA_DIRS & set(parts)
+    if own_isa:
+        other_dirs = ISA_DIRS - own_isa
+        other_consts = {isa.upper() for isa in other_dirs}
+
+        def names_other_isa(dotted: str) -> bool:
+            return not other_dirs.isdisjoint(dotted.split("."))
+
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if other_dir in mod.split(".") or any(
-                    a.name == other_const or other_dir in a.name.split(".")
+                if names_other_isa(node.module or "") or any(
+                    a.name in other_consts or names_other_isa(a.name)
                     for a in node.names
                 ):
                     findings["isa_isolation"].append(node.lineno)
             elif isinstance(node, ast.Import):
-                if any(other_dir in a.name.split(".") for a in node.names):
+                if any(names_other_isa(a.name) for a in node.names):
                     findings["isa_isolation"].append(node.lineno)
 
     for node in ast.walk(tree):
@@ -197,7 +201,10 @@ def scan_repo(
 
 _RULE_HELP = {
     "missing_spdx": "add `# SPDX-License-Identifier: Apache-2.0` at the top of the file",
-    "isa_isolation": "do not import gfx1250/GFX1250 from gfx950/ or vice versa (AGENTS.md)",
+    "isa_isolation": (
+        "do not import another ISA's directory or constant from an ISA directory, "
+        "e.g. gfx1250/GFX1250 from gfx950/ (AGENTS.md)"
+    ),
     "substring_isa": "use exact ISA checks (`== 'gfx950'`, `== 'gfx1250'`), not substrings",
     "silent_broad_except": "do not swallow errors in broad `except Exception: pass/return None`",
     "dead_string_stmt": "remove duplicate docstring or stray string-literal statement",
@@ -209,7 +216,8 @@ _RULE_HELP = {
         "keep `config.py` pure Python (no torch/flydsl/aiter/triton/sglang imports)"
     ),
     "flydsl_kernel_outside_isa": (
-        "place `@flyc.kernel` definitions under `<model>/<isa>/` (`gfx950/` or `gfx1250/`)"
+        "place `@flyc.kernel` definitions under `<model>/<isa>/` "
+        "(`gfx942/`, `gfx950/` or `gfx1250/`)"
     ),
 }
 

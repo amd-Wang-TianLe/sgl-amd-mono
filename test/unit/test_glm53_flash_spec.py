@@ -76,7 +76,7 @@ def test_on_gfx950_the_spec_reads_gfx950_s_own_modules():
     # and binds what it did
     import importlib
 
-    from sgl_amd_mono.glm53_flash import GFX942, ISA, isa_module
+    from sgl_amd_mono.glm53_flash.target import GFX942, ISA, isa_module
 
     assert ISA == flash.ISA == "gfx950" and not GFX942
     read = {
