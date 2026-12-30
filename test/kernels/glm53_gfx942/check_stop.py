@@ -6,8 +6,10 @@ At 4 rows the launch splits its rows among the ranks: a row's rank selects its t
 and pushes the list, and every other rank waits for it. With
 ``SGLANG_AMD_MONO_FAULT_INJECT=rank:site:after`` that rank's wait at ``site`` times
 out once ``after`` steps have run: it stops its launch and flags every peer, whose
-wait for the lists it did not push stops too. Each completed step appends a line to
-this rank's progress file.
+wait for the lists it did not push stops too. An ``after`` past ``--steps`` arms
+nothing: that rank's launch is built with the stall all the same, and every step
+completes (the test's control). Each completed step appends a line to this rank's
+progress file.
 
 The stalled rank alone takes the short deadline, once the first step is over (it ends
 in a barrier, so the short deadline times a steady state, not a peer's first compile).
