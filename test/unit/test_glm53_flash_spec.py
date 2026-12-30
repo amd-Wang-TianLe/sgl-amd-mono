@@ -17,9 +17,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.glm53_flash import HF_CONFIG, LINEAR_ATTN_CONFIG
 from sgl_amd_mono.glm53_flash import spec as flash
-from sgl_amd_mono.glm53_flash import state_dtypes
+from sgl_amd_mono.glm53_flash.config import HF_CONFIG, LINEAR_ATTN_CONFIG
+from sgl_amd_mono.glm53_flash.spec import state_dtypes
 
 # GLM-5.3-Flash's text-model layer structure (its config.json)
 TEXT = SimpleNamespace(
@@ -76,7 +76,7 @@ def test_on_gfx950_the_spec_reads_gfx950_s_own_modules():
     # and binds what it did
     import importlib
 
-    from sgl_amd_mono.glm53_flash import GFX942, ISA, isa_module
+    from sgl_amd_mono.glm53_flash.target import GFX942, ISA, isa_module
 
     assert ISA == flash.ISA == "gfx950" and not GFX942
     read = {

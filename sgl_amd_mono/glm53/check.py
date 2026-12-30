@@ -41,7 +41,7 @@ import logging
 import torch
 import torch.nn.functional as F
 
-from sgl_amd_mono.glm53 import isa
+from sgl_amd_mono.glm53.target import isa_module
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +102,7 @@ def _fp8():
     dtype, the maximum the launch's quantizers scale to). gfx950: OCP e4m3 and 448;
     gfx942: FNUZ, whose bytes stand for half their OCP value, and 224 (the same
     bytes, a scale twice as large; ``gfx942/config.py``)."""
-    config = isa("config")
+    config = isa_module("config")
     dtype = getattr(config, "FP8_DTYPE", "float8_e4m3fn")
     return getattr(torch, dtype), config.FP8_MAX
 
@@ -141,7 +141,7 @@ def launch_scores(runtime, rows: int) -> torch.Tensor:
     (``scored_rows``): [the rows a rank has at the most, index_max_seq]."""
     n = runtime.key.index_max_seq
     if split_scores(runtime):
-        rows = isa("layout").index_rank_rows(runtime.key.rows, runtime.key.tp)
+        rows = isa_module("layout").index_rank_rows(runtime.key.rows, runtime.key.tp)
     at = runtime.sc["index_scores"]
     pairs = runtime.scratch[at : at + rows * n * 8].view(torch.int32)
     return pairs.view(rows, n, 2)[..., 0]
@@ -152,7 +152,7 @@ def split_scores(runtime) -> bool:
     where the ISA's layout has the split (``index_rank_rows``) and gives a rank fewer
     rows than the launch's. Of a runtime whose launches run the indexer: only the
     launch's rows and the TP size are read here."""
-    rank_rows = getattr(isa("layout"), "index_rank_rows", None)
+    rank_rows = getattr(isa_module("layout"), "index_rank_rows", None)
     key = runtime.key
     return rank_rows is not None and rank_rows(key.rows, key.tp) < key.rows
 
@@ -162,7 +162,7 @@ def scored_rows(runtime, S: int) -> list:
     every row, or of a launch that splits them (``split_scores``) this rank's."""
     if not split_scores(runtime):
         return list(range(S))
-    row_rank, tp = isa("layout").index_row_rank, runtime.key.tp
+    row_rank, tp = isa_module("layout").index_row_rank, runtime.key.tp
     return [s for s in range(S) if row_rank(s, tp) == runtime.rank]
 
 
@@ -189,7 +189,7 @@ def _exact_topk_outputs(step, scores: torch.Tensor, S: int, rows=None) -> dict:
     scores (score descending, then position) its selection (``step.topk``) misses.
     ``rows``: the rows ``scores`` holds, in its order (``scored_rows``; default:
     every row)."""
-    TOPK = isa("runner").TOPK
+    TOPK = isa_module("runner").TOPK
     bounds = step.indptr[: S + 1].tolist()
     picked = step.topk.tolist()
     missed = 0
@@ -402,7 +402,7 @@ def compare(
     own_keys = (
         scores is not None
         and ref["poisoned"]
-        and getattr(isa("admission"), "OWN_KEYS_FROM_SCORES", False)
+        and getattr(isa_module("admission"), "OWN_KEYS_FROM_SCORES", False)
     )
     counted = {}
     if scores is not None:
@@ -543,7 +543,7 @@ def dense_excess(
     the rows differ (the rows of near-identical requests narrow it less): a step of
     one row reports it as ``dense.excess_sym_1row.rel``, which has a wider bound."""
     mine = values["dense.x_vs_fp32.rel"]
-    if getattr(isa("admission"), "STOCK_OFF_THE_STREAM", False):
+    if getattr(isa_module("admission"), "STOCK_OFF_THE_STREAM", False):
         read = _rel(_off_the_stream(a, stock, dtype), f32)
         values["dense.stock_r_vs_fp32.rel"] = read
         name = "excess_sym_1row" if len(a) == 1 else "excess_sym"
@@ -570,7 +570,7 @@ def _rms(x: torch.Tensor, g: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
 def ffn_input(runtime, rows: int) -> torch.Tensor:
     """The launch's FFN input (its residual after attention, mailbox ``a``), bf16
     [rows, HIDDEN]: the value words of the (packed bf16 pair, tag) pairs."""
-    HIDDEN = isa("config").HIDDEN
+    HIDDEN = isa_module("config").HIDDEN
     at = runtime.sc["a"]
     pairs = runtime.scratch[at : at + rows * HIDDEN * 4].view(torch.int32)
     return pairs.view(-1, 2)[:, 0].contiguous().view(torch.bfloat16).view(rows, HIDDEN)
@@ -635,7 +635,7 @@ def dense_parts(runtime, w, S: int) -> dict:
     ``a``'s RMSNorm; its mid (``mid``, f32 SiLU(gate) * up) against an f32 gate | up on
     those activations; and the f32 down projection of its mid quantized per 128 as the
     launch does (``down``, to be summed over the ranks)."""
-    HIDDEN, MOE_SLOTS = isa("config").HIDDEN, isa("config").MOE_SLOTS
+    HIDDEN, MOE_SLOTS = isa_module("config").HIDDEN, isa_module("config").MOE_SLOTS
     n, two_i = w.w_ug.shape[:2]
     inter = two_i // 2
     xq = _pairs_raw_f32(runtime, "xqd", S * HIDDEN).view(S, HIDDEN)
@@ -666,8 +666,8 @@ def launch_o_proj(op, S: int) -> torch.Tensor:
         tensor_model_parallel_all_reduce,
     )
 
-    HIDDEN, ROW_TILE = isa("config").HIDDEN, isa("tiles").ROW_TILE
-    peer_two_shot = isa("layout").peer_two_shot
+    HIDDEN, ROW_TILE = isa_module("config").HIDDEN, isa_module("tiles").ROW_TILE
+    peer_two_shot = isa_module("layout").peer_two_shot
     rt = op.rt
     slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
     at = rt.sy["attn"] + slot * rt.sy["_part_stride"]
@@ -850,7 +850,7 @@ def entry_rows(runtime, rows: int) -> torch.Tensor:
     """A NextN launch's layer input x (its entry's rows, as every rank gathered
     them), bf16 [rows, HIDDEN]: the value words of the (packed bf16 pair, tag) pairs
     of the launch's xin slot. Read after the launch and its epoch's advance."""
-    HIDDEN = isa("config").HIDDEN
+    HIDDEN = isa_module("config").HIDDEN
     slot = (int(runtime.epoch[0]) - 1) & 1
     at = runtime.sy["xin"] + slot * runtime.sy["_xin_stride"]
     pairs = runtime.peer.bytes[at : at + rows * HIDDEN * 4].view(torch.int32)

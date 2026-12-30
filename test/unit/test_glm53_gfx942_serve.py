@@ -10,9 +10,9 @@ caches a launch binds (the FNUZ MLA cache, a layer's index cache), and the NextN
 draft, which keeps SGLang's path there: its build builds nothing and leaves the
 draft's forward as it is.
 
-The package picks its ISA directory once, at import (``sgl_amd_mono.glm53.ISA``), so
-each case runs in a process of its own whose target is gfx942; the test process keeps
-the target it has."""
+The package picks its ISA directory once, at import
+(``sgl_amd_mono.glm53.target.ISA``), so each case runs in a process of its own whose
+target is gfx942; the test process keeps the target it has."""
 
 import contextlib
 import sys
@@ -204,7 +204,7 @@ def _model_reasons():
     from test_glm53_gfx942_spec import FNUZ, OCP, _absorbed, _moe
     from test_glm53_spec import GLM53, _dense_layer, _layer, _lp, _model
 
-    weights = glm53.isa("weights")
+    weights = glm53.isa_module("weights")
     asked = []
 
     def head(model, tp, rank):
@@ -331,8 +331,8 @@ def _built_on_gfx942(
 
     from sgl_amd_mono.glm53 import mixed
 
-    runner, weights = glm53.isa("runner"), glm53.isa("weights")
-    admission = glm53.isa("admission")
+    runner, weights = glm53.isa_module("runner"), glm53.isa_module("weights")
+    admission = glm53.isa_module("admission")
     model = _Lm()
     norm = SimpleNamespace(weight=torch.zeros(1))
     model.model.layers = [
@@ -730,7 +730,7 @@ def _bound_caches():
     dtype the launch's runtime holds (``Glm53Runtime.kv_dtype``: ``config.FP8_DTYPE``
     for an FP8 cache, bf16 otherwise) and, for a layer that runs its indexer, by its
     index cache."""
-    config, runner = glm53.isa("config"), glm53.isa("runner")
+    config, runner = glm53.isa_module("config"), glm53.isa_module("runner")
     fp8, fnuz = getattr(torch, config.FP8_DTYPE), torch.float8_e4m3fnuz
     row, page = runner.KV_ROW, runner.INDEX_PAGE_BYTES
     mla = {

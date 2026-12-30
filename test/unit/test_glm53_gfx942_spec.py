@@ -426,10 +426,11 @@ def _dense_excess(monkeypatch, caplog, off_the_stream: bool, extra: float):
     ``check._bounds`` logs for them."""
     import logging
 
-    from sgl_amd_mono.glm53 import check, isa
+    from sgl_amd_mono.glm53 import check
+    from sgl_amd_mono.glm53.target import isa_module
 
     monkeypatch.setattr(
-        isa("admission"), "STOCK_OFF_THE_STREAM", off_the_stream, raising=False
+        isa_module("admission"), "STOCK_OFF_THE_STREAM", off_the_stream, raising=False
     )
     a, stock, f32, mine = _dense_rows(extra)
     values = {
@@ -480,9 +481,12 @@ def _dense_excess_at(monkeypatch, caplog, rows: int, excess: float):
     the values it leaves, and the violations ``check._bounds`` logs for them."""
     import logging
 
-    from sgl_amd_mono.glm53 import check, isa
+    from sgl_amd_mono.glm53 import check
+    from sgl_amd_mono.glm53.target import isa_module
 
-    monkeypatch.setattr(isa("admission"), "STOCK_OFF_THE_STREAM", True, raising=False)
+    monkeypatch.setattr(
+        isa_module("admission"), "STOCK_OFF_THE_STREAM", True, raising=False
+    )
     a, stock, f32 = (t[:rows] for t in _dense_rows()[:3])
     read = check._rel(check._off_the_stream(a, stock, torch.bfloat16), f32)
     values = {
@@ -593,9 +597,10 @@ def test_the_dense_check_hands_its_excess_to_the_bounds(monkeypatch):
     import sglang.srt.distributed.communication_op as comm
     import sglang.srt.runtime_context as runtime_context
 
-    from sgl_amd_mono.glm53 import check, isa
+    from sgl_amd_mono.glm53 import check
+    from sgl_amd_mono.glm53.target import isa_module
 
-    hidden, inter = isa("config").HIDDEN, 2
+    hidden, inter = isa_module("config").HIDDEN, 2
     g = torch.Generator().manual_seed(0)
     slices = {
         "ug": torch.randn(1, 2 * inter, hidden, generator=g),
@@ -637,7 +642,7 @@ def test_the_dense_check_hands_its_excess_to_the_bounds(monkeypatch):
     monkeypatch.setattr(
         runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
     )
-    symmetric = getattr(isa("admission"), "STOCK_OFF_THE_STREAM", False)
+    symmetric = getattr(isa_module("admission"), "STOCK_OFF_THE_STREAM", False)
     for rows in (1, 2):
         a = torch.randn(rows, hidden, generator=g).bfloat16()
         rows_in.append(a)

@@ -39,7 +39,8 @@ import logging
 import msgspec
 import torch
 
-from sgl_amd_mono.glm53 import isa, spec
+from sgl_amd_mono.glm53 import spec
+from sgl_amd_mono.glm53.target import isa_module
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,7 @@ class MixedBuilt(spec._Built):
                 "GLM-5.3 monokernel: layer 0 starts from the step's tokens only "
                 "where every layer is a launch"
             )
-        HIDDEN = isa("config").HIDDEN
+        HIDDEN = isa_module("config").HIDDEN
         # a run's first launch input when the step has fewer rows than the width:
         # the settled rows, then pad rows, written at every run (zero: a pad row
         # writes and attends nothing, and holds nothing of an earlier step). A step
@@ -239,7 +240,7 @@ def build(model, hf_config, ctx) -> MixedBuilt:
     that layer's kind's runtime takes the first launch's deadline."""
     from sglang.srt.runtime_context import get_parallel
 
-    admission, weights = isa("admission"), isa("weights")
+    admission, weights = isa_module("admission"), isa_module("weights")
     p = get_parallel()
     modules = model.model.layers
     why = admission.indexer_reasons(model, p.tp_size)

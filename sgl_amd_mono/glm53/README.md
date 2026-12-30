@@ -113,7 +113,7 @@ rank. sgl-project/sglang#50870 (merged) fixes the sparse MLA kernels; ROCm/aiter
 
 ## gfx942 (MI300X)
 
-`spec.py` takes its kernels from the ISA directory of the process's target (`sgl_amd_mono.glm53.ISA`), and its
+`spec.py` takes its kernels from the ISA directory of the process's target (`sgl_amd_mono.glm53.target.ISA`), and its
 `devices` lists that ISA alone. On gfx942:
 
 | | gfx942 |
