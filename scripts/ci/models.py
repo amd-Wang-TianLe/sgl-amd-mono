@@ -402,10 +402,10 @@ MODELS = {
     # own layers between the launches.
     "glm53_flash_mi300x": {
         "name": "GLM-5.3-Flash (MI300X)",
-        # the weekly run (Saturdays) and the PR test of every change to it or to
-        # shared code: its unit tests and, of its kernel tests, the card-less gfx942
-        # compile (the on-card ones skip on the CI's MI355X nodes and are run by hand
-        # on MI300X)
+        # the weekly run (Saturdays) and the PR test of every change to its package
+        # (of shared code too with `run-ci-all`): of its kernel tests, the card-less
+        # gfx942 compile (the on-card ones skip on the CI's MI355X nodes and are run
+        # by hand on MI300X); its unit tests run in `common`
         "weekly": True,
         "packages": ["glm53_flash"],
         "archs": [

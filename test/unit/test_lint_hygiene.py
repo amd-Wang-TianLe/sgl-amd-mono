@@ -182,11 +182,16 @@ class TestCheckRepoHygiene(unittest.TestCase):
                     "from sgl_amd_mono.common.arch import GFX942\n"
                     "from sgl_amd_mono.m.gfx942 import k\n"
                 ),
+                "sgl_amd_mono/m/gfx1250/takes942.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "from sgl_amd_mono.common.arch import GFX942\n"
+                ),
             }
         )
         joined = "\n".join(errors)
         self.assertIn("NEW ISA_ISOLATION sgl_amd_mono/m/gfx950/k.py", joined)
         self.assertIn("NEW ISA_ISOLATION sgl_amd_mono/m/gfx1250/k.py", joined)
+        self.assertIn("NEW ISA_ISOLATION sgl_amd_mono/m/gfx1250/takes942.py", joined)
         # an ISA directory's own constant and modules are its to import
         self.assertIn("NEW ISA_ISOLATION sgl_amd_mono/m/gfx942/k.py:3 ", joined)
         self.assertNotIn("sgl_amd_mono/m/gfx942/own.py", joined)
