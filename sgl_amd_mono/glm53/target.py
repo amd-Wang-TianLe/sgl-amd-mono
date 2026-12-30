@@ -2,8 +2,8 @@
 """The target this process's GLM-5.3 launches are built for, picked once at
 import: the ISA directory ``gfx942`` (MI300X) or ``gfx950`` (MI355X).
 ``common/arch.py`` names the target (the device's, or SGLANG_AMD_MONO_ARCH for a
-build without it); the spec, the mixed step, the check and the draft read their
-ISA's modules through ``isa_module``."""
+build without it); the spec, the check and the draft read their ISA's modules
+through ``isa_module``."""
 
 import importlib
 

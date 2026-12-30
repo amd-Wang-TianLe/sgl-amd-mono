@@ -7,7 +7,7 @@ a rank's at TP4, and one that runs an indexer over a context past the one
 The launches are a layer that reuses the previous top-k and the tail; and a layer
 that runs its own indexer over the served 1M-key context: an MoE layer and a dense
 layer (layer 0 from the step's tokens, the other two in one runtime, or the three in
-one where layer 0 starts from SGLang's embedding rows, ``glm53/mixed.py``). Each is
+one where layer 0 starts from SGLang's embedding rows, ``gfx942/forward.py``). Each is
 built at 2, 4, 8, 12 and 16 rows. This file compiles the one of each kind with the
 least room left up to 8 rows, on either MLA cache (``launch_budget.TIGHTEST``), side
 by side; ``test/kernels/test_glm53_gfx942_compile.py`` compiles every launch and takes

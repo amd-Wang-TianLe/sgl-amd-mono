@@ -402,7 +402,7 @@ def compare(
     own_keys = (
         scores is not None
         and ref["poisoned"]
-        and getattr(isa_module("admission"), "OWN_KEYS_FROM_SCORES", False)
+        and isa_module("admission").OWN_KEYS_FROM_SCORES
     )
     counted = {}
     if scores is not None:
@@ -543,7 +543,7 @@ def dense_excess(
     the rows differ (the rows of near-identical requests narrow it less): a step of
     one row reports it as ``dense.excess_sym_1row.rel``, which has a wider bound."""
     mine = values["dense.x_vs_fp32.rel"]
-    if getattr(isa_module("admission"), "STOCK_OFF_THE_STREAM", False):
+    if isa_module("admission").STOCK_OFF_THE_STREAM:
         read = _rel(_off_the_stream(a, stock, dtype), f32)
         values["dense.stock_r_vs_fp32.rel"] = read
         name = "excess_sym_1row" if len(a) == 1 else "excess_sym"

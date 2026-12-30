@@ -5,7 +5,7 @@
 
 """GLM-5 indexed decode MonoKernel: one persistent launch per TP rank.
 
-One launch of ``grid = 256 CTAs x 512 threads`` (one CTA per MI355X CU) runs the
+One launch of ``grid = 256 CTAs x 512 threads`` (256 of an MI300X's 304 CUs) runs the
 whole decoder-layer body for this rank's TP shard.  The indexed path adds the
 selection refresh to the same resident grid instead of consuming externally
 prepared sparse indices::

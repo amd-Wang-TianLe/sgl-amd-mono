@@ -1,4 +1,4 @@
-# GLM-5.3 monokernels on gfx950
+# GLM-5.3 monokernels on gfx950 and gfx942
 
 `sgl_amd_mono/glm53/` runs GLM-5.3's decode and MTP verify steps of up to 16 rows (12 at TP 4) on MI355X (gfx950),
 at TP 4 or 8 (and up to 12 target verify rows at TP 2 with A4W4, see [Widths by TP size](#widths-by-tp-size)),
@@ -16,7 +16,8 @@ On MI300X (gfx942) the launches run at TP8 and up to 16 rows: see [gfx942](#gfx9
 
 | file | contents |
 | --- | --- |
-| `__init__.py` | `HF_CONFIG`, the GLM-5.3 config values the kernel builds in |
+| `config.py` | `HF_CONFIG`, the GLM-5.3 config values the kernel builds in |
+| `target.py` | the ISA directory this process's launches are built from (`ISA`) and its modules (`isa_module`) |
 | `spec.py` | the spec, its refusal reasons, the build, the forward and the check bounds `NUMERICS` |
 | `draft.py` | the spec and forward of the NextN (MTP) draft |
 | `check.py` | check mode (`SGLANG_AMD_MONO_CHECK=1`): each launch against SGLang's layer on the same input |
@@ -26,7 +27,7 @@ On MI300X (gfx942) the launches run at TP8 and up to 16 rows: see [gfx942](#gfx9
 | `gfx950/weights.py` | the tensors a launch reads, from SGLang's loaded modules |
 | `gfx950/layout.py`, `config.py`, `tiles.py`, `packing.py` | shapes, scratch layout, CTA schedule and weight packing |
 | `gfx950/admission.py` | what gfx950 serves and refuses: the widths and TP sizes, the checkpoint and layer reasons. `spec.py` takes them from the ISA's directory |
-| `mixed.py` | gfx942's build and forward: the launch layers between SGLang's own layers |
+| `gfx942/forward.py` | gfx942's build and forward: every layer a launch, or the launch layers between SGLang's own layers |
 | `gfx942/` | the gfx950 files ported to gfx942 (the instructions it lacks come from `common/ops.py`; `isa.py` has what only this kernel does there), and `admission.py`: what gfx942 serves and refuses, under the names of gfx950's |
 
 Tests: `test/unit/test_glm53_*.py` (CPU), `test/kernels/test_glm53_kernels.py` with the scripts in
@@ -124,7 +125,7 @@ rank. sgl-project/sglang#50870 (merged) fixes the sparse MLA kernels; ROCm/aiter
 | TP size, checkpoint | 8; `zai-org/GLM-5.3` (FP8, FNUZ as SGLang holds it there), bf16 or FP8 MLA cache |
 | NextN draft | SGLang's forward: the launches take the target's decode and verify steps, and the startup log says so (`draft.py`) |
 
-A step is one run of 78 launches and the tail (`mixed.MixedBuilt`), after SGLang's embedding, settled (`fold`),
+A step is one run of 78 launches and the tail (`gfx942/forward.py`'s `Built`), after SGLang's embedding, settled (`fold`),
 where layer 0 does not start from the tokens. A step past 16 rows runs SGLang's forward.
 
 A workgroup's 64 KB of LDS hold a launch of up to 8 rows with every row's FP8 activation staged for the MoE's
@@ -235,7 +236,7 @@ A server with MTP runs no 2-row launch, its target's verify steps being 4 rows o
 step of one or two requests of a server without MTP.
 
 Tests: `test/unit/test_glm53_gfx942_*.py` (CPU; the budget test compiles the tightest launch of each kind for gfx942
-without a GPU), `test/unit/test_glm53_forward_drift.py` (the digests of the SGLang forward `mixed.py` reproduces), and
+without a GPU), `test/unit/test_glm53_forward_drift.py` (the digests of the SGLang forward `gfx942/forward.py` reproduces), and
 `test/kernels/test_glm53_gfx942_compile.py` (every launch compiled for gfx942, without a GPU, in minutes: run it with
 a change to the gfx942 kernel, `common/ops.py` or the FlyDSL release).
 

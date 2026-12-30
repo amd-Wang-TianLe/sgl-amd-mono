@@ -8,7 +8,7 @@ weights. The layer kinds are the MoE layers that run the indexer and those that
 reuse the previous top-k, and the dense layers; the tail (final norm, LM head,
 logits) is one more runtime and op. Layer 0 starts from the step's tokens
 (``Glm53Build.tokens``) in a runtime of its own, or is a dense launch on SGLang's
-embedding rows where its launch cannot read them (``glm53/mixed.py``)."""
+embedding rows where its launch cannot read them (``forward.py``)."""
 
 from __future__ import annotations
 
