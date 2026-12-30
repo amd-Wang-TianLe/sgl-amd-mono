@@ -40,7 +40,7 @@ from pathlib import Path
 
 import pytest
 
-from sgl_amd_mono.glm53 import HF_CONFIG
+from sgl_amd_mono.glm53.config import HF_CONFIG
 from sgl_amd_mono.glm53.gfx942 import admission as A
 from sgl_amd_mono.glm53.gfx942 import layout as L
 

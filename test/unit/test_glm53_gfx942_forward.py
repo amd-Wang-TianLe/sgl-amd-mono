@@ -1047,7 +1047,7 @@ def test_check_mode_counts_a_split_launch_s_rows_at_their_places_in_its_scores()
         return torch.stack(rows).view(torch.int32)
 
     up, down = torch.arange(1.0, 33.0), -torch.arange(1.0, 33.0)
-    with mock.patch.object(check, "isa", lambda name: SimpleNamespace(TOPK=4)):
+    with mock.patch.object(check, "isa_module", lambda name: SimpleNamespace(TOPK=4)):
         # rank 0: row 0's best keys are its last and all selected; row 8's are its
         # first, one of them not selected, and its own key (position 30) scored on a
         # poisoned scale
