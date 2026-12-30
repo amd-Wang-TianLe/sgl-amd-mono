@@ -26,8 +26,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.glm53 import HF_CONFIG, ISA, check, isa
+from sgl_amd_mono.glm53 import ISA, check, isa
 from sgl_amd_mono.glm53 import spec as glm53
+from sgl_amd_mono.glm53.config import HF_CONFIG
 from sgl_amd_mono.glm53.gfx950.weights import rope_tables
 
 # The spec lists the ISA its process builds for alone, with that ISA's widths, TP

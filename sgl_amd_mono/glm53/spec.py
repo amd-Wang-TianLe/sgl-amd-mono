@@ -70,7 +70,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.glm53 import HF_CONFIG, ISA, isa
+from sgl_amd_mono.glm53 import ISA, isa
+from sgl_amd_mono.glm53.config import HF_CONFIG
 
 logger = logging.getLogger(__name__)
 

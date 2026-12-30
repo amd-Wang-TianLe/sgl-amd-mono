@@ -215,7 +215,7 @@ def flash():
     reporting gfx942, and stand in ``sys.modules`` while this file's tests run."""
     from sgl_amd_mono.common import arch
 
-    if importlib.import_module(PACKAGE).ISA == "gfx942":
+    if importlib.import_module(f"{PACKAGE}.target").ISA == "gfx942":
         yield importlib.import_module(f"{PACKAGE}.spec")
         return
 

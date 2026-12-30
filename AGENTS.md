@@ -6,11 +6,16 @@ See [README.md](README.md) for supported models, `test/e2e/<model>_server.py` fo
 ## Scope & Layout
 
 - **What belongs here:** model forwards, persistent kernels, and speculative-decoding glue (DSpark, DFLASH, MTP, EAGLE). General SGLang runtime/scheduler/AITER improvements go to `sgl-project/sglang`.
-- **Per-model layout:** `sgl_amd_mono/<model>/` holds model specs/forwards (`spec.py`, `forward.py`, `draft.py`, `check.py`) and ISA-specific directories (`gfx950/`, `gfx1250/`). A second kernel implementation lives in `sgl_amd_mono/<model>/<name>/` (registered in `IMPLEMENTATIONS[<name>]`, selected via `--enable-amd-monokernel <name>`), sharing host code (`weights.py`, `check.py`) but never importing the other implementation's kernels. Put shared runtime and setup helpers in `common/` (never copy-paste across models).
+- **Per-model layout** (enforced by `scripts/lint/check_repo_hygiene.py`):
+  - `<model>/__init__.py` and `<model>/<isa>/__init__.py`: SPDX + short docstring only (zero code, constants, or imports).
+  - `<model>/config.py`: pure-Python model constants (`HF_CONFIG`, `MAX_CTX`, etc.) shared by `spec.py`, `draft.py`, and CPU tests (zero `torch`/`flydsl`/`aiter`/`triton`/`sglang` imports).
+  - `<model>/spec.py` (and `draft.py`, `forward.py`, `check.py`): plugin contract + `SGLANG_READS`.
+  - `<model>/<isa>/` (`gfx942/`, `gfx950/`, `gfx1250/`): ISA-isolated kernels (`@flyc.kernel`) and `runner.py`.
+  - A second kernel implementation lives in `<model>/<name>/` (registered in `IMPLEMENTATIONS[<name>]`, selected via `--enable-amd-monokernel <name>`), sharing host code (`weights.py`, `check.py`) without importing the other implementation's kernels. Shared runtime/setup helpers live in `common/`.
 - **Registration & packaging:** Keep `sgl_amd_mono/__init__.py` pure registration and `pyproject.toml` `[project].dependencies = []` (the ROCm image provides `torch`, `aiter`, and `flydsl`; check capabilities at runtime if needed).
-- **ISA isolation & exact gates:** `gfx950/` and `gfx1250/` must not import each other or branch on another ISA. Gate on exact ISA strings (`== "gfx950"`, `== "gfx1250"`), never substrings (`"gfx95"`) or range math.
+- **ISA isolation & exact gates:** `gfx942/`, `gfx950/`, and `gfx1250/` must not import each other or branch on another ISA. Gate on exact ISA strings (`== "gfx950"`, `== "gfx1250"`), never substrings (`"gfx95"`) or range math.
 - **No raw `setattr` patching:** Use explicit SGLang plugin hooks (`ProviderBinding` / `MegakernelSpec`, `wrap_attention_backend`, `KVPoolLayout`, `DSparkVerification`) or SGLang's tracked `HookRegistry` (`@plugin_hook`) when an early pre-model intercept is unavoidable.
-- **SGLang contract (CPU):** Every module importing `sglang` declares every read in `SGLANG_READS` (`"new.py|old.py"` for moved files, `f(p)` for parameters, `"x"` for string literals; checked by `test/unit/test_contract.py`). Update copied forwards before repinning `test/unit/test_*_forward_drift.py`. FlyDSL cache keys cover sources (`SOURCES = kernel_sources(__name__)`, `test/unit/test_source_digest.py`) with scalar keys only.
+- **SGLang contract (CPU):** `test/unit/test_contract.py` verifies every `sglang.*` import automatically via AST (no need to duplicate imports in `SGLANG_READS`); declare non-import attribute/param reads in `SGLANG_READS` (`"new.py|old.py"` for moved files, `Class.attr` for class attributes, `f(p)` / `C.f(p)` for parameters, `"x"` for string literals). Update copied forwards before repinning `test/unit/test_*_forward_drift.py`. FlyDSL cache keys cover sources (`SOURCES = kernel_sources(__name__)`, `test/unit/test_source_digest.py`) with scalar keys only.
 
 ## Dispatch & Error Handling
 
