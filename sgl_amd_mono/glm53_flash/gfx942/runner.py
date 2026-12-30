@@ -21,6 +21,7 @@ from typing import Optional, Union
 import msgspec
 import torch
 
+from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 from sgl_amd_mono.common.precompile import compile_only
 
 from .config import HC_MULT, HIDDEN, VOCAB
@@ -144,6 +145,7 @@ class FlashRuntime:
 
         from .kernel import build_flash_kernel
 
+        ensure_writable_flydsl_cache()
         self.key, self.width, self.rank = key, key.rows, rank
         # (kernel side) the launcher and its layouts: ``sc`` and ``sy`` size the
         # scratch and the peer buffer below. A launch whose plan does not fit
