@@ -18,7 +18,7 @@
     "sgl_amd_mono/kimi_k3/gfx950/stages/wfmt.py": 1
   },
   "non_empty_init": {
-    "sgl_amd_mono/deepseek_v4/gfx950/t1/__init__.py": 1,
+    "sgl_amd_mono/deepseek_v4/gfx950/span/__init__.py": 1,
     "sgl_amd_mono/deepseek_v4/verify_meta/__init__.py": 1,
     "sgl_amd_mono/deepseek_v41/gfx950/inject/__init__.py": 1,
     "sgl_amd_mono/deepseek_v41/gfx950/markov/__init__.py": 1,
