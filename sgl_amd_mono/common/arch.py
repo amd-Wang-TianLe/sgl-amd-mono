@@ -23,7 +23,8 @@ def _device():
 
         if torch.cuda.is_available() and torch.version.hip:
             return torch.cuda.get_device_properties(torch.cuda.current_device())
-    except Exception:  # no torch, no device: the overrides decide
+    # no torch or GPU device: overrides decide; other errors propagate
+    except (ImportError, RuntimeError, AttributeError):
         pass
     return None
 
@@ -41,7 +42,7 @@ ARCH = _arch()
 GFX1250 = ARCH.startswith("gfx125")
 # MI300X: wave64 as gfx950, without its K 32 bf16 and scaled MFMAs, lane swaps and
 # scaled conversions (``ops`` holds what stands in for them); FP8 there is FNUZ
-GFX942 = ARCH.startswith("gfx94")
+GFX942 = ARCH == "gfx942"
 WAVE = 32 if GFX1250 else 64
 # A workgroup's LDS in bytes, by ISA. LLVM reports "local memory (N) exceeds limit"
 # for a kernel past it; FlyDSL up to 0.5.0 still hands the code back and 0.5.5 aborts

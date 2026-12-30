@@ -146,7 +146,7 @@ def _devices():
 
 def setUpModule():
     arch, count = _devices()
-    if not arch.startswith("gfx94") or count < RANKS:
+    if arch != "gfx942" or count < RANKS:
         raise unittest.SkipTest(
             f"needs {RANKS} gfx942 GPUs (MI300X), this host has {count} of {arch}: "
             "the CI's nodes are MI355X, so this file is run by hand on MI300X"

@@ -41,12 +41,11 @@ def test_gfx942_is_wave64_on_the_grid_of_256(monkeypatch, name):
 
 
 @pytest.mark.parametrize("name", ["gfx940", "gfx941:sramecc+:xnack-"])
-def test_the_other_gfx94_targets_take_gfx942s_forms(monkeypatch, name):
-    # the same ISA family: SGLang too tells MI300 by "gfx94" in the card's name
+def test_the_gate_is_the_exact_isa_name(monkeypatch, name):
+    # another target of the family is not gfx942: it takes none of gfx942's forms
     a = _arch(monkeypatch, SGLANG_AMD_MONO_ARCH=name)
     assert a.ARCH == name.split(":")[0]
-    assert a.GFX942 and not a.GFX1250
-    assert (a.WAVE, a.BLOCKS, a.LDS_BYTES) == (64, 256, 65536)
+    assert not a.GFX942 and not a.GFX1250
 
 
 def test_gfx942_needs_no_device_to_size_its_grid(monkeypatch):
@@ -102,9 +101,6 @@ def test_the_targets_lds_is_its_isas_entry_of_the_table(monkeypatch):
         a = _arch(monkeypatch, SGLANG_AMD_MONO_ARCH=name, SGLANG_AMD_MONO_BLOCKS="256")
         assert a.LDS_BYTES_BY_ISA == table
         assert a.LDS_BYTES == a.LDS_BYTES_BY_ISA[name] == lds
-    # the other gfx94 targets are gfx942's family
-    a = _arch(monkeypatch, SGLANG_AMD_MONO_ARCH="gfx940")
-    assert a.LDS_BYTES == a.LDS_BYTES_BY_ISA["gfx942"]
 
 
 def test_a_builder_written_for_an_isa_checks_against_that_isas_lds(monkeypatch):
