@@ -377,9 +377,12 @@ MODELS = {
     # and MTP verify steps of up to 8 rows.
     "glm53_mi300x": {
         "name": "GLM-5.3 (MI300X)",
-        # the weekly run (Saturdays): its unit tests and, of its kernel tests, the
-        # card-less gfx942 compile (the on-card ones skip on the CI's MI355X nodes
-        # and are run by hand on MI300X)
+        # Not in the PR test: the CI nodes are MI355X and serve none of it, and a
+        # change to the package runs glm53. The weekly run (Saturdays) and a
+        # dispatch with models=glm53_mi300x run it: of its kernel tests, the
+        # card-less gfx942 compile (the on-card ones skip on the MI355X nodes and are
+        # run by hand on MI300X); its unit tests run in `common`
+        "pr": False,
         "weekly": True,
         "packages": ["glm53"],
         "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
