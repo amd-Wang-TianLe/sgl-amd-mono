@@ -39,7 +39,7 @@ def _arch() -> str:
 
 
 ARCH = _arch()
-GFX1250 = ARCH.startswith("gfx125")
+GFX1250 = ARCH == "gfx1250"
 # MI300X: wave64 as gfx950, without its K 32 bf16 and scaled MFMAs, lane swaps and
 # scaled conversions (``ops`` holds what stands in for them); FP8 there is FNUZ
 GFX942 = ARCH == "gfx942"

@@ -43,7 +43,6 @@ launches (``gfx942/forward.py``).
 from __future__ import annotations
 
 import importlib.util
-import os
 
 import msgspec
 import torch
@@ -67,6 +66,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53_flash import wide, wide_spec
 from sgl_amd_mono.glm53_flash.config import checkpoint_reasons
@@ -554,9 +554,7 @@ class _Built:
         # the launch checks run SGLang's layer next to each launch: on decode steps,
         # and on verify steps where the ISA's launches serve those only
         # (``admission.CHECK_VERIFY``)
-        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and (
-            verify == 1 or admission.CHECK_VERIFY
-        )
+        self.check_layers = check_enabled() and (verify == 1 or admission.CHECK_VERIFY)
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
         n = max(WIDTHS)
