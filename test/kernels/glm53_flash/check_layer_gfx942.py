@@ -1307,8 +1307,9 @@ def check_timeline(args, rank, tp, group, device) -> bool:
     stage spans of every rank side by side. ``--timeline-off``: the step without the
     marks, for the replay's time a launch alone. ``--timeline-out PREFIX`` saves the
     marks (``PREFIX.rank<r>.pt``). The check passes when no error word is set and
-    every CTA took the launch's last mark, and its marks in the kernel's order, in
-    every launch."""
+    every CTA took the launch's last mark (``timeline_gfx942.took_end``: a row the
+    launch did not store reads 0 and fails), and its marks in the kernel's order,
+    in every launch."""
     import statistics
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1408,7 +1409,7 @@ def check_timeline(args, rank, tp, group, device) -> bool:
     if on:
         ticks = torch.stack(ticks)  # [replays, layers, CTAs, TL_POINTS]
         names = TL_MARKS
-        took_end = bool((ticks[..., names.index("end")] >= ticks[..., 0]).all())
+        took_end = tlx.took_end(ticks, names)
         # a decode launch of 2 rows or fewer runs o_proj inside its kda task
         in_order = tlx.ordered(ticks, names) or (kda and L == 1 and args.rows <= 2)
         ok = ok and took_end and in_order
