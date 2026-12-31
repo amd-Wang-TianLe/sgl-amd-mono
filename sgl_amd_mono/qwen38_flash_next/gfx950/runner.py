@@ -24,14 +24,13 @@ are the guard block (``common/guard.py``).
 
 from __future__ import annotations
 
-import os
 from functools import partial
-from pathlib import Path
 from typing import Optional
 
 import torch
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 from sgl_amd_mono.common.peer import PeerBuffer
 
 from . import layout as LY
@@ -105,16 +104,6 @@ def no_capture(what: str) -> None:
         )
 
 
-def ensure_writable_flydsl_cache() -> None:
-    """Point FlyDSL at a writable cache (aiter sets a read-only one)."""
-    cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
-    if cur and os.access(cur, os.W_OK):
-        return
-    path = Path.home() / ".flydsl" / "cache"
-    path.mkdir(parents=True, exist_ok=True)
-    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(path)
-
-
 def launch_plans(kinds: list[str]) -> list[tuple[str, list[int]]]:
     """The verify's launches: (layer kinds, layer ids). Layer 0 alone behind the
     prelude, layers 1-3 behind layer 1's PLE, then 3 GDN + 1 QSA a launch."""
@@ -157,12 +146,12 @@ class _Base:
         launch = self._kernels.get(key)
         if launch is None:
             no_capture(f"building {key}")
-            from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+            from sgl_amd_mono.common.precompile import run_compiled
 
             from .kernel import build_qwen38_flash_next_kernel
 
             launch = self._kernels[key] = partial(
-                _run_compiled, build_qwen38_flash_next_kernel(key)
+                run_compiled, build_qwen38_flash_next_kernel(key)
             )
         return launch
 

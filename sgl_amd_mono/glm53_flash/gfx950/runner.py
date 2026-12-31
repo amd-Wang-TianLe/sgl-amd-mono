@@ -8,14 +8,13 @@ holding its weights; the tail launch's op."""
 
 from __future__ import annotations
 
-import os
 from functools import partial
-from pathlib import Path
 from typing import Optional, Union
 
 import msgspec
 import torch
 
+from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 from sgl_amd_mono.common.precompile import compile_only
 
 from .config import HC_MULT, HIDDEN, KPOOL, VOCAB
@@ -173,33 +172,22 @@ IDX_BT_GROUP = INDEX_BLOCK_POOLS * KPOOL // PAGE_TOKENS
 KDA_ARGS = 21
 
 
-def ensure_writable_flydsl_cache() -> None:
-    """Point FlyDSL at a writable cache (aiter sets a read-only one)."""
-    cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
-    if cur and os.access(cur, os.W_OK):
-        return
-    path = Path.home() / ".flydsl" / "cache"
-    path.mkdir(parents=True, exist_ok=True)
-    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(path)
-
-
 class FlashRuntime:
     """The compiled launch for one (width, kind) plus the state its layers share:
     scratch mailboxes, the symmetric peer buffer, and the guard block, whose word 0
     is the step epoch (``advance_step``)."""
 
     def __init__(self, key, rank: int, group, device: torch.device):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.common.precompile import run_compiled
 
         from .kernel import build_flash_kernel
 
         ensure_writable_flydsl_cache()
         self.key, self.width, self.rank = key, key.rows, rank
         self.launch, self.sc, self.sy = build_flash_kernel(key)
-        self.dispatch = partial(_run_compiled, self.launch)
+        self.dispatch = partial(run_compiled, self.launch)
         self.peer = PeerBuffer(self.sy["_bytes"], group, rank, key.tp, device)
         self.peer.bytes.zero_()
         # the hand-off mailboxes, uncached as the peer buffer is: a line is read at its

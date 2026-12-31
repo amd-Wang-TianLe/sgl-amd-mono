@@ -16,6 +16,9 @@ compiles the named kernels (FlyDSL's compile-only mode); with ``--guarded`` a ke
 LLVM complained about is refused (``_main``).
 """
 
+import hashlib
+from pathlib import Path
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -28,6 +31,11 @@ from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.plan import THREADS, WAVES, kernel_sources
 
 SOURCES = kernel_sources(mx.__name__)
+# This file is not a module of the package, so ``kernel_sources`` does not see it, and
+# a test kernel's body is called by the jitted function, not part of it. The file's
+# own digest, taken at import as ``SOURCES`` is, goes into every kernel's key: a body
+# or a helper edited here is then another kernel, whatever the JIT's cache keys on
+OWN_SOURCE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 
 
 def _ld(ptr, i, n=1):
@@ -299,7 +307,7 @@ def build(name: str, blocks: int = 1):
     where the kernel takes a probe a thread."""
     body, threads, fixed = KERNELS[name]
     grid = fixed if fixed is not None else blocks
-    keyed = (name, grid, SOURCES)
+    keyed = (name, grid, SOURCES, OWN_SOURCE)
 
     @flyc.kernel(
         name=f"test_common_gfx942_{name}_{grid}", known_block_size=[threads, 1, 1]

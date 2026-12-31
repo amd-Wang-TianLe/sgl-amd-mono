@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from sglang.kernels.plugin_kernels.amd import spec as registry
+from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
 from test_glm53_flash_gfx942_weights import _moe_layer
 from test_glm53_flash_spec import (
     TEXT,
@@ -24,15 +26,6 @@ from test_glm53_flash_spec import (
     _Processor,
     _Rt,
 )
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
-try:
-    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.guards import covered_capture_sizes
 
 import sgl_amd_mono
 from sgl_amd_mono.glm53_flash.gfx942 import admission as A
@@ -74,6 +67,11 @@ def _cfg942(**kw):
             "speculative_num_steps": 5,
             "speculative_num_draft_tokens": 6,
             "linear_attn_verify_backend": "triton",
+            # SGLang's defaults: each expert in the slot of its own number
+            "init_expert_location": "trivial",
+            "ep_num_redundant_experts": 0,
+            # and the EP ranks of the start for as long as the server runs
+            "elastic_ep_backend": None,
             **kw,
         }
     )
@@ -164,8 +162,16 @@ def test_what_the_gfx942_launches_serve():
     # no wide launch; the launch checks run on verify steps
     assert not A.WIDE and A.NO_WIDE == REPLAYSSM_SPEC
     assert A.CHECK_VERIFY
-    # no MLA cache type among the server args the launches are held to
-    assert set(A.NARROW_ARGS) == {"enable_linear_replayssm", "enable_hisparse"}
+    # no MLA cache type among the server args the launches are held to; the experts
+    # are held to the slots of their own numbers, with no redundant ones, and the EP
+    # ranks to those the server starts with (no elastic EP)
+    assert A.NARROW_ARGS == {
+        "enable_linear_replayssm": (False,),
+        "enable_hisparse": (False,),
+        "init_expert_location": ("trivial",),
+        "ep_num_redundant_experts": (0,),
+        "elastic_ep_backend": (None,),
+    }
 
 
 def test_the_moe_side_of_a_build_is_expert_parallel():
@@ -202,7 +208,7 @@ def flash():
     reporting gfx942, and stand in ``sys.modules`` while this file's tests run."""
     from sgl_amd_mono.common import arch
 
-    if importlib.import_module(PACKAGE).ISA == "gfx942":
+    if importlib.import_module(f"{PACKAGE}.target").ISA == "gfx942":
         yield importlib.import_module(f"{PACKAGE}.spec")
         return
 
@@ -249,9 +255,16 @@ def test_the_spec_states_what_the_gfx942_launches_are_built_for(flash):
         registry.Feature.EXPERT_PARALLEL,
     }
     # no --kv-cache-dtype is required: SGLang's own layers read and write its caches.
-    # The other two arguments the narrow launches refuse stay refused
+    # The other two arguments the narrow launches refuse stay refused, and so is
+    # another placement of the experts than SGLang's default, and so is elastic EP
     assert "kv_cache_dtype" not in flash.SPEC.requires.server_args
-    assert set(flash._NARROW_ARGS) == {"enable_linear_replayssm", "enable_hisparse"}
+    assert set(flash._NARROW_ARGS) == {
+        "enable_linear_replayssm",
+        "enable_hisparse",
+        "init_expert_location",
+        "ep_num_redundant_experts",
+        "elastic_ep_backend",
+    }
     # a step runs at its own rows: no pad rows
     assert [flash._width(r) for r in flash.ROWS] == [6, 12]
     assert flash.LAUNCHED == ("dense", "kda")
@@ -301,6 +314,41 @@ def test_the_spec_refuses_the_other_args_the_narrow_launches_do_not_serve(
     _admit(monkeypatch)
     reasons = flash.SPEC.config_disable_reasons(_cfg942(**{arg: True}), FLASH)
     assert reasons == [f"{arg} True is not one of [False]"]
+
+
+@pytest.mark.parametrize(
+    "arg, value, want",
+    [
+        # a placement file: SGLang loads the experts into other slots than their
+        # numbers, where a launch reads the expert its router picks
+        (
+            "init_expert_location",
+            "placement.json",
+            "init_expert_location 'placement.json' is not one of ['trivial']",
+        ),
+        # slots beyond the model's 288 experts
+        (
+            "ep_num_redundant_experts",
+            8,
+            "ep_num_redundant_experts 8 is not one of [0]",
+        ),
+        # a backend of elastic EP: SGLang can retire and join EP ranks while it serves
+        (
+            "elastic_ep_backend",
+            "mooncake",
+            "elastic_ep_backend 'mooncake' is not one of [None]",
+        ),
+    ],
+    ids=["an expert location", "redundant experts", "elastic EP"],
+)
+def test_the_spec_refuses_another_placement_of_the_experts_before_the_weights_load(
+    flash, monkeypatch, arg, value, want
+):
+    _admit(monkeypatch)
+    # SGLang's default of each is served
+    assert flash.SPEC.config_disable_reasons(_cfg942(), FLASH) == []
+    reasons = flash.SPEC.config_disable_reasons(_cfg942(**{arg: value}), FLASH)
+    assert reasons == [want]
 
 
 REPLAYSSM_SPEC = (
@@ -369,6 +417,9 @@ def test_the_spec_refuses_what_the_launches_cannot_read_after_the_weights_load(
         logits_processor=_lp(),
     )
     assert flash.SPEC.model_disable_reasons(model, FLASH, {}) == []
+    # layer 1, a dense layer, has sparse attention (with its indexer): a dense layer
+    # runs as a launch, and no launch here runs sparse attention
+    layers[1] = _spec_layer(False)
     # layer 4's experts were not converted to FNUZ, layer 5 holds every expert at a
     # TP slice's width (--ep-size 1), layer 6 holds another card's
     layers[4] = _spec_layer(True, dtype=OCP)
@@ -381,9 +432,18 @@ def test_the_spec_refuses_what_the_launches_cannot_read_after_the_weights_load(
     )
     layers[11] = _spec_layer(False, dtype=torch.uint8, shuffled=False)
     reasons = flash.SPEC.model_disable_reasons(model, FLASH, {})
-    assert [r.split(":")[0] for r in reasons] == ["layer 4", "layer 5", "layer 6"]
-    assert "E4M3FNUZ" in reasons[0] and "72 whole routed experts" in reasons[1]
-    assert "global ids 72 to 143" in reasons[2]
+    assert [r.split(":")[0] for r in reasons] == [
+        "layer 1",
+        "layer 4",
+        "layer 5",
+        "layer 6",
+    ]
+    assert reasons[0] == (
+        "layer 1: a dense layer with sparse attention; the launches run a dense "
+        "layer with KDA attention only"
+    )
+    assert "E4M3FNUZ" in reasons[1] and "72 whole routed experts" in reasons[2]
+    assert "global ids 72 to 143" in reasons[3]
 
 
 def _kind(key):
@@ -672,12 +732,17 @@ def _verify_step(
     own=OWN,
     topk=None,
     capture=None,
+    scratch_by_unit=False,
+    scratch_rows=None,
 ):
     """One routed verify step of ``requests`` requests of 6 rows as gfx942 runs it,
     on fake launches (``_Launch``) and, for the layers ``own``, SGLang's layer
     (``_OwnLayer``). ``bind_kda``: what binds a KDA layer's state (nothing, without
     it); ``topk``: the top-k an own layer hands on, by layer; ``capture``: the
-    step's ``capture_hidden_mode.need_capture()`` (the final norm doubles its rows)."""
+    step's ``capture_hidden_mode.need_capture()`` (the final norm doubles its rows).
+    ``scratch_by_unit``, ``scratch_rows``: how SGLang addresses the KDA verify
+    scratch, as its state pool says and as the step carries it (without them: by
+    batch position, as on the pool the launches are served with)."""
     import contextlib
 
     import sglang.srt.layers.layer_boundary as boundary
@@ -727,7 +792,10 @@ def _verify_step(
     # request r: KDA slot 5 + 4 r, request row 7 + r
     slots = (5 + 4 * torch.arange(requests)).int()
     linear = SimpleNamespace(
-        forward_metadata=SimpleNamespace(mamba_cache_indices=slots),
+        forward_metadata=SimpleNamespace(
+            mamba_cache_indices=slots, verify_scratch_rows=scratch_rows
+        ),
+        state_pool=SimpleNamespace(verify_scratch_by_request_unit=scratch_by_unit),
         accept_count=accept_count,
         track_mamba_state_decode=lambda *args: tracked.append(args),
     )
@@ -802,6 +870,16 @@ def test_a_verify_step_runs_the_launches_with_sglang_s_layers_between_them(
     assert r.request_rows == [7] * 6 + [8] * 6 * (requests - 1)
     # at the width that holds its rows
     check_verify_step(r, requests, flash._width(6 * requests))
+
+
+def test_a_verify_step_is_not_held_to_the_dsa_backend_s_page_table(flash, monkeypatch):
+    # no launch here reads the page table (SGLang's own layer runs the sparse
+    # attention), so the step does not check how the DSA backend repeats a request's
+    # row in it, as the other ISA's sparse-attention launch needs: with another row
+    # for each row of the request the step runs as it does with a repeated one
+    page_table = torch.arange(6 * 4, dtype=torch.int32).reshape(6, 4)
+    r = _verify_step(flash, monkeypatch, 1, page_table=page_table)
+    check_verify_step(r, 1, 6)
 
 
 @pytest.mark.parametrize("requests", [1, 2])
@@ -985,12 +1063,6 @@ def test_a_verify_step_is_refused_before_its_first_launch(flash, monkeypatch):
     with pytest.raises(RuntimeError, match="committed KDA state"):
         r.forward()
     assert r.calls == []
-    # a page table that does not repeat a request's row
-    page_table = torch.arange(6 * 4, dtype=torch.int32).reshape(6, 4)
-    r = _verify_step(flash, monkeypatch, 1, page_table=page_table)
-    with pytest.raises(RuntimeError, match="no longer repeats"):
-        r.forward()
-    assert r.calls == []
     # a KDA state the launches were not built for: on gfx942 every launched layer
     # binds before layer 0 launches, not in the middle of the step; the layers
     # SGLang runs bind nothing
@@ -1005,3 +1077,16 @@ def test_a_verify_step_is_refused_before_its_first_launch(flash, monkeypatch):
     with pytest.raises(RuntimeError, match="layer 8: KDA state"):
         r.forward()
     assert bound == [0, 1, 2, 4, 5, 6, 8] and r.calls == []
+    # a verify scratch that SGLang addresses by request unit (its state pool says
+    # so, or the step carries the scratch rows of one): a launch writes a request's
+    # at its position in the step, rows SGLang's commit would not read. The step
+    # stops before a layer is bound
+    for how in (
+        {"scratch_by_unit": True},
+        {"scratch_rows": torch.zeros(1, dtype=torch.int32)},
+    ):
+        bound.clear()
+        r = _verify_step(flash, monkeypatch, 1, bind_kda=bind_kda, **how)
+        with pytest.raises(RuntimeError, match="verify scratch by request unit"):
+            r.forward()
+        assert bound == [] and r.calls == []

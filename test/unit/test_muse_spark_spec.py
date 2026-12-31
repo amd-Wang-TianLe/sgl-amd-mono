@@ -8,20 +8,13 @@ from unittest import mock
 
 import pytest
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
-try:
-    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.guards import covered_capture_sizes
+from sglang.kernels.plugin_kernels.amd import spec as registry
+from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
 
 import sgl_amd_mono
-from sgl_amd_mono.muse_spark import HF_CONFIG
 from sgl_amd_mono.muse_spark import spec as muse
 from sgl_amd_mono.muse_spark import weights as muse_weights
+from sgl_amd_mono.muse_spark.config import HF_CONFIG
 from sgl_amd_mono.muse_spark.gfx950.config import (
     EXPERTS,
     GATE_TEMPERATURE,

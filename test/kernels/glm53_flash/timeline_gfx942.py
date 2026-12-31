@@ -1,12 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
 """The stage marks of a timeline build of the GLM-5.3-Flash gfx942 launch
 (``FlashBuild.timeline``; ``check_layer_gfx942.py --timeline``), read on the CPU.
 
 A timeline build keeps, a (launch of the step, CTA), a row of int64 clock ticks (the
 device's 100 MHz counter): word ``i`` is the tick at which thread 0 of the CTA took
 mark ``layout.TL_MARKS[i]``. A stage's mark is taken by every CTA as it leaves the
-stage, an ``_in`` mark by a CTA whose task there got its inputs; a word a CTA did not
-write in this launch still holds an older launch's tick (or 0), which is how it is
-told apart: it is before the CTA's ``entry`` of this launch.
+stage, an ``_in`` mark by a CTA whose task there got its inputs. A launch stores a
+CTA's row as it ends: the word of a mark the CTA did not take is 0 (a tick before
+the CTA's ``entry`` of this launch reads the same: not taken), and a row no launch
+stored is zeros throughout, its ``entry`` too (``took_end``).
 
 ``reduce`` turns the rows of many launches of one shape into, a mark: how many CTAs
 took it, when the first, the median and the last of them did (microseconds since the
@@ -105,6 +107,14 @@ def ordered(ticks: torch.Tensor, marks) -> bool:
     before = torch.cummax(torch.where(taken, rel, -inf), dim=-1).values
     before = torch.cat([torch.full_like(before[..., :1], -inf), before[..., :-1]], -1)
     return bool((~taken | (rel >= before)).all())
+
+
+def took_end(ticks: torch.Tensor, marks) -> bool:
+    """Whether every CTA took the launch's last mark, ``end``, in every launch: the
+    CTA's ``entry`` is a tick and its ``end`` is not before it. A row no launch
+    stored is zeros, and zeros took nothing."""
+    entry, end = ticks[..., 0], ticks[..., marks.index("end")]
+    return bool(((entry > 0) & (end >= entry)).all())
 
 
 def lengths(ticks: torch.Tensor, marks) -> torch.Tensor:

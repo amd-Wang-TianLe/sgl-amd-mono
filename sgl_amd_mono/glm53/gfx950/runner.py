@@ -12,14 +12,13 @@ own norm."""
 
 from __future__ import annotations
 
-import os
 from functools import partial
-from pathlib import Path
 from typing import Optional
 
 import msgspec
 import torch
 
+from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 from sgl_amd_mono.common.precompile import compile_only
 
 from .config import GLM5_GLOBAL_HEADS, GLM5_GLOBAL_INTER, HIDDEN, KV_LORA, PE_DIM
@@ -151,16 +150,6 @@ class Glm53Step(msgspec.Struct, frozen=True):
     topk: torch.Tensor
 
 
-def ensure_writable_flydsl_cache() -> None:
-    """Point FlyDSL at a writable cache (aiter sets a read-only one)."""
-    cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
-    if cur and os.access(cur, os.W_OK):
-        return
-    path = Path.home() / ".flydsl" / "cache"
-    path.mkdir(parents=True, exist_ok=True)
-    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(path)
-
-
 class Glm53Epochs:
     """The guard blocks of several runtimes in one tensor, so that one launch
     advances all their step epochs (``advance``)."""
@@ -195,10 +184,9 @@ class Glm53Runtime:
         device: torch.device,
         epochs: Optional[Glm53Epochs] = None,
     ):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.common.precompile import run_compiled
 
         from .kernel import build_glm5_monokernel
 
@@ -253,7 +241,7 @@ class Glm53Runtime:
             native_fp4_mfma=key.mxfp4 and key.native_fp4,
             act_fp4=key.mxfp4 and not key.native_fp4,
         )
-        self.dispatch = partial(_run_compiled, self.launch)
+        self.dispatch = partial(run_compiled, self.launch)
         self.peer = PeerBuffer(self.sy["_bytes"], group, rank, key.tp, device)
         self.peer.bytes.zero_()
         # the hand-off mailboxes, uncached as the peer buffer is: a line is read at its

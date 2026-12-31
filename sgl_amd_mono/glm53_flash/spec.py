@@ -2,8 +2,8 @@
 """GLM-5.3-Flash on gfx950 and gfx942: the monokernel spec and its forward (RFC
 sgl-project/sglang#43949).
 
-Every layer is one launch for the whole decoder layer (``<isa>/kernel.py``: the
-package's ``__init__`` picks the ISA directory once, for the process); the
+Every layer is one launch for the whole decoder layer (``<isa>/kernel.py``:
+``target.py`` picks the ISA directory once, for the process); the
 dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. On gfx950 it serves
 the Quark checkpoint (MXFP4 experts) or the block-FP8 one (FP8 experts with 128 x 128
 scales); the rest of the layer is block FP8 in both. Layer 0 takes the
@@ -43,40 +43,37 @@ launches (``gfx942/forward.py``).
 from __future__ import annotations
 
 import importlib.util
-import os
+from typing import TYPE_CHECKING, cast
 
 import msgspec
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
-from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.glm53_flash import (
-    ISA,
-    checkpoint_reasons,
-    isa_module,
-    state_dtypes,
-    state_reasons,
-    wide,
-    wide_spec,
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
 )
+
+from sgl_amd_mono.common.hooks import check_enabled
+from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.glm53_flash import wide, wide_spec
+from sgl_amd_mono.glm53_flash.config import checkpoint_reasons
+from sgl_amd_mono.glm53_flash.target import ISA, isa_module
+
+if TYPE_CHECKING:
+    from sglang.srt.arg_groups.fields.device import Device
+    from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+        ForwardMetadata as MambaForwardMetadata,
+    )
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 # what this process's launches serve, as its ISA's directory states it
 # (``<isa>/admission.py``): the kernel widths (a step of fewer rows runs at the next
@@ -100,24 +97,33 @@ def _width(rows: int) -> int:
     return next(w for w in WIDTHS if w >= rows)
 
 
+def state_dtypes():
+    """The KDA state pool's dtypes (``mamba2_state_dtype(None)``)."""
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    return mamba2_state_dtype(None)
+
+
+def state_reasons(dtypes) -> list[str]:
+    """Whether SGLang's KDA state dtypes are supported (temporal f32/bf16, conv bf16)."""
+    if dtypes.temporal in (torch.float32, torch.bfloat16) and (
+        dtypes.conv == torch.bfloat16
+    ):
+        return []
+    return [
+        f"needs the KDA state in f32 or bf16 and its conv state in bf16, got "
+        f"{dtypes.temporal} and {dtypes.conv}"
+    ]
+
+
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
-        "page_size",
-        "kv_cache_dtype",
-        "enable_linear_replayssm",
-        "enable_linear_replayssm_spec",
-        "speculative_algorithm",
-        "speculative_eagle_topk",
-        "speculative_num_steps",
-        "speculative_num_draft_tokens",
-        "enable_unified_memory",
-        "linear_attn_backend",
-        "linear_attn_decode_backend",
-        "linear_attn_verify_backend",
         "enable_hisparse",
+        "enable_linear_replayssm",
         "expert_distribution_recorder_mode",
-        "watchdog_timeout",
+        "kv_cache_dtype",
+        "speculative_algorithm",
     ),
     "srt/configs/glm5_next.py": (
         "num_hidden_layers",
@@ -131,6 +137,7 @@ SGLANG_READS = {
         "SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK",
         "SGLANG_ENABLE_PP_SPEC",
     ),
+    "srt/configs/mamba_utils.py": ("mamba2_state_dtype",),
     "srt/configs/model_config.py": ("context_len",),
     "srt/distributed/parallel_state.py": ("cpu_group",),
     "srt/layers/attention/dsa/utils.py": ("aiter_can_use_preshuffle_paged_mqa",),
@@ -202,7 +209,7 @@ SGLANG_READS = {
         "logits_processor",
         "lm_head",
     ),
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "DeviceLimits",
         "MonoSpec",
         "Numerics",
@@ -244,17 +251,29 @@ SGLANG_READS = {
 # steps only: the check runs on those and judges the values above against the same
 # bounds. A verify step does not write the state but SGLang's verify scratch, the
 # state after each draft token (``inter_rec``, ``inter_conv``), which is held to the
-# bounds of the dense launches' state. The committed state it leaves as it found it,
-# to the bit (``committed``), and on its own FFN input rows a launch routes every
-# row to the experts SGLang's gate and top-k pick (``route_same_input_missed``: the
-# most of those 8 a row leaves out). gfx950's check reports none of these four.
+# bounds of the dense launches' state on the KDA heads of every rank (the largest of
+# the ranks' distances is judged). The committed state it leaves as it found it,
+# to the bit (``committed``). On its own FFN input rows a launch routes by the rule
+# of SGLang's gate and top-k on logits it sums itself: its router logit is its own
+# f32 sum rounded to bf16 and SGLang's is its GEMM's, so the two logits of an
+# expert may be adjacent bf16 values, and a row may so take one expert outside the
+# 8 SGLang's gate and top-k pick for it for one of them, where one such step
+# carries a key across the row's boundary (most often the 9th expert for the 8th).
+# What a row leaves out of those 8 that one bf16 step of one logit does not
+# explain is held to none (``route_same_input_unexplained``: the most a row leaves
+# out so, on the rank that leaves out most: with expert parallel every rank routes
+# for itself); the most a row leaves out at all is reported and has no bound
+# (``route_same_input_missed``). gfx950's check reports none of these.
 #
 # What an expert reads as FP8 the gfx942 launches quantize as SGLang does there: the
 # layer input and a routed expert's intermediate by AITER's per_1x128 (one f32 scale
 # a 128-wide block, its largest magnitude x f32(1 / 240)), the shared expert's
 # intermediate as AITER's fused clamp + SiLU + multiply makes it (the f32 product,
 # the scale its block's largest magnitude / 240). Their dense MLP runs on bf16
-# activations, as gfx950's (``gfx942/kernel.py``).
+# activations, as gfx950's (``gfx942/kernel.py``). So a gfx942 KDA launch's streams
+# and FFN input rows stay much closer to SGLang's than gfx950's, and gfx942 holds
+# them to bounds of its own on top of the ones below (``gfx942/admission.py``:
+# ``BOUNDS``); gfx950 states no such table and has none of its own.
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
@@ -268,8 +287,9 @@ NUMERICS = Numerics(
         # a verify launch leaves the committed state as it found it, to the bit
         "kda.committed.max_abs": 0.0,
         # on its own FFN input rows a launch leaves out none of the 8 experts SGLang's
-        # router picks for a row
-        "kda.route_same_input_missed.max_abs": 0.0,
+        # router picks for a row, but one for one outside them where one bf16 step
+        # of one logit carries a key across the row's boundary
+        "kda.route_same_input_unexplained.max_abs": 0.0,
         "dsa.streams.cosine": 0.95,
         "dsa.kv.cosine": 0.995,
         # the completed index pools' keys, dequantized (FP8 value x pool scale)
@@ -295,6 +315,9 @@ NUMERICS = Numerics(
         # distance in excess of SGLang's, relative to SGLang's (median 1.7e-5, max
         # 1.95e-2 over 270 inputs)
         "head.logits_vs_fp32.rel": 0.06,
+        # the bounds an ISA has of its own (``BOUNDS`` in its ``admission.py``); an
+        # ISA without that table has none
+        **getattr(admission, "BOUNDS", {}),
     },
 )
 
@@ -327,7 +350,7 @@ def _replayssm_spec() -> bool:
 _NARROW_ARGS = admission.NARROW_ARGS
 
 
-def _config_disable_reasons(cfg, hf_config) -> list[str]:
+def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
     from sglang.srt.layers.attention.dsa.utils import (
         aiter_can_use_preshuffle_paged_mqa,
     )
@@ -350,6 +373,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     # a verify request's rows are one draft chain, each row the next position
     if cfg.speculative_algorithm is not None and (
         cfg.speculative_eagle_topk != 1
+        or cfg.speculative_num_steps is None
         or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")
@@ -424,8 +448,16 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             reasons.append(f"{name}: {e}")
     for i in _covered_layers(hf_config):
         layer = model.model.layers[i]
-        if "dsa" not in LAUNCHED and not (_dense(hf_config, i) or layer.is_linear_attn):
-            continue  # gfx942: SGLang's own layer runs it, whatever it holds
+        if "dsa" not in LAUNCHED and not layer.is_linear_attn:
+            if not _dense(hf_config, i):
+                continue  # gfx942: SGLang's own layer runs it, whatever it holds
+            # a dense layer runs as a launch, and no launch of this ISA runs sparse
+            # attention: the build has no weights of it to bind
+            reasons.append(
+                f"layer {i}: a dense layer with sparse attention; the launches run a "
+                "dense layer with KDA attention only"
+            )
+            continue
         if _dense(hf_config, i):
             try:
                 weights.dense_weights(layer, i, tp, {})
@@ -524,9 +556,7 @@ class _Built:
         # the launch checks run SGLang's layer next to each launch: on decode steps,
         # and on verify steps where the ISA's launches serve those only
         # (``admission.CHECK_VERIFY``)
-        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and (
-            verify == 1 or admission.CHECK_VERIFY
-        )
+        self.check_layers = check_enabled() and (verify == 1 or admission.CHECK_VERIFY)
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
         n = max(WIDTHS)
@@ -616,8 +646,11 @@ class _Built:
         start(forward_batch)
         S = plan.key.rows
         W = _width(S)
-        owed = None
-        for i in sorted(self._layers):
+        layer_ids = sorted(self._layers)
+        owed = self._layer(
+            self._layers[layer_ids[0]], plan, input_ids, positions, None, forward_batch
+        )
+        for i in layer_ids[1:]:
             owed = self._layer(
                 self._layers[i], plan, input_ids, positions, owed, forward_batch
             )
@@ -640,13 +673,14 @@ class _Built:
         S = plan.key.rows
         W = _width(S)
         checking = self.check_layers and not torch.cuda.is_current_stream_capturing()
-        backend = get_attn_backend()
+        backend = cast("HybridLinearAttnBackend", get_attn_backend())
         V = self.verify
         # the KDA state indices and request rows are a request's (a verify step:
         # bs of them), the launches' a row's
-        slots = backend.linear_attn_backend.forward_metadata.mamba_cache_indices[
-            : S // V
-        ]
+        kda_md = cast(
+            "MambaForwardMetadata", backend.linear_attn_backend.forward_metadata
+        )
+        slots = kda_md.mamba_cache_indices[: S // V]
         op = L.ops[W]
         if L.i == 0:
             ins = (
@@ -671,10 +705,17 @@ class _Built:
                 buf[1, :S].copy_(rpi.repeat_interleave(V))
                 pos, rpi = buf[0, :S], buf[1, :S]
             idx = slots if slots.dtype == torch.int32 else slots.int()
-            page_table = backend.full_attn_backend.forward_metadata.real_page_table
+            dsa_md = cast("DSAMetadata", backend.full_attn_backend.forward_metadata)
+            page_table = dsa_md.real_page_table
             # the DSA backend repeats a verify request's page-table row for each row;
-            # an eager step checks it (a graph replays without the host)
-            if V > 1 and not torch.cuda.is_current_stream_capturing():
+            # an eager step checks it (a graph replays without the host) where a
+            # sparse-attention launch reads the table: without one, SGLang's own
+            # layer reads its page table as it is
+            if (
+                V > 1
+                and "dsa" in LAUNCHED
+                and not torch.cuda.is_current_stream_capturing()
+            ):
                 check_verify_page_table(page_table[:S], V)
             plan.state["dsa_rows"] = (self.rows[W], page_table[:S])
             step = {
@@ -705,12 +746,12 @@ class _Built:
                 layers=len(self._layers),
             )
         if L.kda:
-            self._bind_kda(L, backend.linear_attn_backend, V)
-            out = op.launch(*ins, state=L.state, state_idx=idx, step=step)
+            state = self._bind_kda(L, backend.linear_attn_backend, V)
+            out = op.launch(*ins, state=state, state_idx=idx, step=step)
             # a verify step's states are committed after it, with their radix copy
             if V == 1:
                 backend.linear_attn_backend.track_mamba_state_decode(
-                    forward_batch, L.state.conv_state, L.state.rec_state, slots, L.i
+                    forward_batch, state.conv_state, state.rec_state, slots, L.i
                 )
         else:
             self._bind_dsa(L, V, op.rt.key.kv_fp8)
@@ -726,7 +767,7 @@ class _Built:
         return _Owed(*out)
 
     @staticmethod
-    def _bind_kda(L: _Layer, kda, verify: int) -> None:
+    def _bind_kda(L: _Layer, kda, verify: int):
         """The layer's KDA state, and with MTP (``verify`` rows a request) its
         verify scratch."""
         FlashKdaState = isa_module("runner").FlashKdaState
@@ -750,7 +791,7 @@ class _Built:
                 bound,
             )
         ):
-            return
+            return L.state
         P3, H, D = L.attn.conv_w.shape[0], L.attn.a_log.shape[0], 128
         if not (
             conv.dtype == torch.bfloat16
@@ -769,6 +810,7 @@ class _Built:
             )
         if verify > 1 and not (
             ir is not None
+            and ic is not None
             and ir.dtype == rec.dtype
             and tuple(ir.shape[1:]) == (verify, H, D, D)
             and ir.stride()[1:] == (H * D * D, D * D, D, 1)
@@ -779,13 +821,15 @@ class _Built:
             raise RuntimeError(
                 f"GLM-5.3-Flash monokernel: layer {L.i}: KDA verify scratch "
                 f"{None if ir is None else (ir.dtype, tuple(ir.shape), ir.stride())}, "
-                f"conv window {ic.dtype} {tuple(ic.shape)} {ic.stride()}; needs "
-                f"{rec.dtype} [rows, {verify}, {H}, {D}, {D}] and dense bf16 "
+                f"conv window "
+                f"{None if ic is None else (ic.dtype, tuple(ic.shape), ic.stride())}; "
+                f"needs {rec.dtype} [rows, {verify}, {H}, {D}, {D}] and dense bf16 "
                 f"[rows, {verify}, 3, {P3}]"
             )
         L.state = FlashKdaState(
             conv_state=conv, rec_state=rec, inter_rec=ir, inter_conv=ic
         )
+        return L.state
 
     @staticmethod
     def _bind_dsa(L: _Layer, verify: int, kv_fp8: bool) -> None:
@@ -797,7 +841,7 @@ class _Built:
         INDEX_BLOCK_POOLS = runner.INDEX_BLOCK_POOLS
         FlashDsaCaches = runner.FlashDsaCaches
 
-        pool = get_token_to_kv_pool()
+        pool = cast("HybridLinearKVPool", get_token_to_kv_pool())
         kv = pool.get_key_buffer(L.i)
         kv = kv.view(kv.shape[0], -1)
         idx = pool.get_index_k_with_scale_buffer(L.i)
@@ -870,7 +914,8 @@ def _deadline(key, deadline_s: float, longest_s: int) -> float:
 
     if not key.tokens:
         return deadline_s
-    return min(max(deadline_s, 0.5 * get_device().watchdog_timeout), longest_s)
+    watchdog = cast("Device", get_device()).watchdog_timeout
+    return min(max(deadline_s, 0.5 * watchdog), longest_s)
 
 
 def _build(model, hf_config, ctx) -> _Built:

@@ -17,23 +17,20 @@ attention hands o_proj the same TP-local 12-head core as without it.
 
 from __future__ import annotations
 
-import msgspec
+from typing import TYPE_CHECKING, Any
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import Feature, Numerics
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import Feature, Numerics
+import msgspec
+from sglang.kernels.plugin_kernels.amd.spec import BuildContext, Feature, Numerics
 
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
 
+if TYPE_CHECKING:
+    import torch
+
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
+
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
-        "Feature",
-        "Numerics",
-        "KV_OFFLOAD",
-    ),
-    "srt/environ.py": ("envs", "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"),
     "srt/models/kimi_k3.py": ("KimiK31ForConditionalGeneration",),
 }
 
@@ -52,7 +49,7 @@ NUMERICS = Numerics(
 )
 
 
-def _config_disable_reasons(cfg, hf_config) -> list[str]:
+def _config_disable_reasons(cfg: ServerArgsView, hf_config: Any) -> list[str]:
     from sglang.srt.environ import envs
 
     # Kimi-K3's checks also take the DCP sizes and exchange, attention CP, the wide draft
@@ -84,7 +81,9 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     return reasons
 
 
-def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
+def _model_disable_reasons(
+    model: torch.nn.Module, hf_config: Any, copies: dict
+) -> list[str]:
     reasons = k3._model_disable_reasons(model, hf_config, copies)
     layers = k3._backbone(model).layers
     covered = [i for i, layer in enumerate(layers) if wide._is_covered(layer)]
@@ -106,7 +105,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return reasons + own
 
 
-def _build(model, hf_config, ctx):
+def _build(model: torch.nn.Module, hf_config: Any, ctx: BuildContext):
     return k3._build(model, hf_config, ctx, use_wide=True)
 
 

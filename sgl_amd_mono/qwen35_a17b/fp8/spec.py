@@ -19,29 +19,20 @@ declare, keep the standard forward.
 from __future__ import annotations
 
 import importlib.util
-import os
+from typing import TYPE_CHECKING, Any
 
 import torch
+from sglang.kernels.plugin_kernels.amd.spec import (
+    BuildContext,
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.qwen35_a17b.fp8.gfx950.layout import (
     BLOCK,
@@ -54,25 +45,8 @@ from sgl_amd_mono.qwen35_a17b.fp8.gfx950.layout import (
 )
 from sgl_amd_mono.qwen35_a17b.fp8.gfx950.shapes import BY_O_K, TP_SIZES, for_tp
 
-# The SGLang names this module reads (test/unit/test_contract.py pins them)
-SGLANG_READS = {
-    "srt/arg_groups/fields/*.py": (
-        "enable_linear_replayssm",
-        "speculative_algorithm",
-        "speculative_eagle_topk",
-        "speculative_num_steps",
-        "speculative_num_draft_tokens",
-    ),
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
-        "DeviceLimits",
-        "Feature",
-        "MonoSpec",
-        "Numerics",
-        "NumericsKind",
-        "Requirements",
-    ),
-    "srt/runtime_context.py": ("get_parallel",),
-}
+if TYPE_CHECKING:
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
@@ -130,8 +104,8 @@ def _quant(config) -> dict:
     return dict(raw or {})
 
 
-def _speculative_reasons(cfg) -> list[str]:
-    if getattr(cfg, "speculative_algorithm", None) is None:
+def _speculative_reasons(cfg: ServerArgsView) -> list[str]:
+    if cfg.speculative_algorithm is None:
         return []
     reasons = []
     topk = cfg.speculative_eagle_topk or 1
@@ -144,7 +118,7 @@ def _speculative_reasons(cfg) -> list[str]:
             f"--speculative-num-draft-tokens {VERIFY_TOKENS}, got topk {topk}, "
             f"{steps} steps, {tokens} tokens"
         )
-    if getattr(cfg, "enable_linear_replayssm", False):
+    if cfg.enable_linear_replayssm:
         reasons.append(
             "--enable-linear-replayssm: the verify step writes SGLang's per-token "
             "SSM scratch, which ReplaySSM replaces with a ring"
@@ -152,8 +126,7 @@ def _speculative_reasons(cfg) -> list[str]:
     return reasons
 
 
-def _config_disable_reasons(cfg, hf_config) -> list[str]:
-    _install_block_fp8_linear()
+def _config_disable_reasons(cfg: ServerArgsView | None, hf_config: Any) -> list[str]:
     reasons = _speculative_reasons(cfg) if cfg is not None else []
     text = _text(hf_config)
     reasons += [
@@ -395,7 +368,7 @@ class _Built:
         self.model = model
         self.runtime = runtime
         self.layout = layout
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self.check = check_enabled()
 
     def forward(
         self,
@@ -497,7 +470,7 @@ class _Built:
         return lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, None)
 
 
-def _build(model, hf_config, ctx):
+def _build(model: Any, hf_config: Any, ctx: BuildContext):
     del hf_config
     from sglang.srt.runtime_context import get_parallel
 
@@ -512,7 +485,6 @@ def _build(model, hf_config, ctx):
         raise ValueError(
             f"Qwen3.5 block-FP8 monokernel supports TP{list(TP_SIZES)}, got TP{tp}"
         )
-    _install_block_fp8_linear()
     layout = for_tp(tp)
     device = model.model.embed_tokens.weight.device
     # Picks the GEMV loop now: its compile check cannot run under graph capture
@@ -544,11 +516,3 @@ SPEC = MonoSpec(
     api_version=1,
     config_disable_reasons=_config_disable_reasons,
 )
-
-
-def _install_block_fp8_linear() -> None:
-    # Prefill uses SGLang's block-FP8 linear, whose gfx950 small-M helper imports
-    # symbols that module no longer defines. Install the stand-in before that import.
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gemv import _allow_block_fp8_linear
-
-    _allow_block_fp8_linear()

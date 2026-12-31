@@ -10,24 +10,24 @@ from unittest import mock
 
 import pytest
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
-
+from sglang.kernels.plugin_kernels.amd import spec as registry
 from test_qwen4_35b_a3b_views import _hc as view_hc  # noqa: E402
 from test_qwen4_35b_a3b_views import _layer as view_layer  # noqa: E402
 
 import sgl_amd_mono
-from sgl_amd_mono.qwen4_35b_a3b import HF_CONFIG, INDEXER_CONFIG, LAYER_PATTERN, MAX_CTX
 from sgl_amd_mono.qwen4_35b_a3b import spec as a3b
+from sgl_amd_mono.qwen4_35b_a3b.config import (
+    HF_CONFIG,
+    INDEXER_CONFIG,
+    LAYER_PATTERN,
+    MAX_CTX,
+)
 from sgl_amd_mono.qwen4_35b_a3b.gfx950 import layout as LY
 from sgl_amd_mono.qwen4_exp import spec as family
-from sgl_amd_mono.qwen38_flash_next import HF_CONFIG as Q38_CONFIG
-from sgl_amd_mono.qwen38_flash_next import INDEXER_CONFIG as Q38_INDEXER
 from sgl_amd_mono.qwen38_flash_next import draft as q38_draft
 from sgl_amd_mono.qwen38_flash_next import spec as q38
+from sgl_amd_mono.qwen38_flash_next.config import HF_CONFIG as Q38_CONFIG
+from sgl_amd_mono.qwen38_flash_next.config import INDEXER_CONFIG as Q38_INDEXER
 
 TARGET, DRAFT = "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"
 # Qwen/Qwen4-35B-A3B-1118 config.json, text_config
@@ -176,12 +176,9 @@ def _server_args(**changes):
 
 
 def _family_reasons(cfg):
-    try:
-        import sglang.srt.arg_groups.model_override_base as overrides
-        import sglang.srt.kernel_plugins.amd.binding as binding
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        import sglang.srt.arg_groups.overrides as overrides
-        import sglang.srt.monokernels.guards as binding
+    import sglang.srt.arg_groups.model_override_base as overrides
+    import sglang.srt.kernel_plugins.amd.binding as binding
+
     with (
         mock.patch.object(binding, "features_in_use", return_value=set()),
         mock.patch.object(

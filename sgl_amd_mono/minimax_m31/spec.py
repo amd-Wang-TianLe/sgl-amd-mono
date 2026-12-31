@@ -19,32 +19,26 @@ differences on the live rows; the bounds in ``NUMERICS`` come from these runs.
 from __future__ import annotations
 
 import logging
-import os
 import re
 from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 import torch
+from sglang.kernels.plugin_kernels.amd.spec import (
+    BuildContext,
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
+from sgl_amd_mono.common.hooks import check_enabled
+from sgl_amd_mono.minimax_m31.gfx950 import ffn
 
-from sgl_amd_mono.minimax_m31 import ffn
+if TYPE_CHECKING:
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 logger = logging.getLogger(__name__)
 
@@ -54,14 +48,6 @@ BLOCKS = 256
 
 # The SGLang names this glue reads, by file under the sglang package
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
-        "DeviceLimits",
-        "Feature",
-        "MonoSpec",
-        "Numerics",
-        "NumericsKind",
-        "Requirements",
-    ),
     "srt/models/minimax_m3.py": (
         "is_layer_sparse",
         '"_is_layer_to_capture"',
@@ -85,8 +71,6 @@ SGLANG_READS = {
     ),
     "srt/models/minimax_common/amd/minimax_m3_hip.py": ("attn_quant_format",),
     "srt/distributed/parallel_state.py": ("get_tp_group", "rank_in_group", "cpu_group"),
-    "srt/runtime_context.py": ("get_parallel",),
-    "srt/environ.py": ("envs",),
     "srt/layers/layer_boundary/residual/batch.py": (
         "start",
         "stream_of",
@@ -132,7 +116,7 @@ def is_m31(hf_config) -> bool:
     return isinstance(q, dict) and str(q.get("moe_quant_algo", "")).upper() == "NVFP4"
 
 
-def config_disable_reasons(cfg, hf_config) -> list[str]:
+def config_disable_reasons(cfg: ServerArgsView, hf_config: Any) -> list[str]:
     """What the spec's requirements cannot state."""
     import importlib.util
 
@@ -179,7 +163,9 @@ def config_disable_reasons(cfg, hf_config) -> list[str]:
     return reasons
 
 
-def load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
+def load_tensor(
+    copies: dict, model: torch.nn.Module, name: str, tensor: torch.Tensor
+) -> None:
     """Keep this rank's shard of each sparse layer's MXFP8 shared expert, by its
     checkpoint name (``...layers.{i}.block_sparse_moe.shared_experts.{gate,up,down}_proj
     .{weight,weight_scale_inv}``): the rows of gate / up, the columns of down."""
@@ -202,7 +188,7 @@ def _sparse_ids(model) -> list[int]:
     return [i for i, layer in enumerate(model.model.layers) if layer.is_layer_sparse]
 
 
-def model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
+def model_disable_reasons(model: Any, hf_config: Any, copies: dict) -> list[str]:
     reasons = []
     sparse = _sparse_ids(model)
     if not sparse or sparse != list(range(sparse[0], len(model.model.layers))):
@@ -216,6 +202,7 @@ def model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         )
         if (
             w13 is None
+            or w2 is None
             or w13.dtype != torch.uint8
             or tuple(w13.shape) != (ffn.EXPERTS, 2 * ffn.INTER, ffn.HIDDEN // 2)
             or not getattr(w13, "is_shuffled", False)
@@ -277,7 +264,7 @@ def _o_proj_input(o_proj):
 def _shared_mxfp8(copies: dict, i: int):
     """Layer i's shared expert in the launch's MXFP8 layout (``a16w8.layout``), from the
     checkpoint values the load hook kept: (w13, s13, w2, s2), gate / up separated."""
-    from sgl_amd_mono.minimax_m31 import a16w8
+    from sgl_amd_mono.minimax_m31.gfx950 import a16w8
 
     def take(proj):
         return (
@@ -299,7 +286,7 @@ class _Built:
         self.lm, self.model = lm, lm.model
         self.runner, self.peer, self.weights = runner, peer, weights
         self.first, self.sparse = sparse[0], sparse
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(self, plan, input_ids, positions, forward_batch, *args, **kwargs):
         lm = self.lm
@@ -398,13 +385,13 @@ class _Built:
             forward_batch.residual_stream = original
 
 
-def build(model, hf_config, ctx):
+def build(model: Any, hf_config: Any, ctx: BuildContext):
     from types import SimpleNamespace
 
     from sglang.srt.distributed import get_tp_group
 
     from sgl_amd_mono.common.peer import PeerBuffer
-    from sgl_amd_mono.minimax_m31.runner import FfnRunner
+    from sgl_amd_mono.minimax_m31.gfx950.runner import FfnRunner
 
     group = get_tp_group()
     rank, device = (

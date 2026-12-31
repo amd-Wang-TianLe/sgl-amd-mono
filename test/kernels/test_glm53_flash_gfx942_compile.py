@@ -6,7 +6,9 @@ accumulators, no stack. The MoE is built under expert parallel (``_ep``: the MI3
 recipe's ``--ep-size 4``, 72 whole routed experts a rank and its slice of the shared
 one), row-major and expert-major (``_epm``: an expert's weights read once for every
 row that picks it); a key whose experts are sliced by TP is refused with the reason,
-and so is a sparse-attention key (SGLang's own layer runs those layers on gfx942).
+and so are a sparse-attention key (SGLang's own layer runs those layers on gfx942)
+and an expert-parallel key of a width or an expert count the MoE's stages do not
+cover.
 
 Compile only: FlyDSL builds each launch for gfx942 and LLVM writes its code. Nothing
 is launched and no GPU is needed, so this says that the code fits the target, not
@@ -164,9 +166,10 @@ def test_launch_fits_gfx942(kind, rows, verify, tmp_path):
 @pytest.mark.parametrize("kind", ["embed", "dense", "head", "kda_ep"])
 def test_a_timeline_build_fits_and_keeps_its_marks_in_scratch(kind, tmp_path):
     """``FlashBuild.timeline`` (the test hook that times a launch's stages): the build
-    is a kernel of its own name, fits the same budget (the marks live in scratch, not
-    in LDS), and its scratch ends with a row of ``TL_POINTS`` int64 marks a (launch of
-    the step, CTA) past the regions of the build without them."""
+    is a kernel of its own name, fits the same budget with a CTA's row of marks in its
+    LDS, and its scratch ends with a row of ``TL_POINTS`` int64 marks a (launch of
+    the step, CTA) past the regions of the build without them, where the launch
+    stores its LDS row as it ends."""
     pytest.importorskip("flydsl")
     pytest.importorskip("aiter")
     from sgl_amd_mono.common.stamps import TL_POINTS
@@ -252,6 +255,33 @@ def test_builder_refuses_experts_sliced_by_tp(kind, tmp_path):
     rc, out, isa = _compile(_key(kind, 12), tmp_path)
     assert rc != 0 and isa is None, out[-3000:]
     assert "the MoE is built under expert parallel only" in out, out[-3000:]
+
+
+# Expert shapes the MoE's stages do not cover, as (the fields of an expert-parallel
+# key that differ, what the builder says): a routed expert's mid of 10 K blocks, more
+# than one a wave and not a whole number a wave; a shared expert's mid of more values
+# than a CTA's threads quantize; 36 experts a rank, on four ranks half the model's;
+# all 288 on every rank at a whole expert's width, each then added once a rank
+_UNCOVERED_EXPERTS = {
+    "inter-1280": (dict(inter=1280), "would leave K blocks of a mid out"),
+    "shared-4096": (dict(shared_inter=4096), "wider than a CTA quantizes"),
+    "experts-36": (dict(experts=36), "a rank holds N_EXPERTS / tp whole experts"),
+    "experts-288": (dict(experts=288), "a rank holds N_EXPERTS / tp whole experts"),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_UNCOVERED_EXPERTS))
+def test_builder_refuses_expert_shapes_its_stages_do_not_cover(shape, tmp_path):
+    """The MoE's stages add every K block of a mid, quantize every value of the shared
+    expert's mid and take the ranks' experts to be the model's only for the widths and
+    the expert counts they were written for: a key outside them is refused, with the
+    reason, before anything is compiled."""
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    change, said = _UNCOVERED_EXPERTS[shape]
+    rc, out, isa = _compile(dict(_key("ffn_ep", 6), **change), tmp_path)
+    assert rc != 0 and isa is None, out[-3000:]
+    assert said in out, out[-3000:]
 
 
 # Wrong edits of kernel.py, as (a text that is once in the file, its replacement).

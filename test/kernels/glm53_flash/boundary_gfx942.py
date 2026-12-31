@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``check_layer_gfx942.py --report-boundary``: the mHC boundaries of a gfx942 launch
-against SGLang's own layer code, each on the launch's own values. A report: it counts
-and judges nothing.
+"""``check_layer_gfx942.py --check-boundary``: the mHC boundaries of a gfx942 launch
+against SGLang's own layer code, each on the launch's own values.
 
 A KDA layer's launch has three hand-offs where streams are mixed (an ``ffn`` launch
 has the last one alone); the launch leaves each in a mailbox:
@@ -21,20 +20,22 @@ The reference is SGLang's mHC state of a GLM-5.3-Flash layer, built as the layer
 builds it, with the layer class's own methods (``hc_attn_pre``, ``hc_ffn_pre``,
 ``hc_ffn_post_pre``, ``hc_post``) on a stand-in that holds what they read: five
 config values and the two stages' parameters. Which kernels answer is then SGLang's
-to decide, under the recipe's environment; the report says which did (on gfx942 with
-AITER: ``mhc_post``, ``mhc_pre`` with the norm in it, and for a step of at most 16
-rows the fused ``mhc_fused_post_pre``, whose mix projection reads the streams before
-their rounding to bf16).
+to decide. Of the model's recipe that decision reads one variable on gfx942,
+``SGLANG_USE_AITER``, which the check sets in its own process; and the check
+requires the kernels a server's layer has there (``mhc_post``, ``mhc_pre`` with the
+norm in it, and for a step of at most 16 rows the fused ``mhc_fused_post_pre``,
+whose mix projection reads the streams before their rounding to bf16), not
+whichever answered.
 
 The attention's output never leaves the launch as one row; it is the sum of the
 ranks' partials, which every rank holds in its peer buffer, added as SGLang's custom
 all-reduce and the launch's seam add them: in f32 in rank order, rounded to bf16
-once. Every reference starts from the launch's own upstream values, so what a line
-counts is that hand-off's own difference. Two lines check the reading itself: the
-launch's streams are its own post (``seam_post``, the launch's order of terms in
-torch) of what was read, bit for bit, or the reading is wrong."""
+once. Every reference starts from the launch's own upstream values, so a hand-off's
+rows are held to that hand-off's own difference: each value handed over has its
+bound on a row's relative L2 (``bounds_gfx942.py``). Two lines check the reading
+itself: the launch's streams are its own post (``seam_post``, the launch's order of
+terms in torch) of what was read, value for value, or the reading is wrong."""
 
-import ast
 import os
 import types
 
@@ -49,13 +50,18 @@ from sgl_amd_mono.glm53_flash.gfx942.config import (
 )
 
 MIX_A = HC_MULT * (1 + HC_MULT)
-RECIPE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "..",
-    "..",
-    "e2e",
-    "glm53_flash_mi300x_server.py",
-)
+# the values a launch hands over, in the order of the hand-offs: the name of its
+# mailbox (or output) and what a line calls it
+HANDED = {
+    "rnew_a": "1. the streams after the owed post",
+    "a_in": "2. the attention input",
+    "post_a": "2. the attention's post",
+    "comb_a": "2. the attention's comb",
+    "rnew": "3. the streams after the attention's post",
+    "a": "3. the FFN input",
+    "post": "3. the FFN's post",
+    "comb": "3. the FFN's comb",
+}
 
 
 def _words(buf: torch.Tensor, offset: int, count: int) -> torch.Tensor:
@@ -123,22 +129,6 @@ def seam_post(x, res, post, comb) -> torch.Tensor:
     return (acc + post[:, :, None].float() * x[:, None, :].float()).bfloat16()
 
 
-def recipe_env() -> dict:
-    """The environment the model's recipe gives a server (its ``ENV``), read from the
-    recipe's text, set here for what is not set yet: SGLang's choice of mHC kernels
-    is made under it, in the check's own process."""
-    env = {}
-    with open(RECIPE) as f:
-        for node in ast.parse(f.read()).body:
-            if isinstance(node, ast.Assign) and [
-                t.id for t in node.targets if isinstance(t, ast.Name)
-            ] == ["ENV"]:
-                env = ast.literal_eval(node.value)
-    for name, value in env.items():
-        os.environ.setdefault(name, value)
-    return env
-
-
 def sglang_layer(ffn, attn=None):
     """SGLang's mHC state of a GLM-5.3-Flash layer as ``Glm5NextDecoderLayer`` builds
     it, the layer's methods bound to a stand-in that holds what they read (the
@@ -202,9 +192,14 @@ def sglang_boundaries(ins, vals: dict, x_attn, ffn, attn=None) -> dict:
     """SGLang's layer at the launch's hand-offs, on the launch's device. ``ins``: the
     launch's inputs (x, residual, post [n, HC_MULT], comb) of its n rows; ``vals``:
     ``launch_values`` of those rows; ``x_attn`` [n, HIDDEN] the attention's output.
-    Returns, a hand-off, what SGLang makes of the launch's values there, and under
-    ``took`` a sentence on the kernels that answered."""
-    recipe_env()
+    Returns, a hand-off, what SGLang makes of the launch's values there, under
+    ``took`` a sentence on the kernels that answered, and under ``not_served`` what
+    of them is not as a server's layer has it at a step of at most 16 rows (empty:
+    the attention's read with the norm in it, the FFN's read by the fused boundary
+    with the norm in it, AITER's mHC in use and not switched off at run time)."""
+    # of the model's recipe SGLang's choice of mHC kernels reads this one variable on
+    # gfx942 (a server runs with it): set in the check's own process
+    os.environ.setdefault("SGLANG_USE_AITER", "1")
     from sglang.kernels.ops.layernorm import mhc
     from sglang.srt.models.deepseek_common.amd import deepseek_v4_fused_mhc as fused
 
@@ -258,6 +253,19 @@ def sglang_boundaries(ins, vals: dict, x_attn, ffn, attn=None) -> dict:
         f"{fused._AITER_MHC_FUSED_POST_PRE_RUNTIME_DISABLED})"
     )
     ref["took"] = "; ".join(said)
+    by_fused = took.get("hc_ffn_post_pre") is True
+    pre_on = not mhc._AITER_MHC_RUNTIME_DISABLED
+    fused_on = not fused._AITER_MHC_FUSED_POST_PRE_RUNTIME_DISABLED
+    served = {
+        "the FFN's read is the fused boundary with the norm in it": by_fused,
+        "AITER's mHC is in use": bool(mhc._use_aiter_mhc()),
+        "AITER's mHC pre was not switched off at run time": pre_on,
+        "AITER's fused boundary was not switched off at run time": fused_on,
+    }
+    if attn is not None:
+        by_norm = took.get("hc_attn_pre") is True
+        served["the attention's read has the norm in it"] = by_norm
+    ref["not_served"] = [name for name, so in served.items() if not so]
     return ref
 
 
@@ -302,19 +310,46 @@ def _f32_line(mine: torch.Tensor, ref: torch.Tensor) -> str:
     )
 
 
-def report(ins, vals: dict, x_attn, ref: dict, what: str) -> None:
-    """Print the hand-offs' lines (nothing is judged)."""
+def judge(ins, vals: dict, x_attn, ref: dict, what: str) -> bool:
+    """Print the hand-offs' lines and judge them. True when
+
+    - SGLang's layer answered with the kernels a server's has (``ref``'s
+      ``not_served`` is empty);
+    - at both posts the launch's streams are its own post (``seam_post``) of what
+      was read, value for value (a zero of either sign is one value);
+    - every row of every value handed over (``HANDED``) is within its bound of
+      SGLang's row (``bounds_gfx942.BOUNDARY_ROW_REL``; relative L2, the package's
+      ``check._by_row``).
+
+    How many values are SGLang's bits is printed and not judged."""
+    import bounds_gfx942 as bounds
+
+    from sgl_amd_mono.glm53_flash.check import _by_row
+
     x, res, post, comb = ins
-    tag = f"{what}: (a report, nothing is judged)"
-    print(f"{tag} SGLang's layer here: {ref['took']}", flush=True)
-    if "rnew_a" in vals:
-        own = seam_post(x, res, post, comb)
+    n = x_attn.shape[0]
+    tag = f"{what}: (not judged)"
+    print(f"{what}: SGLang's layer here: {ref['took']}", flush=True)
+    ok = not ref["not_served"]
+    if not ok:
         print(
-            f"{tag} the reading: the launch's streams after the owed post are its "
-            f"own post of its inputs in {int((_steps(vals['rnew_a'], own) == 0).sum())} "
-            f"of {own.numel()} values",
+            f"{what}: SGLANG'S LAYER DID NOT ANSWER WITH THE KERNELS A SERVER'S HAS, "
+            f"not so: {'; '.join(ref['not_served'])}",
             flush=True,
         )
+
+    def own(mine, made, after, of):
+        same = int((_steps(mine, made) == 0).sum())
+        print(
+            f"{what}: the reading: the launch's streams after {after} are its own "
+            f"post of {of} in {same} of {made.numel()} values",
+            flush=True,
+        )
+        return same == made.numel()
+
+    if "rnew_a" in vals:
+        made = seam_post(x, res, post, comb)
+        ok = own(vals["rnew_a"], made, "the owed post", "its inputs") and ok
         print(
             f"{tag} 1. the owed post against SGLang's write-back of the launch's "
             f"inputs: {_bf16_line(vals['rnew_a'], ref['rnew_a'])}",
@@ -330,13 +365,9 @@ def report(ins, vals: dict, x_attn, ref: dict, what: str) -> None:
         residual, p, c = vals["rnew_a"], vals["post_a"], vals["comb_a"]
     else:
         residual, p, c = res, post, comb
-    own = seam_post(x_attn, residual, p, c)
-    print(
-        f"{tag} the reading: the launch's streams after the attention's post are its "
-        f"own post of the ranks' partials summed in "
-        f"{int((_steps(vals['rnew'], own) == 0).sum())} of {own.numel()} values",
-        flush=True,
-    )
+    made = seam_post(x_attn, residual, p, c)
+    after, of = "the attention's post", "the ranks' partials summed"
+    ok = own(vals["rnew"], made, after, of) and ok
     print(
         f"{tag} 3. the FFN boundary against SGLang's read of the launch's values: "
         f"the streams: {_bf16_line(vals['rnew'], ref['rnew'])}; the FFN input: "
@@ -353,3 +384,14 @@ def report(ins, vals: dict, x_attn, ref: dict, what: str) -> None:
         f"{int(both.sum())}",
         flush=True,
     )
+    for name, title in HANDED.items():
+        if name not in vals:
+            continue
+        held = bounds.judge_rows(
+            what,
+            f"{title} against SGLang's, a row's relative L2",
+            _by_row(vals[name], ref[name], n),
+            bounds.BOUNDARY_ROW_REL[name],
+        )
+        ok = held and ok
+    return ok

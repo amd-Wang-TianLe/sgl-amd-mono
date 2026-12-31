@@ -464,14 +464,17 @@ def lds_plan(
     verify: int = 1,
     experts: int = 0,
     shared_inter: int = 0,
+    marks: int = 0,
 ) -> dict:
     """The launch's LDS, in f32 words: one array of regions X (every stage's staging
     area in turn, as large as the largest: ``x``, by user), MISC, KEYS, DNW, RED,
     OUT and the expert-major MoE's route table RT. The MoE (``experts``: expert
     parallel) stages one row's FP8 input and one (row, slot)'s FP8 mid at a time;
     with ``grouped`` (expert-major) a unit's rows' FP8 input, and their FP8 mid next
-    to the down tile's term of every (row, slot). Raises when the launch does not
-    fit gfx942's 64 KB a workgroup."""
+    to the down tile's term of every (row, slot). A timeline build keeps a CTA's
+    row of ``marks`` int64 stage marks in an array of its own past that one
+    (``mark_bytes``). Raises when the launch does not fit gfx942's 64 KB a
+    workgroup."""
     assert not dsa, NO_DSA
     S = samples
     shard = FlashShard(npes)
@@ -529,10 +532,15 @@ def lds_plan(
     }
     plan["WORK_WORDS"] = X + MISC + KEYS + DNW + RED + OUT + RT
     plan["work_bytes"] = plan["WORK_WORDS"] * 4
-    if plan["work_bytes"] > LDS_BYTES:
+    lds_bytes = plan["work_bytes"]
+    if marks:
+        # the marks' array starts on a 16-byte boundary of its own
+        plan["mark_bytes"] = marks * 8
+        lds_bytes = _align(lds_bytes, 16) + plan["mark_bytes"]
+    if lds_bytes > LDS_BYTES:
         top = max(x, key=x.get)
         raise AssertionError(
-            f"gfx942: this launch needs {plan['work_bytes']} bytes of LDS a workgroup, "
+            f"gfx942: this launch needs {lds_bytes} bytes of LDS a workgroup, "
             f"the target has {LDS_BYTES} (largest staging area: {top}, "
             f"{x[top] * 4} bytes)"
         )

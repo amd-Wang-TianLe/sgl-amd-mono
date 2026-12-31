@@ -6,15 +6,12 @@ and its model refusal reasons; SGLang checks its declared requirements, as for e
 from types import SimpleNamespace
 
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
+from sglang.kernels.plugin_kernels.amd import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.deepseek_v41 import CANDIDATES, HF_CONFIG, draft
+from sgl_amd_mono.deepseek_v41 import draft
 from sgl_amd_mono.deepseek_v41 import spec as dsv41
+from sgl_amd_mono.deepseek_v41.config import CANDIDATES, HF_CONFIG
 
 # DeepSeek-V4.1-Flash's layer structure (its config.json)
 FLASH = SimpleNamespace(

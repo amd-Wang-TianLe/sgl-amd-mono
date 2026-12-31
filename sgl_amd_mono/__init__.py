@@ -9,9 +9,15 @@ their forwards (``<model>/spec.py``, ``<model>/draft.py``) and its kernels per I
 entry point in ``pyproject.toml``), which registers each spec.
 """
 
+from __future__ import annotations
+
 import contextvars
+import importlib.util
 import os
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
+
+if TYPE_CHECKING:
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 __version__ = "0.1.0.dev0"
 
@@ -82,198 +88,101 @@ def backend_of(implementation: Any) -> str:
 
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
-SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
-        "register",
-        "register(model_type)",
-        "find_spec",
-        "find_spec(model_type)",
-        "name",
-    ),
-    "srt/kernel_plugins/amd/binding.py|srt/monokernels/binding.py": ("device_isa",),
-    "srt/arg_groups/model_override_base.py": ("resolving_view", "_model_config"),
-    "srt/configs/model_config.py": ("hf_config",),
-    "srt/arg_groups/overrides.py": ("declare_resolution", '"_resolved_overrides"'),
-    "srt/arg_groups/fields/exec_.py": (
-        "cuda_graph_config",
-        "disable_cuda_graph_padding",
-        "enable_amd_monokernel",
-    ),
-    "srt/model_executor/cuda_graph_config.py": (
-        "decode",
-        '"decode"',
-        "backend",
-        '"disabled"',
-        "bs",
-        "max_bs",
-        "with_phase",
-    ),
-    # Hook name may be handle_monokernel or legacy handle_amd_monokernel (#46625).
-    "srt/arg_groups/resolution_hooks.py": ("register_resolution_hook",),
-}
-
-_RESOLVING_CFG: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "sgl_amd_mono_resolving_cfg", default=None
+_RESOLVING_CFG: contextvars.ContextVar[Optional[ServerArgsView]] = (
+    contextvars.ContextVar("sgl_amd_mono_resolving_cfg", default=None)
 )
 _MONOKERNEL_HOOK_INSTALLED = False
 
 
-def resolving_config() -> Any:
+def resolving_config() -> Optional[ServerArgsView]:
     """Active ResolvingConfig inside handle_monokernel, or None outside it."""
     return _RESOLVING_CFG.get()
 
 
-def _selected_spec_is_kimi(server_args: Any, implementation: Any) -> bool:
-    model_config = getattr(server_args, "_model_config", None)
-    if model_config is None:
-        return False
-    hf_config = model_config.hf_config
-    archs = getattr(hf_config, "architectures", None)
-    if not archs:
-        return False
-    model_type = getattr(hf_config, "model_type", None)
-    try:
-        from sglang.kernels.plugin_kernels.amd.spec import find_spec
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import find_spec
-    try:
-        from sglang.srt.kernel_plugins.amd.binding import device_isa
-    except ModuleNotFoundError:
-        from sglang.srt.monokernels.binding import device_isa
-
-    spec, _ = find_spec(
-        backend=backend_of(implementation),
-        architectures=archs,
-        isa=device_isa(),
-        model_type=model_type,
-    )
-    if spec is None or spec.name not in ("kimi_k3_hip", "kimi_k31_hip"):
-        return False
-    from sgl_amd_mono.kimi_k3 import spec as k3_spec
-    from sgl_amd_mono.kimi_k31 import spec as k31_spec
-
-    return spec is k3_spec.SPEC or spec is k31_spec.SPEC
-
-
-def _restore_k3_exact_decode_graphs(
-    server_args: Any,
-    orig_graph: Any,
-    added: Any,
-    hook_name: str,
-    declare_resolution: Any,
-    with_phase: Any,
-) -> None:
-    cg_entries = [
-        (src, fields["cuda_graph_config"])
-        for src, fields in added
-        if "cuda_graph_config" in fields
-    ]
-    if not cg_entries:
-        return
-    prev_graph = orig_graph
-    last_decode_change = None
-    for src, entry_graph in cg_entries:
-        prev_key = (
-            None
-            if prev_graph is None
-            else (prev_graph.decode.bs, prev_graph.decode.max_bs)
-        )
-        entry_key = (
-            None
-            if entry_graph is None
-            else (entry_graph.decode.bs, entry_graph.decode.max_bs)
-        )
-        if entry_key != prev_key:
-            last_decode_change = (src, prev_graph, entry_graph)
-        prev_graph = entry_graph
-    final_graph = cg_entries[-1][1]
-    if (
-        last_decode_change is None
-        or last_decode_change[0] != hook_name
-        or final_graph is None
-        or final_graph.decode.backend == "disabled"
-    ):
-        return
-    _, pre_shrink_graph, shrunk_graph = last_decode_change
-    if pre_shrink_graph is None or not pre_shrink_graph.decode.bs:
-        return
-    pre_set = set(pre_shrink_graph.decode.bs)
-    new_set = set(shrunk_graph.decode.bs or ())
-    if pre_set - new_set:
-        restored = sorted(pre_set | new_set)
-        declare_resolution(
-            server_args,
-            hook_name,
-            cuda_graph_config=with_phase(
-                final_graph,
-                "decode",
-                bs=restored,
-                max_bs=max(restored),
-            ),
-        )
-
-
 def _install_monokernel_resolution_hook() -> None:
+    """Expose ``ResolvingConfig`` to specs during ``handle_monokernel``.
+
+    Requires SGLang >= sgl-project/sglang#63026 (20261230 ROCm image) so models
+    using ``--disable-cuda-graph-padding`` keep exact ``cuda_graph_bs`` sizes.
+    """
     global _MONOKERNEL_HOOK_INSTALLED
     if _MONOKERNEL_HOOK_INSTALLED:
         return
     try:
         from sglang.srt.arg_groups.model_override_base import resolving_view
-        from sglang.srt.arg_groups.overrides import declare_resolution
         from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
-        from sglang.srt.model_executor.cuda_graph_config import with_phase
     except ImportError:
         return
 
-    def _make_scope_hook(hook_name: str):
-        def _scope_resolving_cfg(server_args, previous):
-            cfg = resolving_view(server_args)
-            orig_graph = cfg.cuda_graph_config
-            before = len(getattr(server_args, "_resolved_overrides", None) or ())
-            cfg_token = _RESOLVING_CFG.set(cfg)
-            try:
-                previous(server_args)
-                # When CUDA graph padding is disabled for Kimi-K3/K3.1, SGLang
-                # already generated exact batch sizes; undo any prior decode
-                # size dropped by the built-in hook, preserving later
-                # prefill-only overrides and other plugins' decode caps.
-                if (
-                    cfg.enable_amd_monokernel
-                    and cfg.disable_cuda_graph_padding
-                    and _selected_spec_is_kimi(server_args, cfg.enable_amd_monokernel)
-                ):
-                    added = (getattr(server_args, "_resolved_overrides", None) or ())[
-                        before:
-                    ]
-                    _restore_k3_exact_decode_graphs(
-                        server_args,
-                        orig_graph,
-                        added,
-                        hook_name,
-                        declare_resolution,
-                        with_phase,
-                    )
-            finally:
-                _RESOLVING_CFG.reset(cfg_token)
-
-        return _scope_resolving_cfg
-
-    # SGLang renamed handle_amd_monokernel -> handle_monokernel in #46625.
-    for hook_name in ("handle_monokernel", "handle_amd_monokernel"):
+    def _scope_resolving_cfg(
+        server_args: ServerArgsView, previous: Callable[[ServerArgsView], None]
+    ) -> None:
+        cfg_token = _RESOLVING_CFG.set(
+            cast("ServerArgsView", resolving_view(server_args))
+        )
         try:
-            register_resolution_hook(hook_name)(_make_scope_hook(hook_name))
-            _MONOKERNEL_HOOK_INSTALLED = True
-            return
-        except ValueError:
-            continue
+            previous(server_args)
+        finally:
+            _RESOLVING_CFG.reset(cfg_token)
+
+    try:
+        register_resolution_hook("handle_monokernel")(_scope_resolving_cfg)
+        _MONOKERNEL_HOOK_INSTALLED = True
+    except ValueError:
+        return
+
+
+def _model_forward_api():
+    # An older host can still use the independent --enable-amd-monokernel specs.
+    installer = "sglang.srt.kernel_plugins.model_forward"
+    try:
+        if importlib.util.find_spec(installer) is None:
+            return None
+    except ModuleNotFoundError as exc:
+        if not exc.name or not installer.startswith(exc.name):
+            raise
+        return None
+    import sglang.kernels.plugin_kernels.megakernel.spec as providers
+
+    return providers
+
+
+_FORWARD_HOOK_INSTALLED = False
+
+
+def _register_model_forward() -> None:
+    global _FORWARD_HOOK_INSTALLED
+    providers = _model_forward_api()
+    if providers is None:
+        return
+
+    for architecture in (
+        "MiniMaxM3SparseForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+    ):
+        providers.register(
+            architecture=architecture,
+            target="rocm",
+            path="sgl_amd_mono.minimax_m31.serving.forward:SPEC",
+        )
+
+    if not _FORWARD_HOOK_INSTALLED:
+        from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
+
+        from .minimax_m31.serving import settings
+
+        register_resolution_hook("handle_cuda_graph_config")(
+            settings.resolve_graph_defaults
+        )
+        register_resolution_hook("handle_model_specific_adjustments")(
+            settings.resolve_defaults
+        )
+        _FORWARD_HOOK_INSTALLED = True
 
 
 def register_specs() -> None:
     """The plugin entry point, which SGLang runs in every process."""
-    try:
-        from sglang.kernels.plugin_kernels.amd.spec import register
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import register
+    from sglang.kernels.plugin_kernels.amd.spec import register
 
     # SGLANG_AMD_MONO_MUSE_DRAFT=0: the Muse Spark DFlash2 draft is not registered, so SGLang runs the draft's own
     # forward (a stack whose draft configuration the draft kernels do not read) while the target runs the kernels
@@ -294,11 +203,4 @@ def register_specs() -> None:
                 model_type=model_type,
             )
     _install_monokernel_resolution_hook()
-
-    # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this
-    # package's kernels with that LLVM instead of FlyDSL's bundled one (common/rocm_codegen.py)
-    llvm_dir = os.environ.get("SGLANG_AMD_MONO_ROCM_LLVM")
-    if llvm_dir:
-        from sgl_amd_mono.common import rocm_codegen
-
-        rocm_codegen.install(llvm_dir)
+    _register_model_forward()
