@@ -280,9 +280,10 @@ The GPU jobs start in parallel once `plan` completes (since `unit-tests (CPU)` a
 checks (the table above). The PR test runs every entry but those with
 `"pr": False`: models AgentX no longer tests (DeepSeek-V4-Pro, Kimi-K3,
 Qwen3.5-397B-A17B, Qwen3.8-2.4T-A95B, Qwen4-35B-A3B), or ones whose kernel
-cases run under another entry (GLM-5.3 MXFP4 TP8, Kimi-K3 Quark). Entries with
-kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash,
-GLM-5.3-Flash on MI300X) stay in; their server checks warn. A dispatch with
+cases run under another entry (GLM-5.3 MXFP4 TP8, Kimi-K3 Quark), or the MI300X
+entry of a package whose changes run another one (GLM-5.3-Flash on MI300X). Entries with
+kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash)
+stay in; their server checks warn. A dispatch with
 `models` still runs any entry, and the weekly run runs those it lists. Of the others:
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs
