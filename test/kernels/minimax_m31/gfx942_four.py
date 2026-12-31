@@ -390,7 +390,7 @@ ENTRY_COMPARED = (
 ENTRY_NEGATIVES = ("blocks", "stalekv", "unmasked", "skewemb")
 # the graph check's own (any segment), and the negatives that need no second rank
 GRAPH_NEGATIVES = ("frozen", "carried")
-TP1_NEGATIVES = ("blocks", "stalekv", "pick", "frozen", "carried")
+TP1_NEGATIVES = ("blocks", "stalekv", "pick", "logit", "expert", "frozen", "carried")
 # random weights: a vocabulary whose last shard is short (4032 rows with its padding,
 # 1008 a rank of four, the last rank's last 32 rows zeros)
 SMALL_VOCAB = 4000
@@ -424,6 +424,7 @@ NEGATIVES = {
     "skewemb": "(entry) rank 3's embeddings are one bf16 step off in one element",
     "eatnan": "the routed experts' sum has 0 where SGLang's has a NaN or an Inf",
     "logit": "one score of the router is one f32 step off (--logits bytes)",
+    "expert": "row 0's fourth expert is the one whose score ranks fifth, on SGLang's own scores",
     "drift": "every 2048th element of the routed experts' sum is one bf16 step off (a gate run's statistics)",
     "nanbits": "NOT a defect: the routed experts' sum holds torch's NaN (7fc0) where SGLang's holds a NaN; a special step passes it",
     "frozen": "(graph) a captured step reads copies of its inputs, not the step's tensors: a replay sees the captured values",
@@ -444,6 +445,7 @@ REJECTED_BY = {
     "skewemb": "|res_new|ranks",
     "eatnan": "|routed@where",
     "logit": "|logits",
+    "expert": "|ids@own_logits",
     "drift": "STAT",
     "nanbits": "(nothing: the bits of a NaN are not held on a special step)",
     "frozen": "graph|",
@@ -1641,6 +1643,17 @@ class Negative:
             o["ids"], o["weights"] = S.gate(
                 lg, self.ctx.weights.bias
             )  # its own gate on its own scores
+        elif self.name == "expert":
+            # row 0's fourth pick is the expert whose score ranks fifth; the scores,
+            # the weights and the other picks stay SGLang's
+            ranked = (o["logits"][:1].sigmoid() + self.ctx.weights.bias).topk(
+                S.TOPK_EXPERTS + 1, dim=-1
+            )
+            fifth = ranked.indices[0, S.TOPK_EXPERTS]
+            ids = o["ids"].clone()
+            assert not (ids[0] == fifth).any(), "neg:expert: the fifth is a pick"
+            ids[0, S.TOPK_EXPERTS - 1] = fifth
+            o["ids"] = ids
         elif self.name == "nanbits":
             r = o["routed"]
             o["routed"] = torch.where(

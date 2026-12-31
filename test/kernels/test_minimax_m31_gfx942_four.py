@@ -123,6 +123,27 @@ class TestMonoMinimaxM31Gfx942FourOneRank(_Four):
             "--widths", "8", rejects="|y",
         )  # fmt: skip
 
+    def test_a_router_score_one_step_off_is_rejected(self):
+        # the scores are held to SGLang's bytes on the candidate's own rows: one
+        # score one f32 step off fails that record, whether or not a row's experts
+        # change. SGLang's own ops at the same step pass
+        self._check(
+            "the FFN half", "--candidate", "ref", "--checks", "compare",
+            "--widths", "8",
+        )  # fmt: skip
+        self._check(
+            "the FFN half", "--candidate", "neg:logit", "--checks", "compare",
+            "--widths", "8", rejects="|logits",
+        )  # fmt: skip
+
+    def test_a_row_that_picks_another_expert_is_rejected(self):
+        # on SGLang's own scores: SGLang's gate, run on the candidate's scores,
+        # names the experts a row must pick
+        self._check(
+            "the FFN half", "--candidate", "neg:expert", "--checks", "compare",
+            "--widths", "8", rejects="|ids@own_logits",
+        )  # fmt: skip
+
     def test_a_cache_row_the_front_did_not_write_is_rejected(self):
         self._check(
             "a whole layer", "--candidate", "neg:stalekv", "--checks", "graph",
