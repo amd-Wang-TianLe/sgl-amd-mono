@@ -12,15 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
-try:
-    from sglang.srt.kernel_plugins.amd import binding
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import guards as binding
+from sglang.kernels.plugin_kernels.amd import spec as registry
+from sglang.srt.kernel_plugins.amd import binding
 
 import sgl_amd_mono
 from sgl_amd_mono.minimax_m31.gfx942 import admission as A
