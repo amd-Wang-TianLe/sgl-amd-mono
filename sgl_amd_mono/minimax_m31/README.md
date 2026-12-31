@@ -2,8 +2,9 @@
 
 `sgl_amd_mono/minimax_m31/` runs MiniMax-M3.1-Flash's steps at `--tp-size 4` through SGLang's monokernel
 interface (RFC sgl-project/sglang#43949), with launches of its own on each of two ISAs. `spec.py` picks the ISA
-once (`common/arch.py`): the gfx950 launch is the package's flat files, the gfx942 launches are `gfx942/`, and
-neither side imports the other.
+once (`common/arch.py`): the gfx950 launch is `gfx950/`, the gfx942 launches are `gfx942/`, and neither side
+imports the other. `ops/` and `serving/` are the plugin's full forward on MI350X, `--model-forward-backend mono`
+(see the root README), which this page does not cover.
 
 | | gfx950 (MI350X) | gfx942 (MI300X) |
 | --- | --- | --- |
@@ -17,8 +18,8 @@ neither side imports the other.
 
 A routed step runs `spec._Built.forward` in place of the model's forward. The embedding, the dense layers and
 each sparse layer's input norm and attention stay SGLang's modules; the rest of a sparse layer is one launch
-(`ffn.py`), from the attention output (o_proj) through the attention's inter-card sum and residual add, the
-post-attention norm, the router, the shared and the routed experts to the MoE's inter-card sum.
+(`gfx950/ffn.py`), from the attention output (o_proj) through the attention's inter-card sum and residual add,
+the post-attention norm, the router, the shared and the routed experts to the MoE's inter-card sum.
 
 ## gfx942
 
@@ -124,7 +125,7 @@ wait.
 | file | contents |
 | --- | --- |
 | `spec.py` | the specs of both ISAs: gfx950's refusals, build and forward; on gfx942 the spec built from `gfx942/` and the registration of the draft's |
-| `ffn.py`, `runner.py`, `sync.py`, `a16w4.py`, `a16w8.py`, `check.py` | gfx950: the FFN launch, its host side, its hand-offs, the MXFP4 and MXFP8 operands, check mode |
+| `gfx950/ffn.py`, `gfx950/runner.py`, `gfx950/sync.py`, `gfx950/a16w4.py`, `gfx950/a16w8.py`, `check.py` | gfx950: the FFN launch, its host side, its hand-offs, the MXFP4 and MXFP8 operands, check mode |
 | `gfx942/admission.py` | what gfx942 serves: the widths, the requirements, each refusal |
 | `gfx942/forward.py` | the target's forward, its hand-offs to the launches, the build at load, check mode |
 | `gfx942/whole_layer.py`, `gfx942/whole_runner.py` | the whole-layer, entry and last-layer launches and their host side |
@@ -146,7 +147,7 @@ wait.
 | `test/kernels/test_minimax_m31_gfx942_launches.py` | 1 and 4 MI300X | the forward's launches, built as a server builds them, against SGLang's ops at every width, eager and replayed from a graph: a layer as its four launches (at one rank), one launch a layer (MoE and dense), the last layer with the model's norm and the step's entry, each against the launches it replaces; a launch's result shown wrong on purpose is rejected; a step whose first row is padding leaves the scratch bytes of that row's routed-expert products as they were filled (the FFN launch of the four, at one rank); a stall on one rank stops every rank |
 | `test/e2e/test_minimax_m31_mi300x_server.py` | 4 MI300X | the server on the recipe: the routing line, every rank's build and its steps at every width, eager and captured, the draft's steps and KV write on their launches, chat GSM8K on the served widths and past the largest, check mode (every launch and every step SGLang's bits with its routed experts on triton_kernels, every MoE layer within the spec's bound of SGLang's standard path where that is its other kernel, no violation line), the same server without the flag and then with it (GSM8K by sgl-eval question by question; the same greedy tokens one request at a time where stock runs its routed experts on triton_kernels, the draft's accept length and the KL of the verify steps' tokens against the prefill path, both beside stock's), and the stop of every rank on a stalled wait |
 | `test/kernels/minimax_m31/` | MI300X, by hand | the check programs: `check_gfx942.py` (a stage or a launch on one card), `gfx942_selfcheck.py` (that program on itself), `gfx942_four.py` (a segment at one rank or four), `gfx942_draft.py` (the draft at TP4), `gfx942_real.py` (the references on a server's tensors), `gfx942_mid_bound.py` (a padded first row in the FFN launch at one rank), and their inputs, references, verdicts and negatives |
-| `test/kernels/test_minimax_m31_ffn.py`, `test/e2e/test_minimax_m31_server.py` | MI350X | gfx950: the FFN launch against native ops, and the server |
+| the `minimax_m31` entry's `kernel_tests` and `e2e_tests` in `scripts/ci/models.py` | MI350X | gfx950: the FFN launch against native ops, the `ops/` operators, and the server |
 
 The on-card tests skip where there is no gfx942 GPU, and the CI's nodes are MI355X, so they are run by hand on
 MI300X (`MONO_CI_QUICK_KERNELS=1` samples the widths; `MINIMAX_M31_FLASH_QUARK_MODEL_PATH` names the checkpoint's
