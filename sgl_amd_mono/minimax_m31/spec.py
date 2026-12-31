@@ -30,29 +30,16 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        BuildContext,
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        register,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        BuildContext,
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        register,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    BuildContext,
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+    register,
+)
 
 from sgl_amd_mono import BACKEND
 from sgl_amd_mono.common.arch import GFX942
