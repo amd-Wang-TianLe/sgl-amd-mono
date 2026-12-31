@@ -12,6 +12,7 @@ entry point in ``pyproject.toml``), which registers each spec.
 from __future__ import annotations
 
 import contextvars
+import importlib.util
 import os
 from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
@@ -131,6 +132,54 @@ def _install_monokernel_resolution_hook() -> None:
         return
 
 
+def _model_forward_api():
+    # An older host can still use the independent --enable-amd-monokernel specs.
+    installer = "sglang.srt.kernel_plugins.model_forward"
+    try:
+        if importlib.util.find_spec(installer) is None:
+            return None
+    except ModuleNotFoundError as exc:
+        if not exc.name or not installer.startswith(exc.name):
+            raise
+        return None
+    import sglang.kernels.plugin_kernels.megakernel.spec as providers
+
+    return providers
+
+
+_FORWARD_HOOK_INSTALLED = False
+
+
+def _register_model_forward() -> None:
+    global _FORWARD_HOOK_INSTALLED
+    providers = _model_forward_api()
+    if providers is None:
+        return
+
+    for architecture in (
+        "MiniMaxM3SparseForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+    ):
+        providers.register(
+            architecture=architecture,
+            target="rocm",
+            path="sgl_amd_mono.minimax_m31.serving.forward:SPEC",
+        )
+
+    if not _FORWARD_HOOK_INSTALLED:
+        from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
+
+        from .minimax_m31.serving import settings
+
+        register_resolution_hook("handle_cuda_graph_config")(
+            settings.resolve_graph_defaults
+        )
+        register_resolution_hook("handle_model_specific_adjustments")(
+            settings.resolve_defaults
+        )
+        _FORWARD_HOOK_INSTALLED = True
+
+
 def register_specs() -> None:
     """The plugin entry point, which SGLang runs in every process."""
     from sglang.kernels.plugin_kernels.amd.spec import register
@@ -154,3 +203,4 @@ def register_specs() -> None:
                 model_type=model_type,
             )
     _install_monokernel_resolution_hook()
+    _register_model_forward()
