@@ -35,7 +35,7 @@ from sglang.kernels.plugin_kernels.amd.spec import (
 )
 
 from sgl_amd_mono.common.hooks import check_enabled
-from sgl_amd_mono.minimax_m31 import ffn
+from sgl_amd_mono.minimax_m31.gfx950 import ffn
 
 if TYPE_CHECKING:
     from sgl_amd_mono.common.sglang_types import ServerArgsView
@@ -264,7 +264,7 @@ def _o_proj_input(o_proj):
 def _shared_mxfp8(copies: dict, i: int):
     """Layer i's shared expert in the launch's MXFP8 layout (``a16w8.layout``), from the
     checkpoint values the load hook kept: (w13, s13, w2, s2), gate / up separated."""
-    from sgl_amd_mono.minimax_m31 import a16w8
+    from sgl_amd_mono.minimax_m31.gfx950 import a16w8
 
     def take(proj):
         return (
@@ -391,7 +391,7 @@ def build(model: Any, hf_config: Any, ctx: BuildContext):
     from sglang.srt.distributed import get_tp_group
 
     from sgl_amd_mono.common.peer import PeerBuffer
-    from sgl_amd_mono.minimax_m31.runner import FfnRunner
+    from sgl_amd_mono.minimax_m31.gfx950.runner import FfnRunner
 
     group = get_tp_group()
     rank, device = (
