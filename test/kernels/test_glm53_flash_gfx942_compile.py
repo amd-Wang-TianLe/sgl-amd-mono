@@ -166,9 +166,10 @@ def test_launch_fits_gfx942(kind, rows, verify, tmp_path):
 @pytest.mark.parametrize("kind", ["embed", "dense", "head", "kda_ep"])
 def test_a_timeline_build_fits_and_keeps_its_marks_in_scratch(kind, tmp_path):
     """``FlashBuild.timeline`` (the test hook that times a launch's stages): the build
-    is a kernel of its own name, fits the same budget (the marks live in scratch, not
-    in LDS), and its scratch ends with a row of ``TL_POINTS`` int64 marks a (launch of
-    the step, CTA) past the regions of the build without them."""
+    is a kernel of its own name, fits the same budget with a CTA's row of marks in its
+    LDS, and its scratch ends with a row of ``TL_POINTS`` int64 marks a (launch of
+    the step, CTA) past the regions of the build without them, where the launch
+    stores its LDS row as it ends."""
     pytest.importorskip("flydsl")
     pytest.importorskip("aiter")
     from sgl_amd_mono.common.stamps import TL_POINTS
