@@ -574,10 +574,13 @@ MODELS = {
     # draft's steps of 7.
     "minimax_m31_mi300x": {
         "name": "MiniMax-M3.1-Flash (MI300X)",
-        # the weekly run (Saturdays): its unit tests and, of its kernel tests, the
+        # Not in the PR test: the CI nodes are MI355X and serve none of it, and a
+        # change to the package runs minimax_m31. The weekly run (Saturdays) and a
+        # dispatch with models=minimax_m31_mi300x run it: of its kernel tests, the
         # two card-less ones, of the checks' verdict rules and of their guard bytes
-        # (the on-card ones skip on the CI's MI355X nodes and are run by hand on
-        # MI300X)
+        # (the on-card ones skip on the MI355X nodes and are run by hand on MI300X);
+        # its unit tests run in `common`
+        "pr": False,
         "weekly": True,
         "packages": ["minimax_m31"],
         "archs": [

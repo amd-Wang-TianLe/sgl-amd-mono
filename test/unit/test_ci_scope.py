@@ -191,7 +191,6 @@ def test_broad_refactor_over_max_packages_uses_canary_subset(tmp_path):
         "glm53_flash",
         "kimi_k31",
         "minimax_m31",
-        "minimax_m31_mi300x",
         "muse_spark",
     }
 
