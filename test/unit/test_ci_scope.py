@@ -358,6 +358,7 @@ def test_nightly_covers_all_active_served_agentx_models():
         "glm53_flash_mi300x",
         "glm53_mxfp4_tp2",
         "minimax_m31",
+        "minimax_m31_mi300x",
         "muse_spark",
     }
 
