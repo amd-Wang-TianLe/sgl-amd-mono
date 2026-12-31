@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from sgl_amd_mono.common.hip_ext import write_cached_text
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -783,3 +785,39 @@ def test_run_falls_back_to_tmp_on_kernel_cache_oserror(tmp_path):
             os.environ["SGLANG_AMD_MONO_CACHE_DIR"]
             == f"/tmp/sgl-amd-mono-cache-{pr.name}"
         )
+
+
+@pytest.mark.parametrize(
+    "mode, ci_full, want_fast",
+    [
+        ("pr", None, "1"),
+        ("pr", "", "1"),
+        ("pr", "1", None),
+        ("nightly", None, None),
+        ("weekly", None, None),
+    ],
+    ids=["pr-unset", "pr-empty", "pr-full", "nightly", "weekly"],
+)
+def test_run_sets_pr_fast_only_for_non_full_pr_mode(tmp_path, mode, ci_full, want_fast):
+    with patch.dict(os.environ):
+        os.environ["MONO_CI_PR_FAST"] = "stale"
+        if ci_full is None:
+            os.environ.pop("CI_FULL", None)
+        else:
+            os.environ["CI_FULL"] = ci_full
+        run, _, _ = _make_run(tmp_path)
+        run.args.mode = mode
+        seen: dict[str, str | None] = {}
+
+        def record_unit_tests(_why):
+            seen["MONO_CI_PR_FAST"] = os.environ.get("MONO_CI_PR_FAST")
+            return ("pass", "ok")
+
+        with (
+            patch.object(run, "trust_checkouts"),
+            patch.object(run, "sh", return_value=0),
+            patch.object(run_model, "versions", return_value={}),
+            patch.object(run, "unit_tests", record_unit_tests),
+        ):
+            run.run()
+        assert seen["MONO_CI_PR_FAST"] == want_fast

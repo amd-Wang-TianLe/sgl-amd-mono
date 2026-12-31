@@ -30,9 +30,10 @@ differ only in the package or in ``--enable-amd-monokernel``. Sides:
 
 A model whose ``models.py`` entry merged before its package has no base package;
 its off side is its server-speed base. (A model new in the PR is not run at all:
-``models.py`` comes from the base branch.) Kernel tests run with
-MONO_CI_QUICK_KERNELS=1, at the widths each test picks as representative, except
-in the weekly run, which sweeps every width.
+``models.py`` comes from the base branch.) Outside the weekly run, kernel tests
+run with MONO_CI_QUICK_KERNELS=1 at representative widths; default PR runs
+(without CI_FULL=1) also set MONO_CI_PR_FAST=1 so e2e suites run a single
+routing+KL server and kernel suites check boundary widths at the served TP size.
 """
 
 import argparse
@@ -1235,6 +1236,11 @@ class Run:
             if a.mode != "weekly":
                 # the weekly run sweeps every width
                 os.environ["MONO_CI_QUICK_KERNELS"] = "1"
+            if a.mode == "pr" and not os.environ.get("CI_FULL"):
+                # fast PR gate: single-server e2e + boundary kernel widths
+                os.environ["MONO_CI_PR_FAST"] = "1"
+            else:
+                os.environ.pop("MONO_CI_PR_FAST", None)
             res = self.result["checks"]
             failed = None
             for name in self.checks:
