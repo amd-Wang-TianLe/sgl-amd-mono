@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from sglang.kernels.plugin_kernels.amd import spec as registry
+from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
 from test_glm53_flash_gfx942_weights import _moe_layer
 from test_glm53_flash_spec import (
     TEXT,
@@ -24,15 +26,6 @@ from test_glm53_flash_spec import (
     _Processor,
     _Rt,
 )
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
-try:
-    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.guards import covered_capture_sizes
 
 import sgl_amd_mono
 from sgl_amd_mono.glm53_flash.gfx942 import admission as A

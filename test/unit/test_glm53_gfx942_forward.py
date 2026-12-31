@@ -1,18 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.3's routed step on gfx942 (``sgl_amd_mono/glm53/gfx942/forward.py``), on
-CPU with stand-in launches and stand-in SGLang layers. Where only the layers that
-reuse a top-k are launches: which layer runs where, what is settled and handed over
-at each change of side, the keys a run of launches attends, what the tail and the
-logits processor get, the width a step of 1 to 16 rows runs at, and what check mode
-compares: each launch layer with SGLang's layer on the launch's input rows and the
-run's top-k, no layer SGLang runs; the allocators SGLang's layers are handed, which
-are its own forward's; and the two layer orders the step refuses, a run that reuses
-a top-k no layer of SGLang's handed on and a tail after a layer of SGLang's. Where
-every layer is a launch: one run from the step's tokens (SGLang's embedding is not
-run) or, where layer 0 is a dense launch, from SGLang's embedding rows, no layer of
-SGLang's, the keys the layers that run their indexer select, and check mode's
-reference of every layer. Check mode reads FP8 as gfx942's launches write it. The
-step tables run under Triton's interpreter."""
+CPU with stand-in launches. Every layer is a launch: one run from the step's tokens
+(SGLang's embedding is not run) or, where layer 0 is a dense launch, from SGLang's
+embedding rows, settled, without gradients; no layer of SGLang's, the keys the
+layers that run their indexer select, what the tail and the logits processor get,
+the width a step of 1 to 16 rows runs at, and check mode's reference of every layer.
+Check mode reads FP8 as gfx942's launches write it. The step tables run under
+Triton's interpreter."""
 
 import contextlib
 import sys
@@ -28,9 +22,8 @@ from sgl_amd_mono.glm53 import check
 from sgl_amd_mono.glm53 import spec as glm53
 from sgl_amd_mono.glm53.gfx942 import forward
 
-# the layers SGLang runs: the dense layers, then every fourth layer from 6
-SGLANG = [0, 1, 2] + list(range(6, 78, 4))
-LAUNCHED = [i for i in range(78) if i not in SGLANG]
+# the layers that run their own indexer: the dense layers, then every fourth from 6
+INDEXER = [0, 1, 2] + list(range(6, 78, 4))
 # the launch widths gfx942 builds
 WIDTHS = (2, 4, 8, 12, 16)
 
@@ -50,368 +43,6 @@ class _Launch:
         return (h.float() + 1).bfloat16()
 
 
-def _seed(i, rows):
-    """SGLang's top-k of layer i: row r keeps 3 + r keys, then -1."""
-    topk = torch.full((rows, glm53.TOPK), -1, dtype=torch.int32)
-    for r in range(rows):
-        topk[r, : 3 + r] = 1000 * i + 10 * r + torch.arange(3 + r, dtype=torch.int32)
-    return topk
-
-
-def _mixed_step(rows, checking=False, before=0, gemm=0, launched=None, no_topk=()):
-    """A step of ``rows`` rows; ``before``: after a step of that many rows on the
-    same object, whose events are dropped. ``gemm``: the model's size of the GEMM
-    outputs' zero allocator. ``launched``: the launch layers, where not ``LAUNCHED``;
-    ``no_topk``: SGLang's layers that hand no top-k on."""
-    import sglang.srt.model_executor.forward_context as forward_context
-
-    from sgl_amd_mono.glm53.gfx942.config import HIDDEN
-
-    events, boundary, grads, allocators = [], [], set(), []
-    launched = LAUNCHED if launched is None else launched
-
-    def layer_fn(i):
-        def call(positions, hidden, fb, zero, gemm_zero, scaling, **kw):
-            # the layer before a run of launches hands its top-k on; 0 and 1 do not
-            hands = i + 1 in launched and i not in no_topk
-            topk = _seed(i, hidden.shape[0]) if hands else None
-            events.append(("sglang", i, hidden.float().clone(), kw))
-            allocators.append([zero, gemm_zero])
-            grads.add(torch.is_grad_enabled())
-            return (hidden.float() + 1).bfloat16(), topk
-
-        return call
-
-    model = SimpleNamespace(
-        embed_tokens=lambda ids: ids.float()[:, None].expand(-1, HIDDEN).bfloat16(),
-        layers=[layer_fn(i) for i in range(78)],
-        next_full_attention_layer_id={i: i + 100 for i in range(78)},
-        gemm_output_zero_allocator_size=gemm,
-    )
-
-    def fold(hidden, fb):
-        events.append(("fold", hidden.float().clone()))
-        return hidden
-
-    def set_written(hidden, fb):
-        events.append(("set_written", hidden.float().clone()))
-        return hidden
-
-    class Share:
-        def __init__(self, fb, topk):
-            self.topk_indices = topk
-
-        def update(self, topk):
-            self.topk_indices = topk
-
-    batch = SimpleNamespace(
-        start=lambda fb: boundary.append("start"),
-        clear=lambda fb: boundary.append("clear"),
-        fold=fold,
-        set_written=set_written,
-    )
-    ctx = SimpleNamespace(maybe_input_scattered=lambda fb: contextlib.nullcontext())
-    backend = SimpleNamespace(forward_metadata=SimpleNamespace(real_page_table=None))
-    runtimes = {(w, k): _Rt() for w in WIDTHS for k in ("shared", "head")}
-    epochs = {w: _Epochs() for w in WIDTHS}
-    layers = {}
-    for i in launched:
-        layers[i] = glm53._Layer(i, None, SimpleNamespace(index=None, dense=False))
-        for w in WIDTHS:
-            layers[i].ops[w] = _Launch(i, events, runtimes[w, "shared"])
-    lm = _Lm()
-    lm.model, lm.lm_head = model, "lm_head"
-    lm.logits_processor = _Processor()
-    built = forward.Built(
-        lm,
-        layers,
-        runtimes,
-        {w: _Head(events) for w in WIDTHS},
-        None,
-        None,
-        "cpu",
-        context_len=202752,
-        epochs=epochs,
-    )
-    built.check_layers = checking
-
-    # check mode's calls, in the order of the launches they surround
-    def reference(L, positions, h_in, fb, S, prev, **kw):
-        events.append(("reference", L.i, h_in.float().clone(), prev))
-        return {"topk": None}
-
-    def compare(L, ref, streams, positions, fb, S, *, step, scores, runtime):
-        # the runtime it is handed: the one of the launch at the step's width
-        its = runtime is L.ops[min(w for w in WIDTHS if w >= S)].rt
-        events.append(("compare", L.i, streams.float().clone(), scores, its))
-
-    def tail(lm, x, logits, normed):
-        events.append(("tail", None, x.float().clone()))
-
-    def not_on_gfx942(*args, **kw):
-        raise AssertionError("no launch runs an indexer or a dense MLP in this step")
-
-    stand_ins = {
-        "sglang.srt.layers.layer_boundary": SimpleNamespace(
-            get_attn_tp_context=lambda: ctx
-        ),
-        "sglang.srt.layers.layer_boundary.residual.batch": batch,
-        "sglang.srt.layers.attention.index_topk_share": SimpleNamespace(
-            IndexTopKShareState=Share
-        ),
-        "sglang.srt.utils.common": SimpleNamespace(
-            BumpAllocator=lambda **kw: ["zeros", kw["buffer_size"], str(kw["dtype"])]
-        ),
-    }
-    with (
-        mock.patch.dict(sys.modules, stand_ins),
-        mock.patch.object(forward_context, "get_attn_backend", lambda: backend),
-        mock.patch.object(
-            glm53._Built, "_bind", staticmethod(lambda L, kv_dtype: None)
-        ),
-        mock.patch.object(torch.cuda, "is_current_stream_capturing", lambda: False),
-        mock.patch.object(check, "reference", reference),
-        mock.patch.object(check, "compare", compare),
-        mock.patch.object(check, "tail", tail),
-        mock.patch.object(check, "dense", not_on_gfx942),
-        mock.patch.object(check, "launch_scores", not_on_gfx942),
-    ):
-        out = None
-        for n in filter(None, (before, rows)):
-            events.clear()
-            boundary.clear()
-            backend.forward_metadata.real_page_table = torch.zeros(n, 4)
-            key = registry.ShapeKey(
-                forward_mode="decode", batch_size=n, tokens_per_request=1
-            )
-            fb = SimpleNamespace(out_cache_loc=torch.arange(300, 300 + n))
-            out = built.forward(
-                registry.Plan(key=key),
-                torch.arange(11, 11 + n),
-                torch.arange(42, 42 + n),
-                fb,
-            )
-    S = rows
-    where = [(e[0], e[1]) for e in events if e[0] in ("sglang", "launch")]
-    launches = {e[1]: e for e in events if e[0] == "launch"}
-    sglang = {e[1]: e for e in events if e[0] == "sglang"}
-    kinds = [e[0] for e in events]
-    refs = {e[1]: e for e in events if e[0] == "reference"}
-    compared = {e[1]: e for e in events if e[0] == "compare"}
-    tails = [e[2] for e in events if e[0] == "tail"]
-    # SGLang's top-k that opened each launch layer's run, and what check mode saw
-    opened = {i: sglang[max(j for j in SGLANG if j < i)][1] for i in LAUNCHED}
-    return {
-        "checked": [
-            [e[0], e[1] if isinstance(e[1], int) else None]
-            for e in events
-            if e[0] in ("sglang", "reference", "launch", "compare", "tail", "head")
-        ],
-        "reference_in": all(torch.equal(refs[i][2], launches[i][2][:S]) for i in refs),
-        "reference_topk": all(
-            torch.equal(refs[i][3], _seed(opened[i], rows)) for i in refs
-        ),
-        "compared_out": all(
-            torch.equal(compared[i][2], launches[i][2][:S] + 1) for i in compared
-        ),
-        "scores": sorted({str(e[3]) for e in compared.values()}),
-        "compared_rt": all(e[4] for e in compared.values()),
-        "tail_checked": [t[:, 0].tolist() for t in tails],
-        "width_rows": len(launches[3][2]),
-        "grad": sorted(grads),
-        "where": [[k, i] for k, i in where],
-        "kinds_around_layer_3": kinds[
-            kinds.index("fold") - 1 : kinds.index("fold") + 3
-        ],
-        "folds": kinds.count("fold"),
-        "set_written": kinds.count("set_written"),
-        # the stream: the token id plus one a layer, whichever side ran it
-        "first_launch_in": launches[3][2][:, 0].tolist(),
-        "pad_rows_zero": not launches[3][2][S:].any().item(),
-        "sglang_6_in": sglang[6][2][:, 0].tolist(),
-        "tail_in": next(e for e in events if e[0] == "head")[1][:S, 0].tolist(),
-        # the keys of the runs after layers 2 and 6, as the three launches see them
-        "ptr_3": launches[3][3],
-        "keys_3": launches[3][4],
-        "same_in_run": launches[4][3:] == launches[3][3:] == launches[5][3:],
-        "keys_7": launches[7][4][:3],
-        # what SGLang's layers are called with
-        "prev_topk_of_6": sglang[6][3]["prev_topk_indices"][0, :3].tolist(),
-        "prev_topk_of_1": sglang[1][3]["prev_topk_indices"],
-        "next_full_of_6": sglang[6][3]["next_full_attention_layer_id"],
-        "out": out.tolist(),
-        "hidden_shape": list(lm.logits_processor.hidden.shape),
-        "cleared": built._logits is None and boundary == ["start", "clear"],
-        "epochs": {w: e.steps for w, e in epochs.items()},
-        "HIDDEN": HIDDEN,
-        # the pairs of allocators SGLang's layers were handed, each once
-        "allocators": [a for n, a in enumerate(allocators) if a not in allocators[:n]],
-    }
-
-
-def _interpreted_one_row():
-    return _mixed_step(1)
-
-
-def _interpreted_two_rows():
-    return _mixed_step(2)
-
-
-def _interpreted_rows(rows):
-    return _mixed_step(rows)
-
-
-def _interpreted_checked(rows):
-    return _mixed_step(rows, checking=True)
-
-
-def _interpreted_rows_after(rows, before):
-    return _mixed_step(rows, before=before)
-
-
-def _expected_where():
-    return [["sglang" if i in SGLANG else "launch", i] for i in range(78)]
-
-
-def _interpreted_allocators(gemm):
-    return _mixed_step(2, gemm=gemm)["allocators"]
-
-
-def _interpreted_refused(launched, no_topk):
-    try:
-        _mixed_step(2, launched=launched, no_topk=no_topk)
-    except RuntimeError as e:
-        return str(e)
-    return None
-
-
-@pytest.mark.parametrize("gemm", [0, 96])
-def test_sglangs_layers_get_the_allocators_its_own_forward_makes(gemm):
-    # DeepseekV2Model.forward's: f32 zeros for two a layer and, where the model sizes
-    # one, the GEMM outputs'; one pair a step, made at the first of SGLang's layers
-    made = triton_interpreter.run(__file__, "_interpreted_allocators", gemm)
-    zeros = ["zeros", 2 * 78, "torch.float32"]
-    assert made == [[zeros, ["zeros", gemm, "torch.float32"] if gemm else None]]
-
-
-def test_a_run_that_reuses_a_top_k_needs_the_one_sglangs_layer_handed_on():
-    # layer 2 hands none on: layer 3, which reuses it, has no keys to attend
-    why = triton_interpreter.run(__file__, "_interpreted_refused", None, [2])
-    assert why == (
-        "GLM-5.3 monokernel: layer 3 reuses a top-k, and SGLang's layer before it "
-        "handed none on"
-    )
-
-
-def test_the_tail_follows_a_launch_layer():
-    # the last layer on SGLang's side: the tail has no launch's rows to read
-    launched = [i for i in LAUNCHED if i != 77]
-    why = triton_interpreter.run(__file__, "_interpreted_refused", launched, [])
-    assert why == "GLM-5.3 monokernel: the tail follows a launch layer"
-
-
-def test_one_row_runs_at_width_2_with_a_pad_row():
-    r = triton_interpreter.run(__file__, "_interpreted_one_row")
-    assert r["where"] == _expected_where()
-    # a run of launches opens with: SGLang's layer, fold, the three launches
-    assert r["kinds_around_layer_3"] == ["sglang", "fold", "launch", "launch"]
-    # 19 runs: each takes the settled rows once; 18 of them hand back to SGLang
-    assert r["folds"] == 19 and r["set_written"] == 18
-    # layer 3 gets the stream after layers 0 to 2, and a zero pad row
-    assert r["first_launch_in"] == [11 + 3, 0]
-    assert r["sglang_6_in"] == [11 + 6]
-    assert r["tail_in"] == [11 + 78]
-    # row 0 attends the 3 keys SGLang's layer 2 selected; the pad row none
-    assert r["ptr_3"] == [0, 3, 3] and r["keys_3"] == [2000, 2001, 2002]
-    assert r["same_in_run"]
-    assert r["keys_7"] == [6000, 6001, 6002]
-    # SGLang's layers get what DeepseekV2Model.forward gives them, without gradients
-    # as under DeepseekV2ForCausalLM.forward
-    assert r["grad"] == [False]
-    assert r["prev_topk_of_6"] == [2000, 2001, 2002]
-    assert r["prev_topk_of_1"] is None and r["next_full_of_6"] == 106
-    assert r["out"] == [[89.0, 178.0]]
-    assert r["hidden_shape"] == [1, r["HIDDEN"]] and r["cleared"]
-    assert r["epochs"] == {"2": 1, "4": 0, "8": 0, "12": 0, "16": 0}
-
-
-def test_two_rows_take_the_settled_rows_as_they_are():
-    r = triton_interpreter.run(__file__, "_interpreted_two_rows")
-    assert r["where"] == _expected_where()
-    assert r["folds"] == 19 and r["set_written"] == 18
-    assert r["first_launch_in"] == [11 + 3, 12 + 3]
-    assert r["sglang_6_in"] == [11 + 6, 12 + 6]
-    # row 0 keeps 3 keys and row 1 keeps 4, packed one after the other
-    assert r["ptr_3"] == [0, 3, 7]
-    assert r["keys_3"] == [2000, 2001, 2002, 2010, 2011, 2012, 2013]
-    assert r["same_in_run"]
-    assert r["tail_in"] == [11 + 78, 12 + 78]
-    assert r["epochs"] == {"2": 1, "4": 0, "8": 0, "12": 0, "16": 0}
-
-
-@pytest.mark.parametrize(
-    "rows, width", [(3, 4), (5, 8), (8, 8), (9, 12), (12, 12), (13, 16), (16, 16)]
-)
-def test_a_step_of_up_to_16_rows_runs_at_the_next_width(rows, width):
-    r = triton_interpreter.run(__file__, "_interpreted_rows", rows)
-    assert r["where"] == _expected_where()
-    assert r["folds"] == 19 and r["set_written"] == 18
-    # the launches take the width's rows: the step's settled rows, then zero pad rows
-    assert r["width_rows"] == width
-    assert r["first_launch_in"] == [11 + 3 + s for s in range(rows)] + [0] * (
-        width - rows
-    )
-    # row s keeps the 3 + s keys SGLang's layer 2 selected for it; a pad row none
-    ends = [sum(3 + s for s in range(n)) for n in range(rows + 1)]
-    assert r["ptr_3"] == ends + [ends[-1]] * (width - rows)
-    assert r["keys_3"] == [2000 + 10 * s + k for s in range(rows) for k in range(3 + s)]
-    assert r["same_in_run"]
-    # SGLang's layers and the tail get the step's rows alone
-    assert r["sglang_6_in"] == [11 + 6 + s for s in range(rows)]
-    assert r["tail_in"] == [11 + 78 + s for s in range(rows)]
-    assert r["hidden_shape"] == [rows, r["HIDDEN"]] and r["cleared"]
-    assert r["epochs"] == {str(w): int(w == width) for w in WIDTHS}
-
-
-def test_a_run_s_pad_rows_hold_nothing_of_an_earlier_step():
-    # 7 rows, then 5 at the same width: rows 5 and 6 of the width's input held the
-    # earlier step's rows, and are zero again in every run of the later one
-    r = triton_interpreter.run(__file__, "_interpreted_rows_after", 5, 7)
-    assert r["width_rows"] == 8
-    assert r["epochs"] == {"2": 0, "4": 0, "8": 2, "12": 0, "16": 0}
-    assert r["first_launch_in"] == [11 + 3 + s for s in range(5)] + [0] * 3
-    assert r["pad_rows_zero"]
-    assert r["tail_in"] == [11 + 78 + s for s in range(5)]
-
-
-def test_check_mode_compares_each_launch_layer_with_sglangs_layer_on_its_input():
-    rows = 3
-    r = triton_interpreter.run(__file__, "_interpreted_checked", rows)
-    # a layer SGLang runs is the reference itself: nothing is compared there. A
-    # launch layer: SGLang's layer on its input, the launch, then their comparison
-    want = []
-    for i in range(78):
-        if i in SGLANG:
-            want.append(["sglang", i])
-        else:
-            want += [["reference", i], ["launch", i], ["compare", i]]
-    assert r["checked"] == want + [["head", None], ["tail", None]]
-    # the reference's input is the launch's step rows (no pad row), its top-k the one
-    # SGLang's layer before the run handed over, which the run's launches attend
-    assert r["reference_in"] and r["reference_topk"]
-    # the launch's rows of the step are what is compared; no indexer scores
-    assert r["compared_out"] and r["scores"] == ["None"]
-    # with the launch's runtime: the scores a launch that splits its rows among the
-    # ranks leaves on a rank are that rank's rows'
-    assert r["compared_rt"]
-    assert r["tail_checked"] == [[11 + 78 + s for s in range(rows)]]
-    # the step is the one an unchecked forward runs
-    plain = triton_interpreter.run(__file__, "_interpreted_rows", rows)
-    for name in ("where", "folds", "set_written", "ptr_3", "keys_3", "out", "epochs"):
-        assert r[name] == plain[name], name
-
-
-# ------------------------------------------------------- every layer a launch
 class _Selecting(_Launch):
     """A launch of a layer that runs its indexer: it also writes its selection, row
     r's keys 1000 i + 10 r + j, into the step's top-k."""
@@ -453,7 +84,7 @@ def _full_step(rows, checking=False, before=0, tokens=False):
 
     from sgl_amd_mono.glm53.gfx942.config import HIDDEN
 
-    events, boundary = [], []
+    events, boundary, grads = [], [], set()
 
     def no_layer(*args, **kw):
         raise AssertionError("no layer runs SGLang's forward")
@@ -462,27 +93,19 @@ def _full_step(rows, checking=False, before=0, tokens=False):
         # the step runs SGLang's embedding only where layer 0 does not start from the
         # tokens; check mode's reference of layer 0 runs it either way
         events.append(("embedding", None, ids.float().clone()))
+        grads.add(torch.is_grad_enabled())
         return ids.float()[:, None].expand(-1, HIDDEN).bfloat16()
 
-    model = SimpleNamespace(
-        embed_tokens=embed_tokens,
-        layers=[no_layer] * 78,
-        next_full_attention_layer_id={},
-        gemm_output_zero_allocator_size=0,
-    )
+    model = SimpleNamespace(embed_tokens=embed_tokens, layers=[no_layer] * 78)
 
     def fold(hidden, fb):
         events.append(("fold", hidden.float().clone()))
         return hidden
 
-    def no_allocator(**kw):
-        raise AssertionError("SGLang's layers' allocators are not made")
-
     batch = SimpleNamespace(
         start=lambda fb: boundary.append("start"),
         clear=lambda fb: boundary.append("clear"),
         fold=fold,
-        set_written=no_layer,
     )
     ctx = SimpleNamespace(maybe_input_scattered=lambda fb: contextlib.nullcontext())
     backend = SimpleNamespace(forward_metadata=SimpleNamespace(real_page_table=None))
@@ -491,7 +114,7 @@ def _full_step(rows, checking=False, before=0, tokens=False):
     epochs = {w: _Epochs() for w in WIDTHS}
     layers = {}
     for i in range(78):
-        index = "table" if i in SGLANG else None
+        index = "table" if i in INDEXER else None
         kind = "dense" if i < 3 else "index" if index else "shared"
         if tokens and i == 0:
             kind = "embed"
@@ -536,10 +159,6 @@ def _full_step(rows, checking=False, before=0, tokens=False):
             get_attn_tp_context=lambda: ctx
         ),
         "sglang.srt.layers.layer_boundary.residual.batch": batch,
-        "sglang.srt.layers.attention.index_topk_share": SimpleNamespace(
-            IndexTopKShareState=lambda fb, topk: SimpleNamespace(topk_indices=topk)
-        ),
-        "sglang.srt.utils.common": SimpleNamespace(BumpAllocator=no_allocator),
     }
     with (
         mock.patch.dict(sys.modules, stand_ins),
@@ -574,6 +193,7 @@ def _full_step(rows, checking=False, before=0, tokens=False):
     refs = {e[1]: e for e in events if e[0] == "reference"}
     compared = {e[1]: e for e in events if e[0] == "compare"}
     names = [e[0] for e in events]
+    tails = [e[2] for e in events if e[0] == "tail"]
     folded = [e[1][:, 0].tolist() for e in events if e[0] == "fold"]
     # layer 0's input: the embedding's rows (their first column), or the token ids
     first_in = launches[0][2] if tokens else launches[0][2][:, 0]
@@ -591,8 +211,9 @@ def _full_step(rows, checking=False, before=0, tokens=False):
         "first": names[:2],
         "folds": names.count("fold"),
         "folded": folded[0] if folded else None,
-        # SGLang's embedding: each call's token ids
+        # SGLang's embedding: each call's token ids, and whether gradients were on
         "embedded": [e[2].tolist() for e in events if e[0] == "embedding"],
+        "grad": sorted(grads),
         "width_rows": len(launches[0][2]),
         "layer_0_in": first_in.tolist(),
         "pad_rows_zero": not launches[0][2][S:].any().item(),
@@ -615,6 +236,7 @@ def _full_step(rows, checking=False, before=0, tokens=False):
         ),
         # each dense check's rows: of the launch's output, of the positions
         "dense_rows": [list(e[2]) for e in events if e[0] == "dense"],
+        "tail_checked": [t[:, 0].tolist() for t in tails],
         "out": out.tolist(),
         "hidden_shape": list(lm.logits_processor.hidden.shape),
         "cleared": built._logits is None and boundary == ["start", "clear"],
@@ -664,10 +286,14 @@ def test_every_layer_runs_as_a_launch_from_the_embedding_rows(rows, width):
     assert r["first"] == ["embedding", "fold"] and r["folds"] == 1
     assert r["embedded"] == [[11 + s for s in range(rows)]]
     assert r["folded"] == [11 + s for s in range(rows)]
+    # SGLang's embedding runs without gradients, as under DeepseekV2ForCausalLM.forward
+    assert r["grad"] == [False]
     # layer 0 takes the width's rows: the embedding's, then zero pad rows
     assert r["width_rows"] == width
     assert r["layer_0_in"] == [11 + s for s in range(rows)] + [0] * (width - rows)
     assert r["tail_in"] == [11 + 78 + s for s in range(rows)]
+    # the logits processor returns the tail's logits of the step's rows
+    assert r["out"] == [[11 + 78 + s, 2 * (11 + 78 + s)] for s in range(rows)]
     # every row has its own keys (its position + 1; none for a pad row) in every
     # launch, and a layer that reuses a top-k attends what the last layer that ran
     # its indexer selected
@@ -705,6 +331,8 @@ def test_check_mode_references_every_layer_when_every_layer_launches():
             want.append(["dense", i])
     assert r["checked"] == want + [["head", None], ["tail", None]]
     assert r["reference_in"] and r["compared_out"] and r["compared_rt"]
+    # the tail check gets the step's rows of the last launch
+    assert r["tail_checked"] == [[11 + 78 + s for s in range(rows)]]
     # a dense check gets the step's rows, not the width's (here 3 of 4): what it
     # reports of a step of one row has a bound of its own
     assert r["dense_rows"] == [[rows, rows]] * 3
@@ -791,33 +419,6 @@ def test_check_mode_references_layer_0_on_the_embedding_of_its_tokens():
     plain = triton_interpreter.run(__file__, "_interpreted_tokens", rows)
     for name in ("where", "folds", "ptr", "keys_3", "keys_7", "out", "epochs"):
         assert r[name] == plain[name], name
-
-
-def test_layer_0_starts_from_the_tokens_only_where_every_layer_launches():
-    layers = {
-        i: glm53._Layer(i, None, SimpleNamespace(index=None, dense=False))
-        for i in (3, 4, 5)
-    }
-    lm = _Lm()
-    lm.model = SimpleNamespace(layers=[None] * 78)
-    lm.logits_processor = _Processor()
-    runtimes = {(2, "embed"): _Rt(), (2, "shared"): _Rt()}
-    with pytest.raises(ValueError, match="only where every layer is a launch"):
-        forward.Built(lm, layers, runtimes, {}, None, None, "cpu", context_len=1)
-
-
-def test_a_layer_that_runs_its_indexer_launches_only_where_every_layer_does():
-    layers = {
-        6: glm53._Layer(6, None, SimpleNamespace(index="table", dense=False)),
-        7: glm53._Layer(7, None, SimpleNamespace(index=None, dense=False)),
-    }
-    lm = _Lm()
-    lm.model = SimpleNamespace(layers=[None] * 78)
-    lm.logits_processor = _Processor()
-    with pytest.raises(ValueError, match="only where every layer is one"):
-        forward.Built(
-            lm, layers, {(2, "shared"): _Rt()}, {}, None, None, "cpu", context_len=1
-        )
 
 
 # ------------------------------------------------------- check mode's FP8

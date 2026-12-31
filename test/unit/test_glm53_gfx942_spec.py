@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3 on gfx942 (MI300X, MI325X) on CPU: which layers its launches run, the
-widths and TP size it serves, each reason it refuses a setup with, each reason
-the layers that run their own indexer run SGLang's forward instead of a launch, and
+"""GLM-5.3 on gfx942 (MI300X, MI325X) on CPU: the kinds of its layers' launches, the
+widths and TP size it serves, each reason it refuses a setup with (a layer's tensors
+a launch cannot read, an index key cache it cannot share with SGLang's indexer), and
 each reason layer 0 is a dense launch on SGLang's embedding rows instead of a launch
-from the step's tokens
-(``sgl_amd_mono/glm53/gfx942/admission.py``). The refusals concern only the layers
-that reuse a top-k; a layer with its own indexer that a launch cannot run runs
-SGLang's forward whatever its tensors are."""
+from the step's tokens (``sgl_amd_mono/glm53/gfx942/admission.py``)."""
 
 from types import SimpleNamespace
 from unittest import mock
@@ -47,21 +44,16 @@ def _moe(**kw):
     return _absorbed(_layer(**{"experts_dtype": FNUZ, "indexer": False, **kw}))
 
 
-def _layers():
-    # the dense layers 0 to 2 and every fourth layer from 6 run their own indexer
-    return [_absorbed(_dense_layer()) for _ in range(3)] + [
-        _absorbed(_layer(experts_dtype=FNUZ, indexer=i % 4 == 2)) for i in range(3, 78)
-    ]
-
-
 def test_what_gfx942_launches():
     assert A.WIDTHS == (2, 4, 8, 12, 16) and A.ROWS == tuple(range(1, 17))
     assert A.TP_SIZES == (8,)
-    covered = A.kernel_layers(_layers())
-    assert len(covered) == 57
-    assert covered[:7] == [3, 4, 5, 7, 8, 9, 11] and covered[-3:] == [75, 76, 77]
-    # the others run SGLang's layer forward: the dense layers, then every fourth
-    assert sorted(set(range(78)) - set(covered)) == [0, 1, 2] + list(range(6, 78, 4))
+    # every layer: the 57 MoE layers that reuse the previous layer's top-k, and the
+    # layers that run their own indexer
+    shared = A.launch_kinds(_launch_layers())["shared"]
+    assert len(shared) == 57
+    assert shared[:7] == [3, 4, 5, 7, 8, 9, 11] and shared[-3:] == [75, 76, 77]
+    # the others: the dense layers, then every fourth
+    assert sorted(set(range(78)) - set(shared)) == [0, 1, 2] + list(range(6, 78, 4))
 
 
 def test_config_reasons():
@@ -113,22 +105,8 @@ def test_a_context_past_the_indexers_slices_is_refused():
     assert reasons[1].startswith("--dcp-size 2: ")
 
 
-def test_layer_reasons_look_only_at_the_launch_layers():
-    good = _layers()
-    assert A.layer_reasons(_model(good), HEADS) == []
-    # layers SGLang runs: nothing about their tensors is a reason
-    other = list(good)
-    other[6] = _absorbed(
-        _layer(experts_dtype=torch.float16, shuffled=False, fused_indexer=False),
-        dtype=OCP,
-        scale=torch.ones(2),
-    )
-    other[0] = _absorbed(_dense_layer(dtype=torch.float16), heads=3)
-    assert A.layer_reasons(_model(other), HEADS) == []
-
-
 def test_layer_reasons_name_what_a_launch_cannot_read():
-    layers = _layers()
+    layers = _launch_layers()
     layers[3] = _moe(experts_dtype=OCP)  # not FNUZ: not what SGLang holds on gfx942
     layers[4] = _moe(shuffled=False)
     layers[5] = _absorbed(_layer(experts_dtype=FNUZ, indexer=False), dtype=OCP)
@@ -140,7 +118,7 @@ def test_layer_reasons_name_what_a_launch_cannot_read():
     layers[11] = _absorbed(_layer(experts_dtype=FNUZ, indexer=False), heads=16)
     layers[12] = _absorbed(_layer(experts_dtype=FNUZ, indexer=False))
     layers[12].mlp = _mxfp4_moe()
-    reasons = A.layer_reasons(_model(layers), HEADS)
+    reasons = _model_reasons(layers)
     joined = " | ".join(reasons)
     for want in (
         "layer 3: needs block-FP8, MXFP4 or bf16 experts, got torch.float8_e4m3fn",
@@ -160,28 +138,14 @@ def test_layer_reasons_name_what_a_launch_cannot_read():
 
 def test_a_top_k_must_exist_before_the_first_launch():
     layers = [_moe() for _ in range(4)]
-    assert A.layer_reasons(_model(layers), HEADS) == [
-        "layer 0 reuses a top-k no layer computed"
-    ]
-
-
-def test_the_tail_follows_a_launch():
-    # the tail takes the last launch's rows: a last layer SGLang runs has none
-    layers = _layers() + [_absorbed(_layer(experts_dtype=FNUZ))]
-    assert A.layer_reasons(_model(layers), HEADS) == [
-        "layer 78, the last, runs its own indexer: the tail follows a launch"
-    ]
-    every = [_absorbed(_layer(experts_dtype=FNUZ)) for _ in range(4)]
-    assert A.layer_reasons(_model(every), HEADS) == [
-        "no MoE layer reuses a previous layer's top-k: nothing to launch"
-    ]
+    assert _model_reasons(layers) == ["layer 0 reuses a top-k no layer computed"]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_bf16_absorbed_weights_are_copied_not_refused(dtype):
-    layers = _layers()
+    layers = _launch_layers()
     layers[3] = _absorbed(_layer(experts_dtype=FNUZ, indexer=False), dtype=dtype)
-    assert A.layer_reasons(_model(layers), HEADS) == []
+    assert _model_reasons(layers) == []
 
 
 # ------------------------------------------- the layers that run their own indexer
@@ -216,30 +180,27 @@ def _launch_layers():
     return dense + [_indexed(m) if m.self_attn.indexer is not None else m for m in moe]
 
 
-def _indexer_reasons(layers, preshuffle=True):
+def _model_reasons(layers, preshuffle=True):
+    """``A.model_reasons`` at TP8, AITER's preshuffled paged MQA on or off."""
     import sglang.srt.layers.attention.dsa.utils as dsa_utils
 
     with mock.patch.object(
         dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: preshuffle
     ):
-        return A.indexer_reasons(_model(layers), 8)
+        return A.model_reasons(_model(layers), GLM53, 8)
 
 
 def test_the_layers_that_run_their_indexer_launch_too():
     layers = _launch_layers()
     assert A.indexer_layers(layers) == [0, 1, 2] + list(range(6, 78, 4))
-    assert _indexer_reasons(layers) == []
+    assert _model_reasons(layers) == []
     # every layer a launch, by kind in step order: layer 0 is a dense launch
-    kinds = A.launch_kinds(layers, list(range(78)))
+    kinds = A.launch_kinds(layers)
     assert list(kinds) == ["dense", "index", "shared"]
     assert kinds["dense"] == [0, 1, 2] and kinds["index"] == list(range(6, 78, 4))
-    assert kinds["shared"] == A.kernel_layers(layers) and len(kinds["shared"]) == 57
-    # only the layers that reuse a top-k: one kind
-    assert A.launch_kinds(layers, A.kernel_layers(layers)) == {
-        "shared": A.kernel_layers(layers)
-    }
+    assert len(kinds["shared"]) == 57
     # layer 0 from the step's tokens: a kind of its own, ahead of the dense layers'
-    tokens = A.launch_kinds(layers, list(range(78)), from_tokens=True)
+    tokens = A.launch_kinds(layers, from_tokens=True)
     assert list(tokens) == ["embed", "dense", "index", "shared"]
     assert tokens["embed"] == [0] and tokens["dense"] == [1, 2]
     assert tokens["index"] == kinds["index"] and tokens["shared"] == kinds["shared"]
@@ -297,7 +258,7 @@ def test_layer_0_from_the_tokens_is_a_dense_layer_that_runs_its_indexer():
 
 
 def test_the_index_cache_must_be_sglangs_preshuffled_pages():
-    assert _indexer_reasons(_launch_layers(), preshuffle=False) == [
+    assert _model_reasons(_launch_layers(), preshuffle=False) == [
         "SGLang's index key cache is not in 64-token pages of 16 x 16 tiles (AITER's "
         "preshuffled paged MQA is off)"
     ]
@@ -321,8 +282,8 @@ def test_the_index_cache_must_be_sglangs_preshuffled_pages():
 def test_a_launch_shares_only_the_key_cache_sglang_keeps_on_gfx942(change, said):
     layers = _launch_layers()
     _indexed(layers[10], **change)
-    reasons = _indexer_reasons(layers)
-    assert len(reasons) == 1 and reasons[0].startswith("layer 10: its indexer")
+    reasons = _model_reasons(layers)
+    assert len(reasons) == 1 and reasons[0].startswith("the indexer of layer 10: ")
     assert said in reasons[0], reasons
 
 
@@ -343,9 +304,9 @@ def test_indexer_reasons_name_the_tensors_a_launch_cannot_read():
     )
     layers[22] = _indexed(_absorbed(_layer(experts_dtype=FNUZ)))
     layers[22].mlp = _mxfp4_moe()
-    # a layer that reuses a top-k is not looked at here
+    # and a layer that reuses a top-k, named in the same list
     layers[3] = _moe(experts_dtype=OCP)
-    reasons = _indexer_reasons(layers)
+    reasons = _model_reasons(layers)
     joined = " | ".join(reasons)
     for want in (
         "layer 0: dense MLP: needs gate_up_proj weight as contiguous "
@@ -353,6 +314,7 @@ def test_indexer_reasons_name_the_tensors_a_launch_cannot_read():
         "layer 1: dense MLP: needs its 1600 intermediates a rank as at most 9 slices "
         "of 256",
         "layer 2: a dense layer without its indexer",
+        "layer 3: needs block-FP8, MXFP4 or bf16 experts, got torch.float8_e4m3fn",
         "layer 6: needs block-FP8, MXFP4 or bf16 experts, got torch.float8_e4m3fn",
         "layer 10: needs w_kc [8, 192, 512] and w_vc [8, 512, 256], got (16, 192, 512)",
         "layer 22: MXFP4 experts: gfx942 has no scaled FP4 MFMA",
@@ -360,7 +322,7 @@ def test_indexer_reasons_name_the_tensors_a_launch_cannot_read():
         "indexer.wk of layer 18: needs AITER's (16, 16) FP8 layout",
     ):
         assert want in joined, joined
-    assert len(reasons) == 8, reasons
+    assert len(reasons) == 9, reasons
 
 
 def test_check_mode_counts_a_step_s_keys_on_the_launch_s_scores_on_gfx942_alone():
@@ -529,20 +491,17 @@ def test_a_step_of_one_row_has_a_bound_of_its_own_on_that_ratio(monkeypatch, cap
 
 
 # ------------------------------------------------------- corners of the reasons
-def test_a_dense_layer_without_its_indexer_is_not_a_launch_layer():
-    # where the layers that run their indexer are SGLang's, the launch layers are the
-    # MoE layers that reuse a top-k: a dense layer is not one, with its indexer or
-    # (no GLM-5.3 layer) without
-    layers = _launch_layers()
-    layers[2] = _absorbed(_dense_layer(indexer=False, dtype=FNUZ))
-    assert A.kernel_layers(layers) == A.kernel_layers(_launch_layers())
-
-
 def test_a_reason_several_layers_share_counts_them_from_the_first():
-    layers = _layers()
+    layers = _launch_layers()
     layers[4], layers[8] = _moe(shuffled=False), _moe(shuffled=False)
-    (why,) = A.layer_reasons(_model(layers), HEADS)
+    (why,) = _model_reasons(layers)
     assert why.startswith("fused_qkv_a_proj_with_mqa of 2 layers from 4: needs AITER")
+    # and so does one the indexer of every layer that runs it shares
+    layers = _launch_layers()
+    for i in A.indexer_layers(layers):
+        _indexed(layers[i], use_aiter_fused_fp8_writer=True)
+    (why,) = _model_reasons(layers)
+    assert why.startswith("the indexer of 21 layers from 0: merges wk and weights_proj")
 
 
 def test_an_mxfp4_dense_mlp_is_a_reason_of_the_indexer_layers():
@@ -551,7 +510,7 @@ def test_an_mxfp4_dense_mlp_is_a_reason_of_the_indexer_layers():
         weight=torch.zeros(8, 4, dtype=torch.uint8),
         weight_scale=torch.zeros(8, 1, dtype=torch.uint8),
     )
-    assert _indexer_reasons(layers) == [
+    assert _model_reasons(layers) == [
         "layer 1: an MXFP4 dense MLP: gfx942 has no scaled FP4 MFMA"
     ]
 

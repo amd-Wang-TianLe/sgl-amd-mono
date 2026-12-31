@@ -29,12 +29,10 @@ TP_SIZES = (2, 4, 8)
 # layer 0 is a launch from the step's tokens: it reads the embedding's shard
 FROM_TOKENS = True
 # Check mode counts the keys of its step SGLang selects that a row's selection lacks
-# (``layer.topk_own``, ``check._topk_outputs``); gfx942 counts on the launch's own
-# scores instead
+# (``layer.topk_own``, ``check._topk_outputs``)
 OWN_KEYS_FROM_SCORES = False
 # Check mode holds the launch's dense MLP output to SGLang's MLP's own, which no
-# residual add has rounded (``dense.excess``, ``check.dense_excess``); gfx942 reads
-# SGLang's off the stream too
+# residual add has rounded (``dense.excess``, ``check.dense_excess``)
 STOCK_OFF_THE_STREAM = False
 # Every rank scores every row of a launch that runs its indexer; gfx942 deals the
 # rows to the ranks (``check.split_scores``)

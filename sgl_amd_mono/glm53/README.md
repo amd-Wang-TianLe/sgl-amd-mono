@@ -27,7 +27,7 @@ On MI300X (gfx942) the launches run at TP8 and up to 16 rows: see [gfx942](#gfx9
 | `gfx950/weights.py` | the tensors a launch reads, from SGLang's loaded modules |
 | `gfx950/layout.py`, `config.py`, `tiles.py`, `packing.py` | shapes, scratch layout, CTA schedule and weight packing |
 | `gfx950/admission.py` | what gfx950 serves and refuses: the widths and TP sizes, the checkpoint and layer reasons. `spec.py` takes them from the ISA's directory |
-| `gfx942/forward.py` | gfx942's build and forward: every layer a launch, or the launch layers between SGLang's own layers |
+| `gfx942/forward.py` | gfx942's build and forward: every layer a launch, layer 0 from the step's tokens or from SGLang's embedding rows |
 | `gfx942/` | the gfx950 files ported to gfx942 (the instructions it lacks come from `common/ops.py`; `isa.py` has what only this kernel does there), and `admission.py`: what gfx942 serves and refuses, under the names of gfx950's |
 
 Tests: `test/unit/test_glm53_*.py` (CPU), `test/kernels/test_glm53_kernels.py` with the scripts in
@@ -159,12 +159,6 @@ the top-k read every row on every rank where they read it before, and the lists 
 launch keeps every row on every rank: a rank would still read a row's keys, and a lone row would only wait for its
 list.
 
-Where a launch cannot share that cache or read an indexer layer's tensors in place (`admission.indexer_reasons`: the
-reasons are logged at startup), only the 57 layers that reuse a top-k and the tail are launches, and the other 21
-layers run SGLang's own layer forward: 19 runs of three launches. Before a run, SGLang's layer has left its MoE output
-owed; the forward settles it and packs that layer's top-k into the step's rows (`tables.step_rows`). After a run,
-SGLang's next layer takes the last launch's rows as a written stream.
-
 The NextN draft's steps are not launches on gfx942. Its draft extend and its draft decode steps run SGLang's
 forward, which takes the verify step's hidden states from SGLang's logits processor (the tail's final-norm rows, as
 SGLang's own forward hands them over) and selects the chain's seed itself. `draft.py` builds no NextN launch there
@@ -172,10 +166,11 @@ and leaves the draft's forward as it is, and the startup log says "the MTP draft
 
 `gfx942/admission.py` holds what gfx942 refuses at startup on top of the checks both ISAs share: another checkpoint
 than the FP8 block-128 one, `--dcp-size`, a context length past 1,048,576 (128 slices of 8,192 keys: a larger slice
-does not fit the LDS), and tensors of a layer that reuses a top-k which the kernel cannot read in place. In check
-mode a launch layer is compared with
-SGLang's layer on the same rows (and, for a layer that reuses one, the same top-k); a layer SGLang runs is its own
-reference. The check reads FP8 as the ISA's launches write it (`check._fp8`): FNUZ with a maximum of 224 on gfx942.
+does not fit the LDS), tensors of a layer which the kernel cannot read in place, and an index key cache a launch
+cannot share: one that is not in 64-token pages of 16 x 16 tiles (AITER's preshuffled paged MQA is off), or whose
+keys SGLang's indexer caches another way (`admission.index_cache_reason`). In check mode a layer is compared with
+SGLang's layer on the same rows (and, for a layer that reuses one, the same top-k). The check reads FP8 as the ISA's
+launches write it (`check._fp8`): FNUZ with a maximum of 224 on gfx942.
 
 ### Numerics on gfx942
 
@@ -187,21 +182,25 @@ key is cached as SGLang's gfx942 writer caches it (FNUZ over a power-of-two scal
 first); and an FP8 MLA cache row is cast as SGLang's gfx942 writer casts it. The reference changes too: SGLang's
 indexer on gfx942 is not the gfx950 fused one. What each bound stands on there:
 
-| bound | value | on gfx942 | kernel checks on MI300X (random weights, 2 GPUs, a TP8 shard each) | serving check on 8 x MI300X |
+| bound | value | on gfx942 | kernel checks on 8 x MI300X (random weights, TP8) | serving check on 8 x MI300X |
 | --- | --- | --- | --- | --- |
-| `layer.topk_exact` | 0 | taken over: the keys of the exact top-k of the launch's own scores that a row's list lacks are counted, on either ISA. Where a launch splits its rows among the ranks a row's scores are its rank's: every rank counts its rows and rank 0 reports the most (`check.scored_rows`), as for `layer.topk_own` | a row's list is the exact top-k of the launch's own scores (`check_topk.py`) | 0 |
+| `layer.topk_exact` | 0 | taken over: the keys of the exact top-k of the launch's own scores that a row's list lacks are counted, on either ISA. Where a launch splits its rows among the ranks a row's scores are its rank's: every rank counts its rows and rank 0 reports the most (`check.scored_rows`), as for `layer.topk_own` | a row's list is the exact top-k of the launch's own scores in 840 of 840 checks (`check_topk.py`) | 0 |
 | `layer.topk_own` | 0 | gfx942's own count, on the launch's own scores: the check poisons the cached scales of the keys a step writes, and a key of its step a row scored through one counts, whether the row selects it or not (a key whose sum is 0 or NaN does not show). The count gfx950 keeps, the keys of the step SGLang selects that a row lacks, named keys here that the launch had scored from its row: at 108K keys they sat at the threshold of the two selections, in 16 of 4,351 checks on 8 x MI300X. gfx950's count is not changed here and was not measured again | a launch scores its step's keys from its rows while their cached scales are poisoned, against an f64 reference (`check_topk.py`) | 0 |
-| `layer.index.cosine` | 0.999 | needs gfx942's own measurement: other bytes and scales than gfx950's keys | a cached key against the f32 key: cosine 0.99949 and up; against AITER's writer on the same bf16 key: the same bytes and scales (`check_index_key.py`) | 0.99989 (0.99976) |
+| `layer.index.cosine` | 0.999 | needs gfx942's own measurement: other bytes and scales than gfx950's keys | a cached key against the f32 key: cosine 0.99942 and up over 756 keys; against AITER's writer on the same bf16 key: the same scales, and the same bytes but for one byte a quantization step apart in two of the 30 checks (`check_index_key.py`) | 0.99989 (0.99976) |
 | `layer.kv.cosine` | 0.995 | needs gfx942's own measurement: the FNUZ cast and the K-split products | none against SGLang's layer; the cast alone is SGLang's writer's byte for every bf16 value (`test_glm53_gfx942_isa.py`) | 0.99894 |
 | `layer.streams.cosine` | 0.95 | needs gfx942's own measurement: the order of every MFMA sum differs | none against SGLang's layer (the kernel checks have no SGLang layer) | 0.9888 (0.9881) |
-| `dense.mid.rel`, `dense.x.rel` | 1.7e-4, 2.8e-2 | taken over as gross bounds; gfx942's maxima to be cited beside gfx950's | 5.3e-7, 5.7e-3 (`check_layer.py --check-dense`; a down or gate \| up scale x2 fails them) | 6.3e-7 (6.4e-7), 9.8e-3 |
-| `dense.excess_sym.rel` (gfx950: `dense.excess.rel`) | 0.11 | gfx942's own reading under gfx950's bound, a gross one here: the check reads SGLang's MLP output off the bf16 stream the residual add writes, as it reads the launch's (`admission.STOCK_OFF_THE_STREAM`). Read as on gfx950, with SGLang's MLP's own output, the launch's side alone carries the stream's rounding: 0.114 on one decode step of one row, and 0.070 at most in the other 6,290 checks of 12 runs on 8 x MI300X (0.065 from 4 rows up). gfx950's reading is not changed here and was not measured again | 0.031 read as on gfx950, which `check_layer.py --check-dense` keeps (a down or gate \| up scale x2 fails it) | 0.050 in the run's 381 checks, on steps of 3 to 16 rows (96 of them on the bf16 MLA cache); earlier, 0.042 in the 1,053 checks of four runs on steps of 2, 3, 4, 6 and 8 rows (57 of them on the bf16 MLA cache) |
-| `dense.excess_sym_1row.rel` | 0.22 | gfx942's own: the same ratio on a step of one row, where it is taken over that row alone. Its deviation follows one over the root of the rows where they differ (layer 0: 0.031 on one row, 0.019 on two, 0.016 on four, 0.011 on eight), so 0.22 on one row is as many deviations as 0.11 on four. The rows of near-identical requests narrow it less: in the decode steps of the server test's check mode, whose batches are one prompt under different record numbers, 0.031 on three rows and 0.019 on eight (12 and 15 steps of two runs). Held to 0.11, one of the 2,712 checks of a run of one-row steps read 0.113 | on one live row, in a build that printed this reading: -0.058; 0.77 with the dense layers' FP8 activations a mantissa bit short, 10 and 38 with a down or gate \| up scale x2 on one rank | 0.064 in the run's 69 checks, on decode steps of one row; earlier, 0.113 in the 2,781 checks of two runs on steps of one row (0.090 the next; the FP8 MLA cache, positions to 353) |
+| `dense.mid.rel`, `dense.x.rel` | 1.7e-4, 2.8e-2 | taken over as gross bounds; gfx942's maxima to be cited beside gfx950's | 5.2e-7, 4.1e-3 (`check_layer.py --check-dense`; a down scale x2 on one rank reads 0.125 for the second, a gate \| up scale x2 3.4 for the first) | 6.3e-7 (6.4e-7), 9.8e-3 |
+| `dense.excess_sym.rel` (gfx950: `dense.excess.rel`) | 0.11 | gfx942's own reading under gfx950's bound, a gross one here: the check reads SGLang's MLP output off the bf16 stream the residual add writes, as it reads the launch's (`admission.STOCK_OFF_THE_STREAM`). Read as on gfx950, with SGLang's MLP's own output, the launch's side alone carries the stream's rounding: 0.114 on one decode step of one row, and 0.070 at most in the other 6,290 checks of 12 runs on 8 x MI300X (0.065 from 4 rows up). gfx950's reading is not changed here and was not measured again | read as on gfx950, which `check_layer.py --check-dense` keeps: 0.024 at most on 2 to 16 live rows, and on the one live row of a 2-row launch 0.085 with the bf16 MLA cache and -0.008 with the FP8 one; on 2 GPUs, 2026-12-23: 0.031 (a down or gate \| up scale x2 fails it) | 0.050 in the run's 381 checks, on steps of 3 to 16 rows (96 of them on the bf16 MLA cache); earlier, 0.042 in the 1,053 checks of four runs on steps of 2, 3, 4, 6 and 8 rows (57 of them on the bf16 MLA cache) |
+| `dense.excess_sym_1row.rel` | 0.22 | gfx942's own: the same ratio on a step of one row, where it is taken over that row alone. Its deviation follows one over the root of the rows where they differ (layer 0: 0.031 on one row, 0.019 on two, 0.016 on four, 0.011 on eight), so 0.22 on one row is as many deviations as 0.11 on four. The rows of near-identical requests narrow it less: in the decode steps of the server test's check mode, whose batches are one prompt under different record numbers, 0.031 on three rows and 0.019 on eight (12 and 15 steps of two runs). Held to 0.11, one of the 2,712 checks of a run of one-row steps read 0.113 | on one live row, in a build that printed this reading (2 GPUs, 2026-12-23): -0.058; 0.77 with the dense layers' FP8 activations a mantissa bit short, 10 and 38 with a down or gate \| up scale x2 on one rank | 0.064 in the run's 69 checks, on decode steps of one row; earlier, 0.113 in the 2,781 checks of two runs on steps of one row (0.090 the next; the FP8 MLA cache, positions to 353) |
 | `dense.mlp_in.rel`, `dense.attn.rel` | 0.09, 0.15 | needs gfx942's own measurement: they hold SGLang's attention on its own top-k | none | 0.018, 0.053 |
 | `dense.attn_long.rel` | 0.19 | taken over: `dense.attn.rel` on the rows of a step past `check.LONG_KEYS` (16,384) keys, where it follows how many of its top-k keys the launch and SGLang pick apart. The bound stands on GLM-5.2's CI jobs (0.152 at 102K keys) | none | 0.075 in the run's 45 checks, on decode steps of 1, 3, 8, 12 and 16 rows of 18K to 108K keys; earlier, 0.104 at most in the 3,690 checks of 11 runs on rows past that many keys (to 108K keys; steps of 1, 3, 4 and 8 rows), read as `dense.attn.rel` by builds from before the split, in which a step's rows were all on one side of it |
-| `head.logits.rel`, `head.logits_vs_fp32.rel` | 1.7e-3, 7.5e-3 | needs gfx942's own measurement: the tail's products are K-split | checked against a torch and an f32 tail by `check_layer.py --check-head` (the final norm x1.01 fails it) | 3.0e-4 (3.4e-4), 2.4e-3 |
+| `head.logits.rel`, `head.logits_vs_fp32.rel` | 1.7e-3, 7.5e-3 | needs gfx942's own measurement: the tail's products are K-split | 4.1e-5 against a torch tail and 2.4e-3 against an f32 one (`check_layer.py --check-head`; the final norm x1.01 reads 9.2e-3 for the second) | 3.0e-4 (3.4e-4), 2.4e-3 |
 
 The `nextn.*` and `draft.*` bounds of `spec.NUMERICS` are gfx950's alone: on gfx942 the draft runs SGLang's forward.
+
+The kernel checks' column is one run of `test/kernels/test_glm53_gfx942_kernels.py` on 8 x MI300X (TP8, random
+weights, 2026-12-29): each number is the worst of that run's checks at 2, 4, 8, 12 and 16 rows. What a cell dates is
+from an earlier build on 2 GPUs, a TP8 shard each.
 
 The serving check's column is the server test's check mode (`TestMonokernelCheck` in
 `test/e2e/test_glm53_mi300x_server.py`) on 8 x MI300X (TP8, SGLang `2b9bb09cff`): each cell is the worst value of one

@@ -3,12 +3,13 @@
 pinned by normalized AST digest.
 
 ``spec._Built.forward`` is ``DeepseekV2ForCausalLM.forward`` for a routed step, and
-``forward.Built._backbone`` is ``DeepseekV2Model.forward``'s layer loop with some
-layers replaced by launches: it calls SGLang's other layers as that loop calls them,
-and hands the stream over at each change of side as ``DeepseekV2DecoderLayer.forward``
-leaves and takes it (its MoE output owed at the end, completed by its next layer's
-opening). ``SGLANG_READS`` catches a rename; it cannot catch a new argument of the
-layer call, another order of the loop, or a layer that settles its output itself.
+``forward.Built._backbone`` is ``DeepseekV2Model.forward`` with every layer a
+launch: where layer 0 is a dense launch it opens as that forward does, with SGLang's
+embedding and the residual stream's start, and settles the embedding's rows as
+``DeepseekV2DecoderLayer.forward`` takes them at its opening. Check mode's
+reference calls SGLang's layer as that forward's loop calls it. ``SGLANG_READS``
+catches a rename; it cannot catch a new argument of the layer call, another order of
+the forward's opening, or a layer that takes its input another way.
 
 Digests hash the parsed AST with comments, docstrings, and formatting stripped
 (no SGLang runtime module is imported). When a digest fails: read the SGLang change
@@ -32,13 +33,14 @@ PINNED = {
     ),
     ("DeepseekV2Model", "forward"): (
         "32c0c7b5eb927691",
-        "gfx942/forward.Built._backbone (the layer loop: the embedding, the residual "
-        "stream's start, the top-k share, each layer's call)",
+        "gfx942/forward.Built._backbone (where layer 0 is a dense launch: the "
+        "embedding and the residual stream's start) and check.reference (each "
+        "layer's call)",
     ),
     ("DeepseekV2DecoderLayer", "forward"): (
         "463bcde0586c3e78",
-        "gfx942/forward.Built._backbone's fold before a run of launches and "
-        "set_written after it, and check.reference's call of the layer",
+        "gfx942/forward.Built._backbone's fold of the embedding's rows before layer "
+        "0's dense launch, and check.reference's call of the layer",
     ),
 }
 
