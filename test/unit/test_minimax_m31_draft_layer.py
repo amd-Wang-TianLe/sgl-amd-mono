@@ -203,7 +203,6 @@ def test_keys_name_their_kernels_apart(layer):
     L = layer
     keys = _keys(L) + [
         L.DraftLayerBuild(rows=7, tp=1),
-        L.DraftLayerBuild(rows=7, timeline=True),
         L.DraftLayerBuild(rows=7, stop=False),
         L.DraftLayerBuild(rows=7, fault_site=3, fault_after=2),
     ]

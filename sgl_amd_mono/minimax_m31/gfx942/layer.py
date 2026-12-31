@@ -102,7 +102,6 @@ from .sync import (
     load32,
     preg,
     sreg,
-    stamp,
     store32,
     sync_release,
 )
@@ -184,25 +183,20 @@ class Args:
 @flyc.jit
 def run_layer(c, bid):
     s, base, grid = c["S"], c["bases"], c["grid"]
-    stamp(c, "start")
     for task in range(first_task(bid, base["push"], grid), SEAM_TASKS, grid):
         if const_expr(c["key"].oproj == "stage"):
             stage_push(c, task)
         else:
             stage_push_in(c, task)
     gpu.barrier()
-    stamp(c, "push")
     for task in range(first_task(bid, base["reduce"], grid), SEAM_TASKS, grid):
         stage_sum(c, task)
     gpu.barrier()
-    stamp(c, "reduce")
     for t in range(first_task(bid, base["norm"], grid), s, grid):
         stage_norm(c, t)
-    stamp(c, "norm")
     run_mlp(c, bid)
     for task in range(first_task(bid, base["final"], grid), SEAM_TASKS, grid):
         stage_final(c, task)
-    stamp(c, "final")
 
 
 @flyc.jit
@@ -232,7 +226,6 @@ def run_mlp(c, bid):
                     c["xqf"],
                     by_step=SHARED.by_step,
                 )
-        stamp(c, "quant")
         mlp = mlp_of(c["key"])
         for task in range(first_task(bid, base["sup"], grid), mlp.up_tasks, grid):
             stage_up_q(
@@ -248,19 +241,14 @@ def run_mlp(c, bid):
                 c["smid"],
                 c["smidf"],
             )
-        stamp(c, "sup")
     if const_expr(c["key"].router):
         for task in range(first_task(bid, base["router"], grid), router_tasks(s), grid):
             stage_router(c, task)
-        stamp(c, "router")
         for t in range(first_task(bid, base["route"], grid), s, grid):
             stage_route(c, t)
-        stamp(c, "route")
     if const_expr(c["key"].routed):
         load_table(c, bid)
-        stamp(c, "table")
         run_up(c, bid)
-        stamp(c, "up")
         if const_expr(shared_early(c["key"])):
             # while the slot's other CTAs finish their up tasks
             first = first_task(bid, base["combine"], grid)
@@ -268,11 +256,9 @@ def run_mlp(c, bid):
                 stage_shared_down(c, task)
             gpu.barrier()
         run_down(c, bid)
-        stamp(c, "down")
     for task in range(first_task(bid, base["combine"], grid), SEAM_TASKS, grid):
         stage_combine(c, task)
     gpu.barrier()
-    stamp(c, "combine")
 
 
 @flyc.jit
@@ -389,7 +375,6 @@ def build_layer(key: LayerBuild):
                 c["vmask"] = valid_mask(c)
                 run_layer(c, bid)
                 finish(c, epoch, ep, tag)
-                stamp(c, "epoch")
 
     @flyc.jit
     def launch(

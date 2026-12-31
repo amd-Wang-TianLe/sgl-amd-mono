@@ -47,14 +47,13 @@ import flydsl.expr as fx
 import msgspec
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import arith as farith
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import arch, guard
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     ballot,
-    clock,
     lane_gather,
     lanes_below,
     ld_i32,
@@ -117,10 +116,6 @@ I32_MIN = -(1 << 31)  # the order of no block (``order_key`` never gives it)
 # a launch's tag is step * LAYER_SLOTS + layer + 1: the host moves the step word on
 # once a decode step, the layer tells a step's launches apart
 LAYER_SLOTS = 64
-# timeline stamps of a workgroup (``IndexBuild.timeline``): its start, its blocks
-# scored, its flag out; of a select workgroup's wave 0: every flag in, its units
-# done, the waves' top-k merged, the row out
-TL_POINTS = 7
 
 
 class IndexBuild(msgspec.Struct, frozen=True):
@@ -137,7 +132,6 @@ class IndexBuild(msgspec.Struct, frozen=True):
     staged: bool = True
     # False: a failed wait leaves its error words and the launch runs on (tests)
     stop: bool = True
-    timeline: bool = False
     # the step's index Q and its rows' index keys were written in this launch (the
     # layer launch's front stage): they are read at device scope, the keys from
     # ``c["args"]["idx_k_new"]`` (bf16 ``[rows, HEAD]``) and not from the pool
@@ -179,8 +173,6 @@ def kernel_name(key: IndexBuild) -> str:
     name += f"_p{int(key.spread)}_t{int(key.staged)}"
     if key.fresh:
         name += "_fresh"
-    if key.timeline:
-        name += "_tl"
     if not key.stop:
         name += "_nostop"
     return name
@@ -191,13 +183,10 @@ def scratch_layout(key: IndexBuild) -> dict[str, tuple[int, int]]:
 
     scored  [workgroup]                its blocks' scores are stored (tagged pairs)
     score   f32 [row][MAX_BLOCKS]      a row's scores of its blocks
-    tl      i64 [workgroup][TL_POINTS] the timeline's stamps
     """
     out = pair_layout([("scored", key.grid)], align=256)
     off = -(-max(o + n for o, n in out.values()) // 256) * 256
     data = [("score", 4 * key.rows * MAX_BLOCKS)]
-    if key.timeline:
-        data += [("tl", key.grid * TL_POINTS * 8)]
     for name, nbytes in data:
         out[name] = (off, nbytes)
         off += -(-nbytes // 256) * 256
@@ -301,17 +290,6 @@ def lds_words(key: IndexBuild) -> int:
     top-k."""
     score = WAVES * 16 * TILE_ROW if key.staged else 0
     return max(score, WAVES * SLOT_WORDS + MERGE_WORDS)
-
-
-@flyc.jit
-def stamp(c, k):
-    """Timeline point ``k`` of this workgroup."""
-    # compile-time gate outside, traced condition inside
-    if const_expr(c["index"].timeline):  # noqa: SIM102
-        if c["tid"] == 0:
-            bo.buffer_store(
-                clock(), rsrc(c["tl"].value), fx.block_idx.x * TL_POINTS + k
-            )
 
 
 def issue_inputs(c):
@@ -708,9 +686,7 @@ def stage_score(c, first):
                 word = (n16 == i).select(words[i], word)
             row = r * DRAFT + (lane // 16) * 4 + n16
             store_dev(c["score"].value, row * MAX_BLOCKS + blk, [word])
-    stamp(c, 1)
     flag_after_stores(c, c["scored"], first, tid == 0)
-    stamp(c, 2)
 
 
 def _task(st, task):
@@ -932,10 +908,8 @@ def run_rest(c, st, first):
                 word = (n16 == i).select(words[i], word)
             row = r * DRAFT + (lane // 16) * 4 + n16
             store_dev(c["score"].value, row * MAX_BLOCKS + blk, [word])
-    stamp(c, 1)
     who = tid == 0 if st["live"] is None else st["live"] & (tid == 0)
     flag_after_stores(c, c["scored"], first, who)
-    stamp(c, 2)
 
 
 def order_key(bits):
@@ -1095,7 +1069,6 @@ def pick_row(c, row, n, lane, wave, slots, merge):
             else:
                 run = sort_rounds(mix, lane)
         lds_wait()
-    stamp(c, 4)
     if units > 1:
         if lane < TOPK:
             i = wave * TOPK + ((wave & 1) == 1).select(TOPK - 1 - lane, lane)
@@ -1113,7 +1086,6 @@ def pick_row(c, row, n, lane, wave, slots, merge):
                 )
                 both = (lane < TOPK).select(run, (lane < 2 * TOPK).select(b, none))
                 run = sort_rounds(both, lane, (32,))
-    stamp(c, 5)
     if wave == 0:
         # ascending block order, -1 last
         key = ((lane < TOPK) & (run != none)).select(
@@ -1149,12 +1121,10 @@ def stage_select(c, row):
             c["mb"].poll([(c["scored"], tid, 1)])
             c["mb"].acquire(Space.SCRATCH)
         cta_sync()
-        stamp(c, 3)
         pool = fx.recast_iter(fx.Int32, c["pool"])
         pick_row(
             c, row, n, lane, wave, pool + wave * SLOT_WORDS, pool + WAVES * SLOT_WORDS
         )
-    stamp(c, TL_POINTS - 1)
 
 
 def build_index(key: IndexBuild):
@@ -1229,7 +1199,6 @@ def build_index(key: IndexBuild):
             }
             for region, (off, _) in layout.items():
                 c[region] = sreg(scratch, off, region)
-            stamp(c, 0)
             stage_score(c, bid)
             if bid < key.rows:
                 stage_select(c, bid)

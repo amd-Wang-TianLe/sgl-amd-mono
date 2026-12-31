@@ -335,13 +335,6 @@ def _and(mask, lead):
     return mask if lead is None else mask & lead
 
 
-def _mark(c, k: int):
-    """Sub-stage point ``k`` of this CTA in a timeline build (``c["sub"]``: the
-    launch's stamp; absent or None otherwise)."""
-    if c.get("sub") is not None:
-        c["sub"](k)
-
-
 def _request(c, r):
     """Request ``r``'s (pool row of ``req_to_token``, window keys, first window
     position), each wave-uniform. A padded request of a graph replay carries a fill
@@ -471,7 +464,6 @@ def stage_segment(c, task):
     k0 = sp * SLICE
     n_valid = fx.max(fx.min(wl - k0, fx.Int32(SLICE)), fx.Int32(0))
     if n_valid > 0:
-        _mark(c, 0)
         table = a["r2t"] + fx.Int64(rpi) * fx.Int64(a["r2t_cols"]) * fx.Int64(4)
         # a thread's four keys: the V rows it transposes (dims 4 (tid % 32) .. + 4),
         # one of them its K row (dims 16 (tid % 8) .. + 16)
@@ -518,7 +510,6 @@ def stage_segment(c, task):
                 tile + (key * TILE_ROW + kq * 8 + hh * 4),
             )
         gpu.barrier()
-        _mark(c, 1)
 
         # scores: lane (head h, group g) holds keys 16 t + 4 g .. + 4 of every tile t
         v4 = fx.Vector.make_type(4, fx.Int32)
@@ -554,7 +545,6 @@ def stage_segment(c, task):
         # the maxima's flag; its barrier is the one the tile needs between the
         # scores and V
         flag_after_stores(c, c["xflag"], slot, _and(tid == 0, lead))
-        _mark(c, 2)
 
         # V transposed over the K tile: a row a dim (``_vrow``), 4 keys a 2-dword group
         for x in range_constexpr(4):
@@ -567,7 +557,6 @@ def stage_segment(c, task):
                 ),
                 tile + (_vrow(vd // 2, 4 * (vd % 2) + x) * VTILE_ROW + vg * 2),
             )
-        _mark(c, 3)
 
         # e after the slice, from the maxima of the slices before it: a thread a
         # flag of theirs; the barrier after them is also the V tile's
@@ -575,7 +564,6 @@ def stage_segment(c, task):
             c["mb"].poll([(c["xflag"], r * SLICES + tid, 1)])
             c["mb"].acquire(Space.SCRATCH)
         cta_sync()
-        _mark(c, 4)
         e0 = _prefix_max(c, xbase, g, sp, live)
         e2 = _fmax(mx, e0)
         rs = _exp(e0 - e2, True)
@@ -625,7 +613,6 @@ def stage_segment(c, task):
             mask=_and(first, lead) & (sp == n_slices - 1),
             nbytes=a["wtop_bytes"],
         )
-        _mark(c, 5)
         flag_after_stores(c, c["wflag"], task, tid == 0)
 
 
@@ -804,7 +791,6 @@ def stage_fold(c, task):
         c["mb"].poll([(c["wflag"], r * (SLICES * shares) + tid, 1)])
         c["mb"].acquire(Space.SCRATCH)
     cta_sync()
-    _mark(c, 6)
 
     has = n_slices > 0
     e0 = _ld(
@@ -825,7 +811,6 @@ def stage_fold(c, task):
     if d < 4:
         fx.ptr_store(deno, tile + (FOLD_ACC + hh * FOLD_ACC_ROW + D + d))
     gpu.barrier()
-    _mark(c, 7)
 
     v4 = fx.Vector.make_type(4, fx.Float32)
     mine = FOLD_ACC + hn * FOLD_ACC_ROW
@@ -900,7 +885,6 @@ def stage_fold(c, task):
             mask=(n < FOLD_HEADS) & (wave == 0) & (g == 0),
             nbytes=nrows * HQ * 4,
         )
-    _mark(c, 8)
     if const_expr(c["mflag"] is not None):
         flag_after_stores(c, c["mflag"], task, tid == 0)
 

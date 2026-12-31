@@ -43,10 +43,8 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.epoch import EPOCH_MARKS, gstore
-from sgl_amd_mono.common.ops import CM_DEV, clock, rsrc
+from sgl_amd_mono.common.ops import CM_DEV, rsrc
 from sgl_amd_mono.common.sync import Addr, Space, _spin, preg, sreg
-
-from .layout import TL_POINTS, TL_STAGES
 
 POLL_MAX = 12  # pairs polled per batch (bounds the live registers)
 
@@ -288,19 +286,6 @@ def flag_after_stores(c, addr, i, who):
 
 
 @flyc.jit
-def stamp(c, point):
-    """The timeline's stamp of this CTA at ``point``: ``"start"`` or the stage of
-    ``layout.TL_STAGES`` that ends here (thread 0's clock; ``key.timeline``)."""
-    # compile-time gate outside, traced condition inside
-    if const_expr(c["key"].timeline):  # noqa: SIM102
-        if c["tid"] == 0:
-            k = 0 if point == "start" else TL_STAGES.index(point) + 1
-            bo.buffer_store(
-                clock(), rsrc(c["tl"].value), fx.block_idx.x * TL_POINTS + k
-            )
-
-
-@flyc.jit
 def epoch_end(c, epoch, ep, grid):
     """CTA 0: once each of the ``grid`` CTAs marked epoch ``ep`` (word ``EPOCH_MARKS +
     CTA`` of ``epoch``), move the epoch on. ``common.epoch.epoch_end`` on a grid of
@@ -348,7 +333,6 @@ __all__ = [
     "pack",
     "preg",
     "sreg",
-    "stamp",
     "store32",
     "store64",
     "store_dev",

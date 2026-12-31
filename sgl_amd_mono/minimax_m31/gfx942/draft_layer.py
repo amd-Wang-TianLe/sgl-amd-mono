@@ -81,7 +81,6 @@ from sgl_amd_mono.common.ops import (
     bf2_f32,
     bf16_round,
     butterfly,
-    clock,
     fresh,
     hw_rsq,
     ld_i32,
@@ -227,8 +226,6 @@ class DraftLayerBuild(msgspec.Struct, frozen=True):
     tp: int = 4
     # what follows the MLP: the next layer's "front", or the model's "final" norm
     tail: str = "front"
-    # a timeline build: every CTA stamps the end of each stage (TL)
-    timeline: bool = False
     # False: a failed wait keeps the launch running and leaves its error words (tests)
     stop: bool = True
     drop_mark: int = -1
@@ -243,8 +240,6 @@ class DraftLayerBuild(msgspec.Struct, frozen=True):
 
 def kernel_name(key: DraftLayerBuild) -> str:
     name = f"minimax_m31_gfx942_draft_layer_s{key.rows}_tp{key.tp}_{key.tail}"
-    if key.timeline:
-        name += "_tl"
     if not key.stop:
         name += "_nostop"
     if key.fault_site:
@@ -295,40 +290,6 @@ def stage_bases(key: DraftLayerBuild) -> dict[str, int]:
 
 
 # ---------------------------------------------------------------- scratch and LDS
-# the timeline's points of a CTA: the launch's start, then the end of each stage
-TL_STAGES = (
-    "segment",
-    "fold",
-    "push",
-    "reduce",
-    "norm",
-    "up",
-    "down",
-    "final",
-    "norm2",
-    "proj",
-    "qk",
-    "epoch",
-)
-TL_POINTS = 1 + len(TL_STAGES)
-# points inside a stage's task: ``stages/window.py``'s marks 0 .. 8 (the segment's and
-# the fold's), then this file's (``TLX``): when a task's wait was over, and when its
-# stores were issued (what is left of its stage is their drain and its flag)
-TLX_POINTS = 24
-TLX = {
-    "push.seen": 9,
-    "push.done": 10,
-    "norm.seen": 11,
-    "norm.done": 12,
-    "final.partials": 13,
-    "final.seen": 14,
-    "final.done": 15,
-    "norm2.seen": 16,
-    "norm2.done": 17,
-    "proj.seen": 18,
-    "proj.done": 19,
-    "qk.seen": 20,
-}
 
 
 def scratch_layout(rows: int) -> dict[str, tuple[int, int]]:
@@ -366,8 +327,7 @@ def scratch_layout(rows: int) -> dict[str, tuple[int, int]]:
                                   by K step: ``QKV_Q.by_step``)
     xs2    f32 [row][HIDDEN/128]  its block scales
     fused  bf16 [row][QKV_N]      its q / k / v projection
-    tl     i64 [CTA][TL_POINTS]   the timeline's stamps
-    tlx    i64 [CTA][TLX_POINTS]  its stamps inside a task
+    spare  i64 [CTA][37]          not used: keeps XRDY2 at its offset
     """
     s = rows
     out = pair_layout(
@@ -398,8 +358,7 @@ def scratch_layout(rows: int) -> dict[str, tuple[int, int]]:
         ("xq2", s * HIDDEN),
         ("xs2", s * XS_ROW * 4),
         ("fused", s * QKV_N * 2),
-        ("tl", BLOCKS * TL_POINTS * 8),
-        ("tlx", BLOCKS * TLX_POINTS * 8),
+        ("spare", BLOCKS * 37 * 8),
     ):
         out[name] = (off, nbytes)
         off += -(-nbytes // 256) * 256
@@ -430,12 +389,6 @@ def stage_lds(key: DraftLayerBuild) -> dict[str, int]:
         )
     assert 4 * max(need.values()) <= LDS_BYTES
     return need
-
-
-def _sub(c, name):
-    """Point ``name`` (``TLX``) inside this CTA's task, in a timeline build."""
-    if c.get("sub") is not None:
-        c["sub"](TLX[name])
 
 
 class Args:
@@ -479,7 +432,6 @@ def stage_push(c, task):
         c["mb"].poll([(c["mflag"], tid, 1)])
         c["mb"].acquire(Space.SCRATCH)
     cta_sync()
-    _sub(c, "push.seen")
     gemm_cols(
         tid,
         OPROJ_Q,
@@ -493,7 +445,6 @@ def stage_push(c, task):
         _to_ranks(c, attn_pair),
         pre,
     )
-    _sub(c, "push.done")
 
 
 # ---------------------------------------------------------------- the second seam
@@ -508,7 +459,6 @@ def stage_final(c, task):
         got = c["mb"].poll(
             [(c["own"], ffn_pair(key, src, t, cp), 1) for src in range(c["tp"])]
         )
-        _sub(c, "final.partials")
         lo, hi = bf2_f32(got[0][0])
         for src in range_constexpr(1, c["tp"]):
             l2, h2 = bf2_f32(got[src][0])
@@ -516,7 +466,6 @@ def stage_final(c, task):
         # the reduce task of these columns announced the row's SRES with its SSQ
         c["mb"].poll([(c["ssq"], t * SEAM_TASKS + task, 1)])
         c["mb"].acquire(Space.SCRATCH)
-        _sub(c, "final.seen")
         sv = load_dev(c["sres"].value, t * HIDDEN + 2 * cp, 2)
         rl = bf16_round(fx.Int32(sv[0]).bitcast(fx.Float32))
         rh = bf16_round(fx.Int32(sv[1]).bitcast(fx.Float32))
@@ -528,7 +477,6 @@ def stage_final(c, task):
             t * HIDDEN + 2 * cp,
             [lo.bitcast(fx.Int32), hi.bitcast(fx.Int32)],
         )
-        _sub(c, "final.done")
     cta_sync(drain=True)
     if live & (tid % ROW_LANES == 0):
         c["mb"].publish(c["ssq2"], t * SEAM_TASKS + task, fx.Int32(1))
@@ -560,22 +508,19 @@ def _quant_row(c, xq, xs, t, by_step):
 
 
 @flyc.jit
-def stage_norm(
-    c, t, sres, ssq, w, out, quant, xrdy, name="norm", by_step=False, part=None
-):
+def stage_norm(c, t, sres, ssq, w, out, quant, xrdy, by_step=False, part=None):
     """Row ``t``: its norm from the f32 sums ``sres`` once every seam task announced
     its columns (``ssq``). ``quant`` (XQ, XS): the row quantized for the linear that
     reads it, then XRDY[t]. ``quant`` None: bf16 to the launch's output rows ``out``
-    (the final norm). ``name``: the stage's, for a timeline build's points.
-    ``by_step``: the layout of the plan that reads the quantized rows. ``part``: (p,
-    P): this workgroup is part p of the P the row's norm runs on (``norm_row``'s
-    ``share``) and announces its share of the row with XRDY[t + p S]."""
+    (the final norm). ``by_step``: the layout of the plan that reads the quantized
+    rows. ``part``: (p, P): this workgroup is part p of the P the row's norm runs on
+    (``norm_row``'s ``share``) and announces its share of the row with XRDY[t + p
+    S]."""
     tid = c["tid"]
     if tid < SEAM_TASKS:
         c["mb"].poll([(ssq, t * SEAM_TASKS + tid, 1)])
         c["mb"].acquire(Space.SCRATCH)
     cta_sync()
-    _sub(c, name + ".seen")
 
     def load8(g):
         return _f32x8(sres, t * HIDDEN + 8 * g)
@@ -586,7 +531,6 @@ def stage_norm(
         at = fx.Int64(t) * fx.Int64(HIDDEN * 2)
         # ``norm_row`` ends on an LDS read: a stage after it must start with a barrier
         norm_row(tid, None, None, w, c["red"], out + at, None, sums=load8)
-        _sub(c, name + ".done")
     else:
         q = _quant_row(c, quant[0], quant[1], t, by_step)
         if const_expr(part is not None):
@@ -594,7 +538,6 @@ def stage_norm(
         norm_row(
             tid, None, None, w, c["red"], None, None, quant=q, sums=load8, share=part
         )
-        _sub(c, name + ".done")
         flag_after_stores(
             c, xrdy, t if part is None else t + part[0] * c["S"], tid == 0
         )
@@ -634,7 +577,6 @@ def stage_proj(c, task, xq, xs, xrdy):
     # the weights do not wait for the rows
     pre = [gemm_weights(tid, QKV_Q, a["w_qkv"], a["s_qkv"], [task])]
     wait_rows(c, xrdy)
-    _sub(c, "proj.seen")
     gemm_cols(
         tid,
         QKV_Q,
@@ -648,7 +590,6 @@ def stage_proj(c, task, xq, xs, xrdy):
         _fused_store(c["fused"]),
         pre,
     )
-    _sub(c, "proj.done")
     flag_after_stores(c, c["pflag"], task, c["tid"] == 0)
 
 
@@ -751,42 +692,10 @@ def stage_qk(c, task):
     tile0 = (pair % SLOTS) * (D // TILE)
     c["mb"].poll([(c["pflag"], tile0 + t, 1) for t in range(D // TILE)])
     c["mb"].acquire(Space.SCRATCH)
-    _sub(c, "qk.seen")
     qk_rows(c, task)
 
 
 # ---------------------------------------------------------------- the layer launch
-@flyc.jit
-def _stamp(c, k):
-    # compile-time gate outside, traced condition inside
-    if const_expr(c["key"].timeline):  # noqa: SIM102
-        if c["tid"] == 0:
-            bo.buffer_store(
-                clock(), rsrc(c["tl"].value), fx.block_idx.x * TL_POINTS + k
-            )
-
-
-@flyc.jit
-def _substamp(c, k):
-    if c["tid"] == 0:
-        bo.buffer_store(clock(), rsrc(c["tlx"].value), fx.block_idx.x * TLX_POINTS + k)
-
-
-def _mark_of(c):
-    """``c["sub"]`` of a timeline build: point ``k`` inside this CTA's task."""
-
-    def mark(k):
-        assert 0 <= k < TLX_POINTS
-        _substamp(c, k)
-
-    return mark
-
-
-def stamp(c, stage: str):
-    """Timeline point ``stage`` of this CTA (``TL_STAGES``; "start": the launch's)."""
-    _stamp(c, 0 if stage == "start" else 1 + TL_STAGES.index(stage))
-
-
 def _own(c):
     """``c`` for one stage: its thread index goes through an opaque move, so what a
     stage derives from it (lanes, rows, columns) is not shared with the next stage's
@@ -801,27 +710,22 @@ def run_layer(c0, ct0, bid):
     fold's); ``ct0``: the same for the tail, whose ``out`` is the launch's."""
     c = c0
     s, base, key, a = c["S"], c["bases"], c["key"], c["args"]
-    stamp(c, "start")
     c = _own(c0)
     for task in range(first_task(bid, base["segment"]), W.segment_tasks(s), BLOCKS):
         W.stage_segment(c, task)
     gpu.barrier()
-    stamp(c, "segment")
     c = _own(c0)
     for task in range(first_task(bid, base["fold"]), W.fold_tasks(s), BLOCKS):
         W.stage_fold(c, task)
     gpu.barrier()
-    stamp(c, "fold")
     c = _own(c0)
     for task in range(first_task(bid, base["push"]), SEAM_TASKS, BLOCKS):
         stage_push(c, task)
     gpu.barrier()
-    stamp(c, "push")
     c = _own(c0)
     for task in range(first_task(bid, base["reduce"]), SEAM_TASKS, BLOCKS):
         stage_reduce(c, task)
     gpu.barrier()
-    stamp(c, "reduce")
     c = _own(c0)
     for t in range(first_task(bid, base["norm"]), s, BLOCKS):
         stage_norm(
@@ -836,7 +740,6 @@ def run_layer(c0, ct0, bid):
             by_step=DENSE.by_step,
         )
     gpu.barrier()
-    stamp(c, "norm")
     c = _own(c0)
     for task in range(first_task(bid, base["up"]), DENSE.up_tasks, BLOCKS):
         stage_up_q(
@@ -853,7 +756,6 @@ def run_layer(c0, ct0, bid):
             c["midf"],
         )
     gpu.barrier()
-    stamp(c, "up")
     c = _own(c0)
     for task in range(first_task(bid, base["down"]), DENSE.down.tasks, BLOCKS):
         stage_down(
@@ -867,12 +769,10 @@ def run_layer(c0, ct0, bid):
             _to_ranks(c, ffn_pair),
         )
     gpu.barrier()
-    stamp(c, "down")
     c = _own(c0)
     for task in range(first_task(bid, base["final"]), SEAM_TASKS, BLOCKS):
         stage_final(c, task)
     gpu.barrier()
-    stamp(c, "final")
     c = _own(c0)
     if const_expr(key.tail == "final"):
         for t in range(first_task(bid, base["norm2"]), s, BLOCKS):
@@ -885,9 +785,7 @@ def run_layer(c0, ct0, bid):
                 ct0["args"]["out"],
                 None,
                 None,
-                "norm2",
             )
-        stamp(c, "norm2")
     else:
         # part p of row t on workgroup base + p S + t
         parts = NORM_PARTS[s]
@@ -902,21 +800,17 @@ def run_layer(c0, ct0, bid):
                     None,
                     (c["xq2"], c["xs2"]),
                     c["xrdy2"],
-                    "norm2",
                     QKV_Q.by_step,
                     (p, parts) if parts > 1 else None,
                 )
         gpu.barrier()
-        stamp(c, "norm2")
         c = _own(c0)
         for task in range(first_task(bid, base["proj"]), QKV.tasks, BLOCKS):
             stage_proj(c, task, c["xq2"], c["xs2"], c["xrdy2"])
         gpu.barrier()
-        stamp(c, "proj")
         ct = _own(ct0)
         for task in range(first_task(bid, base["qk"]), qk_tasks(s), BLOCKS):
             stage_qk(ct, task)
-        stamp(c, "qk")
 
 
 def build_draft_layer(key: DraftLayerBuild):
@@ -1014,7 +908,6 @@ def build_draft_layer(key: DraftLayerBuild):
                     c[region] = sreg(scratch, off, region)
                 # the fold also writes its rows as o_proj reads them
                 c["oquant"] = (c["oxq"], c["oxs"], s)
-                c["sub"] = _mark_of(c) if key.timeline else None
                 row = QKV_N * 2
                 params = {
                     # the window attention's (``stages/window.py``)
@@ -1045,7 +938,6 @@ def build_draft_layer(key: DraftLayerBuild):
                 ct = {**c, "args": Args({**params, "out": out}, wtab)}
                 run_layer(c, ct, bid)
                 finish(c, epoch, ep, tag)
-                stamp(c, "epoch")
 
     @flyc.jit
     def launch(
@@ -1256,8 +1148,6 @@ def build_draft_entry(key: DraftEntryBuild):
 __all__ = [
     "EPOCH_WORDS",
     "STEP_ARGS",
-    "TL_POINTS",
-    "TL_STAGES",
     "WEIGHTS",
     "WIDTHS",
     "DraftEntryBuild",

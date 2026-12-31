@@ -72,7 +72,6 @@ from sgl_amd_mono.common import arch, guard
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     ballot,
-    clock,
     hw_exp2,
     lane_gather,
     rsrc,
@@ -116,11 +115,6 @@ LN2_HI = _f32(0x3F317217)
 LN2_LO = _f32(0x3377D1CF)
 # a launch's tag is step * LAYER_SLOTS + layer + 1 (as the indexer's)
 LAYER_SLOTS = 64
-# timeline stamps of a workgroup (``SparseBuild.timeline``): its start; of the last
-# block it ran: its loads out, the scores' maxima and V in LDS, P in LDS; its part
-# stored, its flag out; of its last merge: its start, every part's flag in, the row
-# out
-TL_POINTS = 9
 assert THREADS == WAVES * 64 and D == WAVES * 16 and SEG == WAVES * TILE
 
 
@@ -132,7 +126,6 @@ class SparseBuild(msgspec.Struct, frozen=True):
     grid: int = BLOCKS  # the launch's workgroups
     # False: a failed wait leaves its error words and the launch runs on (tests)
     stop: bool = True
-    timeline: bool = False
 
     def __post_init__(self):
         assert self.rows % RPR == 0 and 1 <= self.rows // RPR <= 4, self
@@ -172,8 +165,6 @@ class Geo:
 
 def kernel_name(key: SparseBuild) -> str:
     name = f"minimax_m31_gfx942_sparse_s{key.rows}_g{key.grid}"
-    if key.timeline:
-        name += "_tl"
     if not key.stop:
         name += "_nostop"
     return name
@@ -190,14 +181,11 @@ def scratch_layout(key: SparseBuild) -> dict[str, tuple[int, int]]:
     sflag  [part]                     the part is stored (tagged pairs)
     sml    f32 [part][HQ]             the part's log sum of a head
     spart  bf16 [part][HQ][D]         the part's output of a head
-    tl     i64 [workgroup][TL_POINTS] the timeline's stamps
     """
     parts = Geo(key).block_tasks
     out = pair_layout([("sflag", parts)], align=256)
     off = -(-max(o + n for o, n in out.values()) // 256) * 256
     data = [("sml", parts * HQ * 4), ("spart", parts * HQ * D * 2)]
-    if key.timeline:
-        data += [("tl", key.grid * TL_POINTS * 8)]
     for name, nbytes in data:
         out[name] = (off, nbytes)
         off += -(-nbytes // 256) * 256
@@ -285,17 +273,6 @@ def check_launch(
         if have[arg] < nbytes:
             raise ValueError(
                 f"{name} reads {nbytes} bytes of {arg}, which holds {have[arg]}"
-            )
-
-
-@flyc.jit
-def stamp(c, k, who):
-    """Timeline point ``k`` of this workgroup, by its thread ``who``."""
-    # compile-time gate outside, traced condition inside
-    if const_expr(c["sparse"].timeline):  # noqa: SIM102
-        if who:
-            bo.buffer_store(
-                clock(), rsrc(c["tl"].value), fx.block_idx.x * TL_POINTS + k
             )
 
 
@@ -528,7 +505,6 @@ def _run_task(c, st, blocks):
                 # the block before reads V transposed after its last barrier, and this
                 # one stores its own before its first: every wave is past those reads
                 gpu.barrier()
-            stamp(c, 1, tid == 0)
             # scores: C element i of lane (g, x) is the tile's key 4 g + i against
             # head x; as the B operand the lane holds head x's dims 16 ch + 4 g ..
             qat = geo.q + x * geo.qrow + 2 * g
@@ -558,7 +534,6 @@ def _run_task(c, st, blocks):
                     lds + (geo.vt + _vt_row(8 * x + xx) * geo.row + 2 * (4 * wave + g)),
                 )
             gpu.barrier()
-            stamp(c, 2, tid == 0)
 
             # the block's largest score of head x, and the running maximum
             big = fx.ptr_load(redm + x)
@@ -579,7 +554,6 @@ def _run_task(c, st, blocks):
                 lds + (geo.ph + x * geo.row + 2 * (4 * wave + g)),
             )
             gpu.barrier()
-            stamp(c, 3, tid == 0)
             # tests: of a block with one after it the last wave reads late, while the
             # others go on to the next block's stores
             if const_expr(late > 0 and j + 1 < geo.size):  # noqa: SIM102
@@ -639,11 +613,9 @@ def _run_task(c, st, blocks):
             mask=tid < HQ,
             nbytes=c["sml_bytes"],
         )
-        stamp(c, 4, tid == 0)
         cta_sync(drain=True)
         if tid == 0:
             c["mb"].publish(c["sflag"], part, fx.Int32(1))
-        stamp(c, 5, tid == 0)
 
 
 def issue_blocks(c, first):
@@ -699,7 +671,6 @@ def stage_merge(c, task, out_cm=0, quant=None):
     h = (task % (HQ // geo.mh)) * geo.mh + tid // D
     d = tid % D
     parts = geo.chunks
-    stamp(c, 6, tid == 0)
     ps = lane % parts
     # a program without a block stores nothing: its part is 0 and its log sum -Inf
     used = _ld(a["topk"], row * TOPK + ps * geo.size) >= 0
@@ -709,7 +680,6 @@ def stage_merge(c, task, out_cm=0, quant=None):
             c["mb"].poll([(c["sflag"], row * parts + tid, 1)])
             c["mb"].acquire(Space.SCRATCH)
     cta_sync()
-    stamp(c, 7, tid == 0)
     val = fx.Int32(0)  # (a thread past the task's heads has no value)
     if tid < geo.mh * D:
         lse = _ld(
@@ -795,7 +765,6 @@ def stage_merge(c, task, out_cm=0, quant=None):
             mask=live & (d == 0),
             nbytes=rows * HQ * 4,
         )
-    stamp(c, 8, tid == 0)
 
 
 # ---------------------------------------------------------------- the launch
@@ -875,7 +844,6 @@ def build_sparse(key: SparseBuild):
             for region, (off, nbytes) in layout.items():
                 c[region] = sreg(scratch, off, region)
                 c[region + "_bytes"] = nbytes
-            stamp(c, 0, tid == 0)
             # the block tasks' first loads go out with the step word's
             sts = issue_blocks(c, bid)
             rocdl.sched_barrier(0)

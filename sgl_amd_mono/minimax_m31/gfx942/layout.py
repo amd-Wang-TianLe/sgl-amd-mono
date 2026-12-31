@@ -126,7 +126,6 @@ class LayerBuild:
     dense: bool = False
     router: bool = False
     routed: bool = False
-    timeline: bool = False
     # False: a failed wait keeps the launch running and leaves its error words (tests)
     stop: bool = True
     # fault injection: this CTA never marks the epoch barrier
@@ -170,8 +169,6 @@ def kernel_name(key: LayerBuild) -> str:
         name += "_r"
     if key.routed:
         name += "_x"
-    if key.timeline:
-        name += "_tl"
     if not key.stop:
         name += "_nostop"
     if key.drop_mark >= 0:
@@ -213,28 +210,6 @@ def stage_bases(key: LayerBuild) -> dict[str, int]:
 
 
 # ---------------------------------------------------------------- scratch
-TL_STAGES = (
-    "push",
-    "reduce",
-    "norm",
-    "quant",
-    "sup",
-    "router",
-    "route",
-    "table",
-    "up_fill",
-    "up_tasks",
-    "up",
-    "down_wait",
-    "down_fill",
-    "down",
-    "combine",
-    "final",
-    "epoch",
-)
-TL_POINTS = 1 + len(TL_STAGES)
-
-
 def scratch_layout(key: LayerBuild) -> dict[str, tuple[int, int]]:
     """Region -> (byte offset, bytes) of the launch's scratch: the tagged pairs, then
     the data they announce.
@@ -264,7 +239,6 @@ def scratch_layout(key: LayerBuild) -> dict[str, tuple[int, int]]:
                                   the region and the descriptor's bytes
                                   (``stages/experts.py``) change together
     y      f32 [pick][HIDDEN]     a pick's down product times its route weight
-    tl     i64 [CTA][TL_POINTS]   the timeline's stamps
     """
     s = key.rows
     tagged = [("arf", s * SEAM_TASKS), ("xrdy", s)]
@@ -284,8 +258,6 @@ def scratch_layout(key: LayerBuild) -> dict[str, tuple[int, int]]:
         data += [("logits", s * EXPERTS * 4)]
     if key.routed:
         data += [("mid", TOPK * s * INTER * 2), ("y", TOPK * s * HIDDEN * 4)]
-    if key.timeline:
-        data += [("tl", key.grid * TL_POINTS * 8)]
     for name, nbytes in data:
         out[name] = (off, nbytes)
         off += -(-nbytes // 256) * 256

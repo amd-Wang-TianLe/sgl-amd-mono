@@ -79,7 +79,6 @@ from sgl_amd_mono.common.ops import (
     CM_DEV,
     KernArgs,
     bf16_pair,
-    clock,
     fresh,
     peer_bases,
     rsrc,
@@ -255,8 +254,6 @@ class WholeBuild(msgspec.Struct, frozen=True):
     # what follows the MLP: the next layer's "front" and block selection, or, after
     # the last layer, the model's "final" norm
     tail: str = "front"
-    # a timing build: every CTA stamps each stage's end (region wtl); not in serving
-    timeline: bool = False
     # False: a failed wait keeps the launch running and leaves its error words (tests)
     stop: bool = True
     drop_mark: int = -1
@@ -330,7 +327,6 @@ class EntryBuild(msgspec.Struct, frozen=True):
     added_end: int = 0
     tp: int = 4
     grid: int = GRID
-    timeline: bool = False
     stop: bool = True
     drop_mark: int = -1
     fault_site: int = 0
@@ -384,7 +380,6 @@ def layer_key(key) -> LayerBuild:
         dense=key.dense,
         router=not key.dense,
         routed=not key.dense,
-        timeline=key.timeline,
         stop=key.stop,
         drop_mark=key.drop_mark,
         fault_site=key.fault_site,
@@ -447,8 +442,6 @@ def kernel_name(key) -> str:
         name += "_dense"
     if not is_entry(key) and key.tail != "front":
         name += f"_{key.tail}"
-    if key.timeline:
-        name += "_tl"
     if not key.stop:
         name += "_nostop"
     if key.drop_mark >= 0:
@@ -460,39 +453,6 @@ def kernel_name(key) -> str:
         if key.lag_point:
             name += f"p{key.lag_point}"
     return name
-
-
-# the timeline's points of a CTA: the launch's start, then the end of each of these
-# (``mlp``: ``layer``'s stages from the shared expert's quantization to the combine,
-# whose own points go to its region ``tl``)
-TL_STAGES = (
-    "blocks",
-    "merge",
-    "push",
-    "reduce",
-    "norm",
-    "mlp",
-    "final",
-    "norm2",
-    "proj",
-    "qk",
-    "score",
-    "pick",
-    "epoch",
-)
-TL_POINTS = 1 + len(TL_STAGES)
-# the entry launch's
-ENTRY_TL = ("embed", "reduce", "norm2", "proj", "qk", "score", "pick", "epoch")
-
-
-def tl_stages(key) -> tuple[str, ...]:
-    return ENTRY_TL if is_entry(key) else TL_STAGES
-
-
-def _tl_word(key, point: str) -> tuple[int, int]:
-    """(the timeline's points a CTA, ``point``'s place among them)."""
-    stages = tl_stages(key)
-    return 1 + len(stages), 0 if point == "start" else stages.index(point) + 1
 
 
 # ---------------------------------------------------------------- stage placement
@@ -589,7 +549,6 @@ def scratch_layout(key) -> dict[str, tuple[int, int]]:
     fused  bf16 [row][2560]       its fused projection
     iqn    bf16 [row][128]        the next layer's index Q of the step's rows
     ikn    bf16 [row][128]        its index K of the step's rows
-    wtl    i64 [CTA][TL_POINTS]   the timeline's stamps (a timeline build)
 
     The entry launch: the indexer's, ARF [row][seam task], the flags from FXQF on,
     AR (bf16 [row][HIDDEN], the embeddings) and the data regions from FXQ on.
@@ -610,8 +569,6 @@ def scratch_layout(key) -> dict[str, tuple[int, int]]:
             ("qkf", F.qk_tasks(s)),
         ]
         data = [("ar", s * HIDDEN * 2), *front]
-        if key.timeline:
-            data.append(("wtl", key.grid * (1 + len(ENTRY_TL)) * 8))
         subs = (index.scratch_layout(index_key(key)), pair_layout(flags, align=256))
         return _placed(subs, data)
     geo = sparse.Geo(core_key(key))
@@ -628,8 +585,6 @@ def scratch_layout(key) -> dict[str, tuple[int, int]]:
         subs.append(index.scratch_layout(index_key(key)))
         flags += [("fxqf", s), ("pflag", F.PROJ_TASKS), ("qkf", F.qk_tasks(s))]
         data += front
-    if key.timeline:
-        data.append(("wtl", key.grid * TL_POINTS * 8))
     return _placed((*subs, pair_layout(flags, align=256)), data)
 
 
@@ -795,8 +750,6 @@ def _own(c, kind=None):
         out["args"] = Args(got, wtab, None, table)
     elif kind in ("front", "final"):
         out["front_args"] = Args(got, wtab, None, table)
-        # (``layer``'s timeline region is not the row the front's own marks take)
-        out["tl"] = None
     else:
         got["idx_k"] = got.pop("ik_pool")
         got.update(
@@ -806,19 +759,6 @@ def _own(c, kind=None):
         )
         out["args"] = Args(got, wtab, {"topk": "topk_out"}, table)
     return out
-
-
-@flyc.jit
-def stamp(c, point):
-    """The timeline's stamp of this CTA at ``point``: ``"start"`` or the stage of
-    ``tl_stages`` that ends here (thread 0's clock; a timeline build)."""
-    # compile-time gate outside, traced condition inside
-    if const_expr(c["whole"].timeline):  # noqa: SIM102
-        if c["tid"] == 0:
-            at = _tl_word(c["whole"], point)
-            bo.buffer_store(
-                clock(), rsrc(c["wtl"].value), fx.block_idx.x * at[0] + at[1]
-            )
 
 
 # ---------------------------------------------------------------- the stages' variants
@@ -1068,11 +1008,9 @@ def _embed(c, bid):
     for task in range(first_task(bid, base["embed"], grid), SEAM_TASKS, grid):
         stage_embed(c, task)
     gpu.barrier()
-    stamp(c, "embed")
     for task in range(first_task(bid, base["reduce"], grid), SEAM_TASKS, grid):
         stage_embed_sum(c, task)
     gpu.barrier()
-    stamp(c, "reduce")
 
 
 @flyc.jit
@@ -1096,14 +1034,11 @@ def _seam(c, bid):
     for task in range(first_task(bid, base["push"], grid), SEAM_TASKS, grid):
         stage_push(c, task)
     gpu.barrier()
-    stamp(c, "push")
     for task in range(first_task(bid, base["reduce"], grid), SEAM_TASKS, grid):
         stage_sum(c, task)
     gpu.barrier()
-    stamp(c, "reduce")
     for t in range(first_task(bid, base["norm"], grid), s, grid):
         stage_norm(c, t)
-    stamp(c, "norm")
 
 
 @flyc.jit
@@ -1111,12 +1046,10 @@ def _mlp(c, bid):
     """``layer``'s stages from the shared expert's quantization to the combine, then
     the second seam's sum."""
     L.run_mlp(c, bid)
-    stamp(c, "mlp")
     for task in range(
         first_task(bid, c["bases"]["final"], c["grid"]), SEAM_TASKS, c["grid"]
     ):
         stage_final(c, task)
-    stamp(c, "final")
 
 
 @flyc.jit
@@ -1150,7 +1083,6 @@ def _pick(c, bid):
 def run_whole(c0, bid):
     """The stages in a CTA's order."""
     grid = c0["grid"]
-    stamp(c0, "start")
     if c0["whole"].tail == "front":
         # what the next layer's block selection reads of the requests goes out with
         # the launch's first loads (``run_front``)
@@ -1159,11 +1091,9 @@ def run_whole(c0, bid):
     c = _own(c0, "core")
     sparse.stage_blocks(c, first_task(bid, c0["bases"]["blocks"], grid))
     gpu.barrier()
-    stamp(c, "blocks")
     c = _own(c0, "core")
     _merges(c, bid)
     gpu.barrier()
-    stamp(c, "merge")
     # o_proj, the first seam and the post-attention norm
     _seam(_own(c0), bid)
     gpu.barrier()
@@ -1174,13 +1104,11 @@ def run_whole(c0, bid):
         # the model's norm
         c = _own(c0, "final")
         _norm2(c, bid)
-        stamp(c, "norm2")
         return
     # the next layer's front
     c = _own(c0, "front")
     _norm2(c, bid)
     gpu.barrier()
-    stamp(c, "norm2")
     run_front(c0, bid)
 
 
@@ -1225,19 +1153,16 @@ def _tail_pre(cf, ci, st, bid):
         rocdl.sched_barrier(0)
         _qk(cf, bid)
         gpu.barrier()
-        stamp(cf, "qk")
         wait_qk(ci)
         index.run_first(ci, {**st, "rows": rows}, False)
     if bid >= key.mid + key.late:
         gpu.barrier()
-        stamp(cf, "qk")
         index.issue_keys_direct(ci, st)
         rocdl.sched_barrier(0)
         wait_qk(ci)
         index.run_first(ci, st, True)
     if bid < key.mid:
         gpu.barrier()
-        stamp(cf, "qk")
         index.issue_keys(ci, st)
         rocdl.sched_barrier(0)
         wait_qk(ci)
@@ -1257,7 +1182,6 @@ def run_front(c0, bid):
     c = _own(c0, "front")
     _proj(c, bid)
     gpu.barrier()
-    stamp(c, "proj")
     if c0["index"].late_pre:
         c = _own(c0, "index")
         _tail_pre(_own(c0, "front"), c, st, bid)
@@ -1265,18 +1189,14 @@ def run_front(c0, bid):
         c = _own(c0, "front")
         _qk(c, bid)
         gpu.barrier()
-        stamp(c, "qk")
         c = _own(c0, "index")
         _score_two(c, st, bid)
-    stamp(c, "score")
     c = _own(c0, "index")
     _pick(c, bid)
-    stamp(c, "pick")
 
 
 def run_entry(c0, bid):
     """The entry launch's stages in a CTA's order."""
-    stamp(c0, "start")
     c0 = {**c0, "idx_in": index.issue_inputs(_own(c0, "index"))}
     # the embeddings and their sum over the ranks
     _embed(_own(c0, "embed"), bid)
@@ -1284,7 +1204,6 @@ def run_entry(c0, bid):
     c = _own(c0, "front")
     _norm0(c, bid)
     gpu.barrier()
-    stamp(c, "norm2")
     run_front(c0, bid)
 
 
@@ -1407,7 +1326,6 @@ def build_whole_layer(key: WholeBuild):
                 c["vmask"] = valid_mask(c)
                 run_whole(c, bid)
                 L.finish(c, epoch, ep, tag)
-                stamp(c, "epoch")
 
     @flyc.jit
     def launch(
@@ -1572,7 +1490,6 @@ def build_whole_entry(key: EntryBuild):
                 c["ka"] = KernArgs(ENTRY_KERNEL_ARGS)
                 run_entry(c, bid)
                 L.finish(c, epoch, ep, tag)
-                stamp(c, "epoch")
 
     @flyc.jit
     def launch(

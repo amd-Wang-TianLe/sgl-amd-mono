@@ -97,7 +97,7 @@ from ..layout import (
     X_LDS_WORDS,
 )
 from ..mxfp4 import dequant, mfma16, perm, tables
-from ..sync import LAG_UP, flag_after_stores, lag, lagging, stamp, store_dev, wave_sync
+from ..sync import LAG_UP, flag_after_stores, lag, lagging, store_dev, wave_sync
 from .linear import row_parts
 
 SIGMOID_ENTRIES = 1 << 16  # the table: f32 sigmoid of every bf16 bit pattern
@@ -640,8 +640,6 @@ def run_up(c, bid):
     # read is left out)
     late = lagging(c, LAG_UP)
     u, _, _, lo, hi = cta_slot(c, bid, UP_TASKS)
-    stamp(c, "up_fill")
-    stamp(c, "up_tasks")
     if hi > lo:
         tt = c["T"]
         sl = uniform(tab_ld(c, tt["slot"] + u))
@@ -650,7 +648,6 @@ def run_up(c, bid):
         if narrow:
             fill_x(c, u, NARROW_COLS, 0)
         e, live, _, pair = slot_row(c, u, lane % 16)
-        stamp(c, "up_fill")
         r_w, r_s = rsrc(a["w13"], W13_BYTES), rsrc(a["s13"], S13_BYTES)
         # a lane without a row stores past the buffer: dropped, no memory traffic
         r_m = rsrc(c["mid"].value, TOPK * s * INTER * 2)
@@ -696,7 +693,6 @@ def run_up(c, bid):
             # the next round's sums come after this round's are read
             if const_expr(late < 2):
                 gpu.barrier()
-        stamp(c, "up_tasks")
     flag_after_stores(c, c["upf"], bid, tid == 0)
 
 
@@ -769,16 +765,12 @@ def run_down(c, bid):
     lane = c["lane"]
     wave = uniform(c["tid"] // 64)
     u, c0, cnt, lo, hi = cta_slot(c, bid, DOWN_TASKS)
-    stamp(c, "down_wait")
-    stamp(c, "down_fill")
     if hi > lo:
         wait_ctas(c, c["upf"], c0, cnt)
-        stamp(c, "down_wait")
         e, live, _, pair = slot_row(c, u, lane % 16)
         live = live & (lane % 16 < SLOT_COLS)
         gamma = tab_ld(c, c["T"]["pick_w"] + pair).bitcast(fx.Float32)
         xm = mid_regs(c, live, pair)
-        stamp(c, "down_fill")
         first = lo + wave
         for task in range(first, hi, WAVES):
             slot = (e, live, pair, gamma)

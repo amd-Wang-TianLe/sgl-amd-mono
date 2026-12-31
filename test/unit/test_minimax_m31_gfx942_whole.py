@@ -249,7 +249,7 @@ def test_scratch_regions_do_not_overlap(whole):
     from sgl_amd_mono.minimax_m31.gfx942.layout import INTER, TOPK
 
     W = whole
-    for key in _keys(W) + [W.WholeBuild(rows=8, timeline=True)]:
+    for key in _keys(W):
         layout = W.scratch_layout(key)
         spans = sorted(layout.values())
         assert all(off % 8 == 0 and n > 0 for off, n in spans)
@@ -259,7 +259,6 @@ def test_scratch_regions_do_not_overlap(whole):
         own = {"mflag", "foflag", "fxqf", "pflag", "qkf", "core", "resm", "fo"}
         own |= {"oxq", "oxs"}
         assert own | {"iqn", "ikn", "fused", "sflag", "spart", "scored"} <= set(layout)
-        assert ("wtl" in layout) == key.timeline
         # the attention's output as o_proj multiplies it: a row's FP8 bytes and a
         # scale a K block of 128, where the merges write them
         assert layout["oxq"][1] * 2 == layout["core"][1] == key.rows * 2048 * 2
@@ -305,7 +304,6 @@ def test_keys_name_their_kernels_apart(whole):
         _keys(W)
         + _keys(W, "final")
         + [
-            W.WholeBuild(rows=8, timeline=True),
             W.WholeBuild(rows=8, stop=False),
             W.WholeBuild(rows=8, grid=256),
             W.WholeBuild(rows=8, fault_site=3, fault_after=2),
@@ -438,11 +436,8 @@ def test_the_entry_launch_places_its_stages_and_regions(whole):
         assert set(need) == {"norm", "proj", "select"}
         assert max(need.values()) * 4 <= STAGE_LDS, need
         assert key.shard.vocab == key.vocab
-    timed = W.EntryBuild(rows=8, timeline=True, **SHARD)
-    assert W.scratch_layout(timed)["wtl"][1] == timed.grid * 8 * (1 + len(W.ENTRY_TL))
     # a kernel a key: the shard is in the name, and no layer launch has it
     keys = _entry_keys(W) + [
-        timed,
         W.EntryBuild(rows=8, stop=False, **SHARD),
         W.EntryBuild(rows=8, grid=256, **SHARD),
         W.EntryBuild(rows=8, fault_site=2, fault_after=1, **SHARD),
