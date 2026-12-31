@@ -52,8 +52,8 @@ logger = logging.getLogger(__name__)
 
 TP = 4
 BLOCKS = 256
-# The model picks its ISA directory once, here: the gfx950 launch is the package's
-# flat files (``ffn.py``), gfx942's is ``gfx942/``, which imports none of them
+# The model picks its ISA directory once, here: the gfx950 launch is ``gfx950/``,
+# gfx942's is ``gfx942/``, and neither imports the other
 if GFX942:
     from sgl_amd_mono.minimax_m31.gfx942 import admission as _gfx942
 
@@ -70,7 +70,7 @@ if GFX942:
         path="sgl_amd_mono.minimax_m31.gfx942.draft:SPEC",
     )
 else:
-    from sgl_amd_mono.minimax_m31 import ffn
+    from sgl_amd_mono.minimax_m31.gfx950 import ffn
 
     WIDTHS = tuple(range(1, ffn.MAX_TOKENS + 1))
 
@@ -292,7 +292,7 @@ def _o_proj_input(o_proj):
 def _shared_mxfp8(copies: dict, i: int):
     """Layer i's shared expert in the launch's MXFP8 layout (``a16w8.layout``), from the
     checkpoint values the load hook kept: (w13, s13, w2, s2), gate / up separated."""
-    from sgl_amd_mono.minimax_m31 import a16w8
+    from sgl_amd_mono.minimax_m31.gfx950 import a16w8
 
     def take(proj):
         return (
@@ -419,7 +419,7 @@ def build(model: Any, hf_config: Any, ctx: BuildContext):
     from sglang.srt.distributed import get_tp_group
 
     from sgl_amd_mono.common.peer import PeerBuffer
-    from sgl_amd_mono.minimax_m31.runner import FfnRunner
+    from sgl_amd_mono.minimax_m31.gfx950.runner import FfnRunner
 
     group = get_tp_group()
     rank, device = (
