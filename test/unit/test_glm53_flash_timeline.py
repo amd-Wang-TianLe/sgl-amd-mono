@@ -4,7 +4,8 @@ marks are the layout's (``layout.TL_MARKS``), and the reader of a timeline build
 rows (``test/kernels/glm53_flash/timeline_gfx942.py``) reduces rows of known ticks to
 the numbers they stand for: which CTAs took a mark (one left over from an older
 launch is not taken), when the first, median and last CTA did, each stage's share of
-the launch's length, and a CTA's own time since its previous mark."""
+the launch's length, and a CTA's own time since its previous mark; a row no launch
+stored (zeros), or one without its ``entry``, did not take the launch's last mark."""
 
 import importlib.util
 import re
@@ -102,6 +103,24 @@ def test_reduce_reads_known_rows(tlx):
     late = ticks.clone()
     late[1, 2, marks.index("epoch")] = late[1, 2, marks.index("end")] + 1
     assert not tlx.ordered(late, marks)
+
+
+def test_a_row_no_launch_stored_did_not_take_the_last_mark(tlx):
+    """``took_end`` (what ``--timeline`` passes on): a launch stores a CTA's row as
+    it ends, so one that did not get there leaves zeros, and zeros are no marks."""
+    marks = _marks()
+    ticks = torch.stack([_launch(marks, t0=1_000_000 + 7_000 * n) for n in range(3)])
+    assert tlx.took_end(ticks, marks)
+    # a region no launch stored
+    assert not tlx.took_end(torch.zeros_like(ticks), marks)
+    # one CTA of one launch without its entry, its later marks there
+    no_entry = ticks.clone()
+    no_entry[1, 2, marks.index("entry")] = 0
+    assert not tlx.took_end(no_entry, marks)
+    # one CTA of one launch that did not come to the end
+    no_end = ticks.clone()
+    no_end[2, 5, marks.index("end")] = 0
+    assert not tlx.took_end(no_end, marks)
 
 
 def test_the_saved_form_reduces_to_the_same_table(tlx):
