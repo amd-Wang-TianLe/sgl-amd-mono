@@ -99,7 +99,6 @@ last launch's hidden states, and a captured step the launch's buffer
 from __future__ import annotations
 
 import logging
-import os
 import time
 from contextlib import ExitStack, contextmanager
 from typing import Callable, NamedTuple
@@ -107,6 +106,7 @@ from typing import Callable, NamedTuple
 import torch
 
 from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
+from sgl_amd_mono.common.hooks import check_enabled
 
 from . import weights
 from .admission import EXPERTS, LAYERS, SPARSE_BLOCK, SPARSE_TOPK, TP, VERIFY_ROWS
@@ -2503,7 +2503,7 @@ WHOLE_ENDS_LAUNCH = Launchable(
 
 def _check_mode() -> bool:
     """Whether this process runs the shared test hook SGLANG_AMD_MONO_CHECK."""
-    return os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+    return check_enabled()
 
 
 def launchables(check: bool | None = None) -> dict:
@@ -2906,7 +2906,7 @@ class Built:
         # what the launches in use declare against check mode's reference
         # (``Launchable``)
         self.bounds: dict = {}
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
         # check mode, in a held step: the layers whose routed experts the step took
         # off SGLang's standard path, each with what puts them back on it
         # (``_experts_on_triton_kernels``); empty outside one

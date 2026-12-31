@@ -26,12 +26,13 @@ What SGLang holds on gfx942 for the Quark MXFP4 export at TP4 (a rank's shard):
 from __future__ import annotations
 
 import logging
-import os
 from types import SimpleNamespace
 from typing import Union
 
 import msgspec
 import torch
+
+from sgl_amd_mono.common.hooks import check_enabled
 
 from .admission import (
     DENSE_LAYERS,
@@ -534,7 +535,7 @@ def model_reasons(lm, hf_config, copies: dict) -> list[str]:
     """gfx942's ``model_disable_reasons``: where the loaded weights are not what the
     launches read. Check mode (``SGLANG_AMD_MONO_CHECK=1``) logs rank 0's view, or
     what SGLang holds where the view is refused."""
-    check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+    check = check_enabled()
     if check:
         from sglang.srt.distributed import get_tp_group
 

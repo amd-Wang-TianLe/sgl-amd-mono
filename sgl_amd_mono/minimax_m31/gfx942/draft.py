@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 
 import torch
 from sglang.kernels.plugin_kernels.amd.spec import (
@@ -62,6 +61,8 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     NumericsKind,
     Requirements,
 )
+
+from sgl_amd_mono.common.hooks import check_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -457,7 +458,7 @@ class _Draft:
         self._slots = self._max_pos = 0
         self._pools = None  # (K, V) of each layer, as the tables hold them
         # SGLANG_AMD_MONO_CHECK: eager steps against SGLang's own forward
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
         self._checked: dict = {}
         self._tokens = self.check  # the check also compares the base candidates
         # the KV write: None until its first eager call, then whether every rank's

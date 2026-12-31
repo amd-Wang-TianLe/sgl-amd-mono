@@ -82,7 +82,6 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
-from sgl_amd_mono.common.stamps import TL_POINTS, stamp, timeline_row
 from sgl_amd_mono.common.sync import Space
 
 from ..fp8 import (
@@ -671,21 +670,17 @@ def stage_norm(
 
 
 @flyc.jit
-def stage_proj(c, task, a, xq, xs, xqf, fused, pflag, mark=None):
+def stage_proj(c, task, a, xq, xs, xqf, fused, pflag):
     """Columns ``16 task ..`` of the fused projection of every row (``fp8.gemm_cols``
     on the rows the norm quantized: XQ, XS, once every row's XQF is there) -> FUSED,
     then PFLAG[task]. ``a``: the addresses ``w`` and ``ws`` of the projection's weight
     and block scales. ``fused``: bf16 ``[S, FUSED]`` in the scratch; ``pflag``:
-    ``PROJ_TASKS`` pairs. ``c["pool"]``: ``QKV.lds_words`` f32 of LDS. ``mark``: the
-    point of ``common.stamps`` to mark once the rows are there (the front launch's
-    timeline build; a launch with a timeline of its own leaves it None)."""
+    ``PROJ_TASKS`` pairs. ``c["pool"]``: ``QKV.lds_words`` f32 of LDS."""
     tid = stage_tid(c)
     rows_read(c, xq, QKV)
     # the weights do not wait for the rows
     pre = [gemm_weights(tid, QKV, a["w"], a["ws"], [task])]
     wait_rows(c, xqf)
-    if const_expr(mark is not None):
-        stamp(c, mark)
     gemm_cols(
         tid,
         QKV,
@@ -796,10 +791,6 @@ class FrontBuild(msgspec.Struct, frozen=True):
     rows: int
     add: bool = True
     blocks: int = BLOCKS
-    # debug: thread 0 of every workgroup marks (``common.stamps``) 0 its start, 1 its
-    # rows normed, 2 its projection task has the rows, 3 that task done, 4 its q / k
-    # tasks done
-    timeline: bool = False
     # False: a failed wait leaves its error words and the launch runs on (tests)
     stop: bool = True
     # SGLANG_AMD_MONO_FAULT_INJECT (``guard.fault_injection``): the wait that stalls
@@ -824,8 +815,6 @@ FRONT_ARGS = (
 
 def front_name(key: FrontBuild) -> str:
     name = f"minimax_m31_gfx942_front_s{key.rows}_a{int(key.add)}_g{key.blocks}"
-    if key.timeline:
-        name += "_tl"
     if not key.stop:
         name += "_nostop"
     if key.fault_site:
@@ -876,8 +865,6 @@ def front_scratch(key: FrontBuild) -> dict[str, tuple[int, int]]:
         ("xq", key.rows * HIDDEN),
         ("xs", key.rows * (HIDDEN // BLOCK) * 4),
     ]
-    if key.timeline:
-        data += [("tl", key.blocks * TL_POINTS * 8)]
     return scratch_layout(_front_flags(key), data)
 
 
@@ -887,7 +874,6 @@ def front_scratch_bytes(key: FrontBuild) -> int:
 
 @flyc.jit
 def _run_front(c, bid, key, a, sc):
-    stamp(c, 0)
     for p in range_constexpr(key.parts):
         lead = p * key.rows % key.blocks  # the workgroup of part p of row 0
         for r in range(
@@ -908,15 +894,10 @@ def _run_front(c, bid, key, a, sc):
                 by_step=QKV.by_step,
                 part=(p, key.parts) if key.parts > 1 else None,
             )
-    stamp(c, 1)
     for task in range(bid, PROJ_TASKS, key.blocks):
-        stage_proj(
-            c, task, a, sc["xq"], sc["xs"], sc["xqf"], sc["fused"], sc["pflag"], 2
-        )
-    stamp(c, 3)
+        stage_proj(c, task, a, sc["xq"], sc["xs"], sc["xqf"], sc["fused"], sc["pflag"])
     for task in range(bid, qk_tasks(key.rows), key.blocks):
         stage_qk(c, task, a, sc["fused"], sc["pflag"])
-    stamp(c, 4)
 
 
 def build_front(key: FrontBuild):
@@ -985,8 +966,6 @@ def build_front(key: FrontBuild):
                 "mb": Mailbox(tag),
                 "pool": lds.pool.ptr,
             }
-            if const_expr(key.timeline):
-                c["tl"] = timeline_row(scratch, layout["tl"][0], fx.block_idx.x)
             vals = (
                 x,
                 res,
