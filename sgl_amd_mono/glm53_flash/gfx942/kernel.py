@@ -181,7 +181,7 @@ from sgl_amd_mono.common.ops import (
 )
 from sgl_amd_mono.common.ops import xred as _xred
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
-from sgl_amd_mono.common.stamps import TL_POINTS, stamp
+from sgl_amd_mono.common.stamps import TL_POINTS, stamp, stamp_begin, stamp_flush
 
 from .config import (
     ACT_BLOCK,
@@ -479,8 +479,9 @@ class FlashBuild(msgspec.Struct, frozen=True):
     # a test-only build: the layer check's ``--timeline`` and the compile test ask
     # for it, no environment variable reads it and a server never builds it. Thread 0
     # of each CTA stores the 100 MHz clock at its stage marks (``layout.TL_MARKS``)
-    # into the scratch region ``timeline``, int64 [launches a step, CTAs,
-    # ``stamps.TL_POINTS``]
+    # in a row of the CTA's LDS; at the launch's end the row goes to the scratch
+    # region ``timeline``, int64 [launches a step, CTAs, ``stamps.TL_POINTS``]. A
+    # launch that a failed wait stops does not reach its end: its marks are lost
     timeline: bool = False
     # a verify step's KDA state update: the CTAs a (request, head)'s 128 state rows
     # are shared out over (1, 2 or 4; ``run_kda_verify``). A state row runs the same
@@ -656,8 +657,12 @@ def build_flash_kernel(key: FlashBuild):
     # and its mix sums, a row's FP8 FFN input (ug), the seam
     # tile (x_attn + R', R after the layer's own attention, the tile's mix weights),
     # a (row, slot)'s FP8 mid (down); with KDA a group of rows' bf16 attention input
-    # (inproj) and o (oproj); a group of rows' dense mid; the tail's normed rows
-    PLAN = lds_plan(S, W, expert_inter, kda, dsa, dense, head, GROUPED, VL, *EP_ARGS)
+    # (inproj) and o (oproj); a group of rows' dense mid; the tail's normed rows. A
+    # timeline build's row of marks is an array of its own past it, in the same budget
+    TL_ROW = TL_POINTS if TIMELINE else 0
+    PLAN = lds_plan(
+        S, W, expert_inter, kda, dsa, dense, head, GROUPED, VL, *EP_ARGS, marks=TL_ROW
+    )
     LDS_REPORT[name] = PLAN
     X_WORDS = PLAN["X_WORDS"]
     LDS_KEYS = PLAN["LDS_KEYS"]
@@ -718,6 +723,11 @@ def build_flash_kernel(key: FlashBuild):
     @fx.struct
     class Smem:
         work: fx.Array[fx.Float32, WORK_WORDS, 16]
+
+    # a timeline build's row of stage marks (only such a build allocates it)
+    @fx.struct
+    class Tmem:
+        marks: fx.Array[fx.Int64, TL_POINTS, 16]
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def flash_ffn_kernel(
@@ -781,6 +791,8 @@ def build_flash_kernel(key: FlashBuild):
         wave = tid // 64
         allocator = fx.SharedAllocator()
         lds = allocator.allocate(Smem).peek()
+        # a timeline build: this CTA's row of marks, in LDS until the launch ends
+        tls = allocator.allocate(Tmem).peek().marks.ptr if TIMELINE else None
         xs = lds.work.ptr
         misc = xs + MISC_OFF
         keys = fx.recast_iter(fx.Int32, xs + KEYS_OFF)
@@ -791,15 +803,22 @@ def build_flash_kernel(key: FlashBuild):
 
         def mark(point):
             """A timeline build: thread 0 stores the clock at mark ``point``
-            (``layout.TL_MARKS``) of this CTA's row of this launch. The row's address
-            is rebuilt from the kernarg segment at every mark: no register holds it
-            between the stages."""
+            (``layout.TL_MARKS``) in this CTA's row in LDS (``stamps.stamp``): a mark
+            is no global store, and no register holds an address between the stages.
+            The last mark is a launch's end: behind it the row goes to this CTA's row
+            of this launch in scratch, a word a thread (``stamps.stamp_flush``), its
+            address rebuilt from the kernarg segment. A launch that a failed wait
+            stops does not come to its last mark and leaves its row as it was."""
             if const_expr(TIMELINE):
-                a = ka("scratch", "layer")
-                row = fx.Int64(a.layer) * fx.Int64(G) + fx.Int64(bid)
-                at = fx.Int64(SC["timeline"]) + row * fx.Int64(TL_POINTS * 8)
-                stamp({"tl": a.scratch + at, "tid": tid}, TL_MARKS.index(point))
+                stamp(True, tls, tid, TL_MARKS.index(point))
+                if const_expr(point == TL_MARKS[-1]):
+                    a = ka("scratch", "layer")
+                    row0 = fx.Int64(a.layer) * fx.Int64(G * TL_POINTS * 8)
+                    at = a.scratch + fx.Int64(SC["timeline"]) + row0
+                    stamp_flush(True, tls, at, tid, bid, TL_POINTS)
 
+        if const_expr(TIMELINE):
+            stamp_begin(True, tls, tid, TL_POINTS, mark0=False)
         mark("entry")
 
         # this launch's epoch: every mailbox tag must equal it. ``step`` is the
