@@ -43,7 +43,6 @@ launches (``gfx942/forward.py``).
 from __future__ import annotations
 
 import importlib.util
-import os
 
 import msgspec
 import torch
@@ -67,6 +66,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53_flash import wide, wide_spec
 from sgl_amd_mono.glm53_flash.config import checkpoint_reasons
@@ -260,10 +260,17 @@ SGLANG_READS = {
 # state after each draft token (``inter_rec``, ``inter_conv``), which is held to the
 # bounds of the dense launches' state on the KDA heads of every rank (the largest of
 # the ranks' distances is judged). The committed state it leaves as it found it,
-# to the bit (``committed``), and on its own FFN input rows a launch routes every
-# row to the experts SGLang's gate and top-k pick (``route_same_input_missed``: the
-# most of those 8 a row leaves out, on the rank that leaves out most: with expert
-# parallel every rank routes for itself). gfx950's check reports none of these four.
+# to the bit (``committed``). On its own FFN input rows a launch routes by the rule
+# of SGLang's gate and top-k on logits it sums itself: its router logit is its own
+# f32 sum rounded to bf16 and SGLang's is its GEMM's, so the two logits of an
+# expert may be adjacent bf16 values, and a row may so take one expert outside the
+# 8 SGLang's gate and top-k pick for it for one of them, where one such step
+# carries a key across the row's boundary (most often the 9th expert for the 8th).
+# What a row leaves out of those 8 that one bf16 step of one logit does not
+# explain is held to none (``route_same_input_unexplained``: the most a row leaves
+# out so, on the rank that leaves out most: with expert parallel every rank routes
+# for itself); the most a row leaves out at all is reported and has no bound
+# (``route_same_input_missed``). gfx950's check reports none of these.
 #
 # What an expert reads as FP8 the gfx942 launches quantize as SGLang does there: the
 # layer input and a routed expert's intermediate by AITER's per_1x128 (one f32 scale
@@ -287,8 +294,9 @@ NUMERICS = Numerics(
         # a verify launch leaves the committed state as it found it, to the bit
         "kda.committed.max_abs": 0.0,
         # on its own FFN input rows a launch leaves out none of the 8 experts SGLang's
-        # router picks for a row
-        "kda.route_same_input_missed.max_abs": 0.0,
+        # router picks for a row, but one for one outside them where one bf16 step
+        # of one logit carries a key across the row's boundary
+        "kda.route_same_input_unexplained.max_abs": 0.0,
         "dsa.streams.cosine": 0.95,
         "dsa.kv.cosine": 0.995,
         # the completed index pools' keys, dequantized (FP8 value x pool scale)
@@ -554,9 +562,7 @@ class _Built:
         # the launch checks run SGLang's layer next to each launch: on decode steps,
         # and on verify steps where the ISA's launches serve those only
         # (``admission.CHECK_VERIFY``)
-        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and (
-            verify == 1 or admission.CHECK_VERIFY
-        )
+        self.check_layers = check_enabled() and (verify == 1 or admission.CHECK_VERIFY)
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
         n = max(WIDTHS)

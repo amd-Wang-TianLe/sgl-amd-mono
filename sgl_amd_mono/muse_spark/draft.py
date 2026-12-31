@@ -52,10 +52,15 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.arch import GFX1250
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.muse_spark import spec as target
 from sgl_amd_mono.muse_spark.config import DRAFT_TOKENS, TP
-from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
+
+if GFX1250:
+    from sgl_amd_mono.muse_spark.gfx1250.config import WIDTHS
+else:
+    from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
 
 _PKG = "sgl_amd_mono.muse_spark." + ("gfx1250" if GFX1250 else "gfx950")
 
@@ -674,7 +679,7 @@ class _Draft:
 
     def __init__(self, model, original, runner=None):
         self.model, self.original, self.runner = model, original, runner
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(
         self,

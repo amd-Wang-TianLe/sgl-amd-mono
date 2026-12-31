@@ -25,7 +25,6 @@ the gfx950 launch is imported there.
 from __future__ import annotations
 
 import logging
-import os
 import re
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -57,6 +56,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono import BACKEND
 from sgl_amd_mono.common.arch import GFX942
+from sgl_amd_mono.common.hooks import check_enabled
 
 if TYPE_CHECKING:
     from sgl_amd_mono.common.sglang_types import ServerArgsView
@@ -327,7 +327,7 @@ class _Built:
         self.lm, self.model = lm, lm.model
         self.runner, self.peer, self.weights = runner, peer, weights
         self.first, self.sparse = sparse[0], sparse
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(self, plan, input_ids, positions, forward_batch, *args, **kwargs):
         lm = self.lm
