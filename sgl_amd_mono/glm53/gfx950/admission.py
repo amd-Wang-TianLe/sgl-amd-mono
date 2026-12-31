@@ -34,8 +34,8 @@ OWN_KEYS_FROM_SCORES = False
 # Check mode holds the launch's dense MLP output to SGLang's MLP's own, which no
 # residual add has rounded (``dense.excess``, ``check.dense_excess``)
 STOCK_OFF_THE_STREAM = False
-# Every rank scores every row of a launch that runs its indexer; gfx942 deals the
-# rows to the ranks (``check.split_scores``)
+# Every rank scores every row of a launch that runs its indexer
+# (``check.split_scores``)
 INDEX_SCORES_BY_RANK = False
 
 
