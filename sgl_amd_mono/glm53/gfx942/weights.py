@@ -410,7 +410,7 @@ def _uk_uv(attn, heads: int, idx: int, copies: dict):
 
 def _indexer(attn, idx: int, copies: dict):
     """An indexer layer's pointer table (wk, its scales, weights_proj packed, wq_b,
-    its scales, k LayerNorm weight and bias in f32, no timeline) and what it
+    its scales, k LayerNorm weight and bias in f32, then a zero) and what it
     points at."""
     ind = attn.indexer
     w_k, s_k, sh_k = _linear("indexer.wk", ind.wk, INDEX_DIM, HIDDEN, idx, copies)

@@ -632,7 +632,7 @@ def test_an_indexer_layers_pointer_table_and_what_it_points_at():
     # weights_proj packed for the bf16 MFMA tiles
     assert w_w.dtype == torch.int16
     assert torch.equal(w_w, _packed_bf16(ind.weights_proj.weight))
-    # the table: the seven addresses in that order, then 0 (no timeline)
+    # the table: the seven addresses in that order, then 0
     assert table.dtype == torch.int64
     assert table.tolist() == [t.data_ptr() for t in keep] + [0]
     kinds = sorted({k[0] for k in copies})
