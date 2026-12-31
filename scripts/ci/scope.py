@@ -374,8 +374,8 @@ def main():
         models = models_for(
             files, Path(args.pr_dir), run_speed=run_speed, run_all=args.all_models
         )
-    # every run tests `common` first, as a job of its own
-    models.setdefault("common", ("every PR runs it before its models", False, False))
+    # every run tests `common` alongside its models
+    models.setdefault("common", ("every PR runs it", False, False))
     models = {
         k: {"why": why, "checks": checks_for(k, "pr", speed, accuracy)}
         for k, (why, speed, accuracy) in models.items()
@@ -395,7 +395,7 @@ def main():
     print(json.dumps(scope, indent=2))
     if out := os.environ.get("GITHUB_OUTPUT"):
         with open(out, "a") as f:
-            # the model jobs; `common` is a job of its own, before them
+            # the model jobs; `common` is a job of its own, in parallel with them
             matrix = [
                 {"model": k, "checks": ",".join(v["checks"])}
                 for k, v in sorted(models.items())
