@@ -643,3 +643,249 @@ def test_glm53_pr_runs_single_job_while_mxfp4_variants_stay_weekly(tmp_path):
         assert variant in weekly_models
         for repo in scope.MODELS[variant]["paths"].values():
             assert repo in all_paths
+
+
+def test_job_gpus_matches_model_tp_and_explicit_overrides():
+    expected = {
+        "common": 4,
+        "all": 8,
+        "unknown_model": 8,
+        "qwen38_flash_next": 1,
+        "glm53_mxfp4_tp2": 2,
+        "deepseek_v41": 4,
+        "glm53_flash": 8,
+        "qwen35_a17b_fp8": 8,
+    }
+    for key, gpus in expected.items():
+        assert models.job_gpus(key) == gpus, key
+
+    for key, entry in models.MODELS.items():
+        gpus = models.job_gpus(key)
+        assert gpus == entry.get("job_gpus", entry["tp"]), key
+        assert 1 <= entry["tp"] <= gpus <= 8, key
+
+    for key in ("common", "glm53_flash"):
+        out = subprocess.check_output(
+            [sys.executable, str(ROOT / "scripts/ci/models.py"), "gpus", key],
+            text=True,
+        ).strip()
+        assert int(out) == models.job_gpus(key)
+
+
+def _write_exec(path: Path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(0o755)
+
+
+def test_slurm_launch_schedules_per_gpu_and_hands_off_stage2(tmp_path):
+    """Exercise slurm_launch.sh end-to-end with stub sbatch/scontrol/sleep."""
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    records = tmp_path / "sbatch_calls.jsonl"
+    _write_exec(stub_bin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    _write_exec(stub_bin / "scontrol", "#!/usr/bin/env bash\nexit 0\n")
+    _write_exec(
+        stub_bin / "sbatch",
+        f"""#!{sys.executable}
+import json, os, sys, tarfile
+from pathlib import Path
+
+args = sys.argv[1:]
+log_path = Path(args[args.index("--output") + 1])
+rec = {{
+    "args": args,
+    "CI_GPUS": os.environ["CI_GPUS"],
+    "CI_SPEED": os.environ["CI_SPEED"],
+    "CI_SPEED_AFTER": os.environ.get("CI_SPEED_AFTER", ""),
+    "CI_RUN_DIR": os.environ["CI_RUN_DIR"],
+}}
+with open({str(records)!r}, "a") as f:
+    f.write(json.dumps(rec) + "\\n")
+
+stage = rec["CI_SPEED"]
+log_path.write_text(f"[stub-job] stage={{stage}} gpus={{rec['CI_GPUS']}}\\n")
+stage_out = Path(rec["CI_RUN_DIR"]) / "stage_out"
+stage_out.mkdir(exist_ok=True)
+(stage_out / "result.json").write_text(json.dumps({{"stage": stage}}))
+with tarfile.open(Path(rec["CI_RUN_DIR"]) / "out.tgz", "w:gz") as tf:
+    tf.add(stage_out / "result.json", arcname="result.json")
+
+rc = int(os.environ.get("STUB_RC_LATER", "0")) if stage == "later" else 0
+Path(os.environ["CI_EXIT_FILE"]).write_text(f"{{rc}}\\n")
+print("1001" if stage != "only" else "1002")
+""",
+    )
+
+    def _run(case: str, model: str, checks: str, extra_env: dict[str, str]):
+        records.unlink(missing_ok=True)
+        results = tmp_path / f"results_{case}"
+        shared = tmp_path / f"shared_{case}"
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "SLURM_PARTITION": "mi35x",
+            "SLURM_ACCOUNT": "acct",
+            "SLURM_QOS": "qos",
+            "CI_NODE_SCRATCH": "/scratch",
+            "CI_IMAGE": "rocm/sgl-dev:test",
+            "CI_PR_SHA": "aaa",
+            "CI_BASE_SHA": "bbb",
+            "CI_SHARED_DIR": str(shared),
+            "CI_RESULTS": str(results),
+            "GITHUB_RUN_ID": "42",
+            "GITHUB_RUN_ATTEMPT": "1",
+            **extra_env,
+        }
+        env.pop("CI_SPEED_AFTER", None)
+        if "CI_NODE" not in extra_env:
+            env.pop("CI_NODE", None)
+        subprocess.check_call(
+            ["bash", str(ROOT / "scripts/ci/slurm_launch.sh"), model, checks],
+            env=env,
+        )
+        calls = [json.loads(line) for line in records.read_text().splitlines()]
+        return calls, results
+
+    # 8-GPU model -> exclusive whole node on any of the 4 CI nodes.
+    calls, _ = _run("ergo_8gpu", "ergo", "kernel-tests", {})
+    assert len(calls) == 1
+    assert "--exclusive" in calls[0]["args"]
+    assert "--gres=gpu:8" in calls[0]["args"]
+    assert "crsuse2-m2m-v3-010" not in " ".join(calls[0]["args"])
+    assert (calls[0]["CI_GPUS"], calls[0]["CI_SPEED"]) == ("8", "with")
+
+    # <8-GPU model without server-speed (exit 0) -> 1 shared job excluding WHOLE_NODE_ONLY.
+    calls, _ = _run(
+        "dsv41_stage1_only", "deepseek_v41", "kernel-tests", {"STUB_RC_LATER": "0"}
+    )
+    assert len(calls) == 1
+    assert "--exclusive" not in calls[0]["args"]
+    assert "--gres=gpu:4" in calls[0]["args"]
+    excl = next(a for a in calls[0]["args"] if a.startswith("--exclude="))
+    assert "crsuse2-m2m-v3-010" in excl and "crsuse2-m2m-v3-060" in excl
+    assert (calls[0]["CI_GPUS"], calls[0]["CI_SPEED"]) == ("4", "later")
+
+    # <8-GPU model pinned to a WHOLE_NODE_ONLY node via CI_NODE -> not excluded.
+    calls, _ = _run(
+        "dsv41_pinned_node",
+        "deepseek_v41",
+        "kernel-tests",
+        {"CI_NODE": "crsuse2-m2m-v3-010", "STUB_RC_LATER": "0"},
+    )
+    assert len(calls) == 1
+    excl = next(a for a in calls[0]["args"] if a.startswith("--exclude="))
+    assert "crsuse2-m2m-v3-010" not in excl
+    assert "-w" in calls[0]["args"] and "crsuse2-m2m-v3-010" in calls[0]["args"]
+
+    # <8-GPU model deferring server-speed (exit 75) -> Stage 2 exclusive 8-GPU handoff.
+    calls, results = _run(
+        "dsv41_two_stage",
+        "deepseek_v41",
+        "kernel-tests,server-speed",
+        {"STUB_RC_LATER": "75"},
+    )
+    assert len(calls) == 2
+    s1, s2 = calls
+    assert (s1["CI_GPUS"], s1["CI_SPEED"], s1["CI_SPEED_AFTER"]) == ("4", "later", "")
+    assert (s2["CI_GPUS"], s2["CI_SPEED"]) == ("8", "only")
+    assert s2["CI_SPEED_AFTER"] == f"{s1['CI_RUN_DIR']}/out.tgz"
+    assert s2["CI_RUN_DIR"].endswith("-speed") and s2["CI_RUN_DIR"] != s1["CI_RUN_DIR"]
+    assert "--exclusive" in s2["args"] and "--gres=gpu:8" in s2["args"]
+
+    def _job_name(c):
+        return c["args"][c["args"].index("-J") + 1]
+
+    assert _job_name(s1) == _job_name(s2)
+    assert (results / "job.log").read_text().splitlines() == [
+        "[stub-job] stage=later gpus=4",
+        "[stub-job] stage=only gpus=8",
+    ]
+    assert json.loads((results / "result.json").read_text()) == {"stage": "only"}
+
+
+def test_slurm_job_isolation_bounded_cleanup_and_workflow_timeouts(tmp_path):
+    for rel in (
+        "scripts/ci/slurm_job.sh",
+        "scripts/ci/slurm_launch.sh",
+        "scripts/ci/runner.sh",
+    ):
+        subprocess.check_call(["bash", "-n", str(ROOT / rel)])
+
+    job_sh = (ROOT / "scripts/ci/slurm_job.sh").read_text()
+    main_run = job_sh.split('docker run -d --name "$NAME"', 1)[1].split(
+        "sleep infinity", 1
+    )[0]
+    assert '--network "$NAME"' in main_run
+    assert "--network host" not in main_run
+    assert "--ipc host" not in main_run
+    assert "--ulimit core=0" in main_run
+    assert "HSA_DISABLE_COREDUMP_ON_EXCEPTION=1" in main_run
+    assert "SGLANG_CUDA_COREDUMP_BEFORE_CRASH=0" in main_run
+    assert "/hf-models/.tmp" in job_sh
+    assert 'rm -rf "$WS/ready"' in job_sh
+
+    # Extract and run remove_ended() with stub docker/sacct/timeout to prove it
+    # skips live peers, bounds removals with `timeout 20`, and survives a hang (124).
+    fn_match = re.search(r"remove_ended\(\)\s*\{.*?\n\}", job_sh, re.DOTALL)
+    assert fn_match is not None
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    actions = tmp_path / "actions.log"
+    _write_exec(
+        stub_bin / "docker",
+        f"""#!/usr/bin/env bash
+case "$1 $2" in
+  "ps -a")
+    printf 'container sgl-amd-mono-ci-100\\ncontainer sgl-amd-mono-ci-200\\ncontainer sgl-amd-mono-ci-300\\n' ;;
+  "network ls")
+    printf 'network sgl-amd-mono-ci-100\\nnetwork sgl-amd-mono-ci-200\\n' ;;
+  *) echo "UNBOUNDED_DOCKER:$*" >> {str(actions)!r}; exit 1 ;;
+esac
+""",
+    )
+    _write_exec(
+        stub_bin / "sacct",
+        """#!/usr/bin/env bash
+case "$3" in
+  100) echo "   FAILED" ;;
+  200) echo "   RUNNING" ;;
+  *)   echo "   PENDING" ;;
+esac
+""",
+    )
+    _write_exec(
+        stub_bin / "timeout",
+        f"""#!/usr/bin/env bash
+echo "TIMEOUT:$*" >> {str(actions)!r}
+[[ "$*" == *"100"* ]] && exit 124
+exit 0
+""",
+    )
+    env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+    subprocess.check_call(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f"CI_GPUS=4; JOB_ID=300\n{fn_match.group(0)}\nremove_ended\n",
+        ],
+        env=env,
+    )
+    logged = actions.read_text().splitlines()
+    assert not any(line.startswith("UNBOUNDED_DOCKER:") for line in logged)
+    assert "TIMEOUT:20 docker rm -f sgl-amd-mono-ci-100" in logged
+    assert "TIMEOUT:20 docker network rm sgl-amd-mono-ci-100" in logged
+    assert "TIMEOUT:20 docker rm -f sgl-amd-mono-ci-300" in logged
+    assert not any("200" in line for line in logged)
+
+    # Workflow timeout-minutes cover queue wait + 2-stage jobs while TIME_LIMIT caps GPU hold.
+    pr_wf = yaml.safe_load((ROOT / ".github/workflows/pr-test-amd.yml").read_text())
+    nightly_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/nightly-amd.yml").read_text()
+    )
+    assert pr_wf["jobs"]["common"]["timeout-minutes"] >= 480
+    assert pr_wf["jobs"]["common"]["env"]["TIME_LIMIT"] == "02:00:00"
+    assert pr_wf["jobs"]["test"]["timeout-minutes"] >= 1200
+    assert nightly_wf["jobs"]["test"]["timeout-minutes"] >= 2880
+    assert nightly_wf["jobs"]["test"]["env"]["TIME_LIMIT"] == "23:30:00"
