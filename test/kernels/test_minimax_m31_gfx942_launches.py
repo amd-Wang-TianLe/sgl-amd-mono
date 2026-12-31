@@ -13,11 +13,12 @@ norm, and the step's entry.
 Every output and every cache row a launch writes is SGLang's bytes at every width;
 a request's rows do not depend on the step's other requests; a CUDA graph a width
 replays over four steps, each held to SGLang's own ops run eagerly; the one launch
-gives what the launches it replaces give. A launch's result shown to the check with
-one thing wrong on purpose (zeros for the shared expert or a dense layer's MLP,
-embeddings one bit off) is rejected: the comparisons a launch's defect would fail
-are live. With the checkpoint (``MINIMAX_M31_FLASH_QUARK_MODEL_PATH``, a directory)
-the same on its weights.
+gives what the launches it replaces give. Router scores made to tie, inside a row's
+top 4 and across their end, go to SGLang's experts in SGLang's order: a tie to the
+lower expert. A launch's result shown to the check with one thing wrong on purpose
+(zeros for the shared expert or a dense layer's MLP, embeddings one bit off) is
+rejected: the comparisons a launch's defect would fail are live. With the checkpoint
+(``MINIMAX_M31_FLASH_QUARK_MODEL_PATH``, a directory) the same on its weights.
 
 A wave of a workgroup made to read late where a barrier keeps the next round's stores
 off what the round reads (a build of the MoE layer's launch for tests) changes no
@@ -75,6 +76,8 @@ LAGGED = ("--widths", "32", "--contexts", "edge", "--checks", "compare")
 # a point where a barrier guards a read (``gfx942/sync.LAG_POINTS``) -> the record
 # that refuses the launch built without that barrier
 LAG_REFUSED = ((1, "|attn"), (2, "|q"), (3, "|out"), (4, "|routed"))
+# router scores made to tie (``--ties``): the widths' steps and a graph's replays
+TIED = ("--ties", "--checks", "compare,graph")
 
 
 def _gfx942_gpus() -> int:
@@ -212,6 +215,11 @@ class TestMonoMinimaxM31Gfx942LaunchesOneRank(_Launches):
     def test_the_entrys_launch_is_sglangs(self):
         self._every_check("the entry")
 
+    def test_tied_router_scores_go_to_the_lower_expert(self):
+        # every row's router scores tie inside its top 4 and across their end: the
+        # launch's experts, their order and their weights are SGLang's
+        self._launch("a MoE layer", *TIED, "--widths", _widths())
+
     def test_results_shown_wrong_on_purpose_are_rejected(self):
         self._check(
             "--segment", "layer", "--candidate", f"{LAUNCHES}:layer_wrong",
@@ -276,6 +284,9 @@ class TestMonoMinimaxM31Gfx942LaunchesFourRanks(_Launches):
 
     def test_the_entrys_launch_is_sglangs(self):
         self._every_check("the entry")
+
+    def test_tied_router_scores_go_to_the_lower_expert(self):
+        self._launch("a MoE layer", *TIED, "--widths", _widths())
 
     def test_a_moe_layers_result_shown_wrong_on_purpose_is_rejected(self):
         self._launch("a MoE layer", wrong=True)

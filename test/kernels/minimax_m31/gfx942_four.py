@@ -282,6 +282,19 @@ to 14 rows), which a launch whose slots hold a bounded number of an expert's row
 splits or runs another way. Every run prints how many rows SGLang's picks give the
 experts (``FOUR slots``).
 
+``--ties`` (random weights, a MoE half layer) makes router scores tie: experts 20 and
+84 hold one router row and the correction bias 4, experts 10, 12, 67 and 74 another
+row and the bias 2, the same on every rank. A sigmoid is between 0 and 1, so every
+row ranks the pair first, the four behind it and every other expert below them, and
+scores a group's experts alike: SGLang's ranks 1 and 2 tie, and so do 3 to 6, across
+the end of the top 4. SGLang's router gives a tie to the lower expert, so every row's
+experts are 20, 84, 10, 12 in this order (``ties``, a record a step: SGLang's own
+scores on the candidate's normed rows tie as built, and its own router picks these).
+The candidate is held as in any run, its scores, experts and weights by SGLang's
+bytes. (The numbers suit a router that looks at experts e and e + 64 together: each
+group holds such a pair, and the first of the four it comes to, 67, is not one of
+their two lowest.)
+
 ``wide`` inputs put ranks 0 and 2 2**17 above the others with opposite signs (the same
 o_proj on both in random weights, opposite attention outputs; opposite shared outputs),
 so both all-reduces depend on the order of their sum. The run passes when every rank's
@@ -390,13 +403,25 @@ ENTRY_COMPARED = (
 ENTRY_NEGATIVES = ("blocks", "stalekv", "unmasked", "skewemb")
 # the graph check's own (any segment), and the negatives that need no second rank
 GRAPH_NEGATIVES = ("frozen", "carried")
-TP1_NEGATIVES = ("blocks", "stalekv", "pick", "logit", "expert", "frozen", "carried")
+TP1_NEGATIVES = (
+    "blocks",
+    "stalekv",
+    "pick",
+    "logit",
+    "expert",
+    "higher",
+    "frozen",
+    "carried",
+)
 # random weights: a vocabulary whose last shard is short (4032 rows with its padding,
 # 1008 a rank of four, the last rank's last 32 rows zeros)
 SMALL_VOCAB = 4000
 LAST_NEGATIVES = ("coarseattn", "finalnorm")
 GATE_SEEDS = 8  # inputs a width and kind from which the routed experts are judged by their statistics
 POOL_BIAS = 4.0  # --pool: what the pool's experts' correction bias is raised by
+# --ties: (experts that hold one router row and one correction bias, that bias)
+TIES = (((20, 84), 4.0), ((67, 10, 74, 12), 2.0))
+TIES_PICKS = (20, 84, 10, 12)  # SGLang's experts of every row: a tie to the lower
 # Over the steps of a gate run, candidate's error / SGLang's against the exact value: the
 # median, the largest, and the share of steps above the declared slack, at most; and the
 # largest of a single row. Each leaves room over what gate runs of the layer launch
@@ -425,6 +450,7 @@ NEGATIVES = {
     "eatnan": "the routed experts' sum has 0 where SGLang's has a NaN or an Inf",
     "logit": "one score of the router is one f32 step off (--logits bytes)",
     "expert": "row 0's fourth expert is the one whose score ranks fifth, on SGLang's own scores",
+    "higher": "(--ties) row 0's first two experts, whose scores tie, change places: the tie goes to the higher expert",
     "drift": "every 2048th element of the routed experts' sum is one bf16 step off (a gate run's statistics)",
     "nanbits": "NOT a defect: the routed experts' sum holds torch's NaN (7fc0) where SGLang's holds a NaN; a special step passes it",
     "frozen": "(graph) a captured step reads copies of its inputs, not the step's tensors: a replay sees the captured values",
@@ -446,6 +472,7 @@ REJECTED_BY = {
     "eatnan": "|routed@where",
     "logit": "|logits",
     "expert": "|ids@own_logits",
+    "higher": "|ids@own_logits",
     "drift": "STAT",
     "nanbits": "(nothing: the bits of a NaN are not held on a special step)",
     "frozen": "graph|",
@@ -1166,6 +1193,12 @@ def rank_weights(args, rank: int, dev) -> SimpleNamespace:
                 )
                 members = torch.randperm(S.EXPERTS, generator=gp)[: args.pool]
                 bias[members.to(dev)] += POOL_BIAS
+            if args.ties:
+                # the same on every rank: a group's experts hold its first one's
+                # router row and the group's bias
+                for experts, lift in TIES:
+                    gate[list(experts)] = gate[experts[0]].clone()
+                    bias[list(experts)] = lift
             raw = S.random_experts_raw(args.seed + 100 + rank, dev)
         w = SimpleNamespace(
             oproj=oproj,
@@ -1522,6 +1555,8 @@ class Negative:
             raise SystemExit(f"neg:{name} on a dense layer: {allowed}")
         if name == "wrotekv" and ctx.args.segment != "span":
             raise SystemExit("neg:wrotekv is --segment span's")
+        if name == "higher" and not ctx.args.ties:
+            raise SystemExit("neg:higher goes with --ties")
 
     def dense_step(self, i) -> dict:
         """The dense forms of ``coarse`` (the MLP output keeps 4 bits less) and
@@ -1654,6 +1689,13 @@ class Negative:
             assert not (ids[0] == fifth).any(), "neg:expert: the fifth is a pick"
             ids[0, S.TOPK_EXPERTS - 1] = fifth
             o["ids"] = ids
+        elif self.name == "higher":
+            # row 0's first two picks, whose scores tie, the other way round; the
+            # scores and the weights stay SGLang's (the pair's two weights are one
+            # value)
+            ids = o["ids"].clone()
+            ids[0, :2] = o["ids"][0, :2].flip(0)
+            o["ids"] = ids
         elif self.name == "nanbits":
             r = o["routed"]
             o["routed"] = torch.where(
@@ -1745,6 +1787,26 @@ SPECIAL_COMPARED = (
     "res_out|ranks",
     "out|ranks",
 )
+
+
+def tied(led, key: str, w, x, rows: int) -> None:
+    """``--ties``: SGLang's own router on the candidate's normed rows scores each
+    group's experts alike and gives every tie to the lower expert (a record)."""
+    led.expect(f"{key}|ties", rows)
+    scores = S.router_logits(x, w.gate)
+    alike = torch.ones(rows, dtype=torch.bool, device=scores.device)
+    for experts, _ in TIES:
+        group = scores[:, list(experts)].view(torch.int32)
+        alike &= (group == group[:, :1]).all(1)
+    picks = torch.tensor(TIES_PICKS, dtype=torch.int32, device=scores.device)
+    lower = (S.gate(scores, w.bias)[0] == picks).all(1)
+    led.claim(
+        f"{key}|ties",
+        int((alike & lower).sum()) == rows,
+        f"SGLang's router on the candidate's normed rows: {int(alike.sum())} of {rows} rows score each group's experts alike, {int(lower.sum())} pick {list(TIES_PICKS)} in this order",
+        rows,
+        tuple(scores.shape),
+    )
 
 
 def count_experts(led, key: str, w, ref: dict, got: dict, stats) -> None:
@@ -1905,6 +1967,8 @@ def compare(
             "no logits of the candidate to run SGLang's gate on",
         )
     if not special:
+        if args.ties:
+            tied(led, key, w, x, rows)
         count_experts(led, key, w, ref, got, stats)
         if (
             args.logits == "bytes"
@@ -3268,6 +3332,11 @@ def main(argv=None) -> int:
         default=0,
         help="random weights: the router's correction bias favours this many experts, so every row picks its 4 among them (experts with many rows of a step: 4 puts every row on the same 4)",
     )
+    ap.add_argument(
+        "--ties",
+        action="store_true",
+        help="random weights: router scores tie inside every row's top 4 and across their end (experts that hold one router row and one correction bias)",
+    )
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument(
         "--seeds",
@@ -3478,6 +3547,15 @@ def main(argv=None) -> int:
     ):
         raise SystemExit(
             f"--pool: 4 .. {S.EXPERTS} experts, random weights, a MoE half layer (not --segment dense, entry or --dense)"
+        )
+    if args.ties and (
+        args.weights != "random"
+        or args.segment in ("dense", "entry")
+        or args.dense
+        or args.pool
+    ):
+        raise SystemExit(
+            "--ties: random weights, a MoE half layer (not --segment dense, entry or --dense), without --pool"
         )
     if args.segment == "entry":
         if args.inputs != "random":

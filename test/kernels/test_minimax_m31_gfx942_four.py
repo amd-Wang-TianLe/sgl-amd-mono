@@ -144,6 +144,20 @@ class TestMonoMinimaxM31Gfx942FourOneRank(_Four):
             "--widths", "8", rejects="|ids@own_logits",
         )  # fmt: skip
 
+    def test_a_tie_given_to_the_higher_expert_is_rejected(self):
+        # router scores made to tie inside a row's top 4 and across their end:
+        # SGLang's own router gives every tie to the lower expert, and SGLang's
+        # own ops pass. A row's tied pair the other way round fails the record of
+        # SGLang's gate on the candidate's own scores
+        self._check(
+            "the FFN half", "--candidate", "ref", "--ties", "--checks", "compare",
+            "--widths", "8",
+        )  # fmt: skip
+        self._check(
+            "the FFN half", "--candidate", "neg:higher", "--ties",
+            "--checks", "compare", "--widths", "8", rejects="|ids@own_logits",
+        )  # fmt: skip
+
     def test_a_cache_row_the_front_did_not_write_is_rejected(self):
         self._check(
             "a whole layer", "--candidate", "neg:stalekv", "--checks", "graph",
