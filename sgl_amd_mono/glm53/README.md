@@ -27,7 +27,7 @@ On MI300X (gfx942) the launches run at TP8 and up to 8 rows: see [gfx942](#gfx94
 | `gfx950/weights.py` | the tensors a launch reads, from SGLang's loaded modules |
 | `gfx950/layout.py`, `config.py`, `tiles.py`, `packing.py` | shapes, scratch layout, CTA schedule and weight packing |
 | `gfx950/admission.py` | what gfx950 serves and refuses: the widths and TP sizes, the checkpoint and layer reasons. `spec.py` takes them from the ISA's directory |
-| `gfx942/forward.py` | gfx942's build and forward: every layer a launch, or the launch layers between SGLang's own layers |
+| `gfx942/forward.py` | gfx942's build and forward: every layer a launch, layer 0 from the step's tokens or from SGLang's embedding rows |
 | `gfx942/` | the gfx950 files ported to gfx942 (the instructions it lacks come from `common/ops.py`; `isa.py` has what only this kernel does there), and `admission.py`: what gfx942 serves and refuses, under the names of gfx950's |
 
 Tests: `test/unit/test_glm53_*.py` (CPU), `test/kernels/test_glm53_kernels.py` with the scripts in
@@ -135,12 +135,6 @@ Hadamard-transformed, in 64-token pages of 16 x 16 tiles; the launch writes the 
 of up to 1M keys selects its top-k on up to 128 workgroups, 8,192 keys each (gfx950: 64 of 16,384), which is what
 fits the LDS.
 
-Where a launch cannot share that cache or read an indexer layer's tensors in place (`admission.indexer_reasons`: the
-reasons are logged at startup), only the 57 layers that reuse a top-k and the tail are launches, and the other 21
-layers run SGLang's own layer forward: 19 runs of three launches. Before a run, SGLang's layer has left its MoE output
-owed; the forward settles it and packs that layer's top-k into the step's rows (`tables.step_rows`). After a run,
-SGLang's next layer takes the last launch's rows as a written stream.
-
 The NextN draft's steps are not launches on gfx942. Its draft extend and its draft decode steps run SGLang's
 forward, which takes the verify step's hidden states from SGLang's logits processor (the tail's final-norm rows, as
 SGLang's own forward hands them over) and selects the chain's seed itself. `draft.py` builds no NextN launch there
@@ -148,10 +142,11 @@ and leaves the draft's forward as it is, and the startup log says "the MTP draft
 
 `gfx942/admission.py` holds what gfx942 refuses at startup on top of the checks both ISAs share: another checkpoint
 than the FP8 block-128 one, `--dcp-size`, a context length past 1,048,576 (128 slices of 8,192 keys: a larger slice
-does not fit the LDS), and tensors of a layer that reuses a top-k which the kernel cannot read in place. In check
-mode a launch layer is compared with
-SGLang's layer on the same rows (and, for a layer that reuses one, the same top-k); a layer SGLang runs is its own
-reference. The check reads FP8 as the ISA's launches write it (`check._fp8`): FNUZ with a maximum of 224 on gfx942.
+does not fit the LDS), tensors of a layer which the kernel cannot read in place, and an index key cache a launch
+cannot share: one that is not in 64-token pages of 16 x 16 tiles (AITER's preshuffled paged MQA is off), or whose
+keys SGLang's indexer caches another way (`admission.index_cache_reason`). In check mode a layer is compared with
+SGLang's layer on the same rows (and, for a layer that reuses one, the same top-k). The check reads FP8 as the ISA's
+launches write it (`check._fp8`): FNUZ with a maximum of 224 on gfx942.
 
 ### Numerics on gfx942
 

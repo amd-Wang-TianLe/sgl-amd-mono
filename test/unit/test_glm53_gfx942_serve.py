@@ -3,12 +3,10 @@
 the widths a step runs at, the reasons it refuses a setup with and the gfx950 ones it
 does not ask for, what its build launches (every layer and the tail, layer 0 from
 the step's tokens or, where its launch cannot read the embedding, from SGLang's
-embedding rows; or, where the layers that run their own indexer cannot launch, the
-layers that reuse a top-k and the tail, on ``forward.Built``) and with which
-deadline, the rotary table it refuses (one shorter than the served context), the
-caches a launch binds (the FNUZ MLA cache, a layer's index cache), and the NextN
-draft, which keeps SGLang's path there: its build builds nothing and leaves the
-draft's forward as it is.
+embedding rows, on ``forward.Built``) and with which deadline, the rotary table it
+refuses (one shorter than the served context), the caches a launch binds (the FNUZ
+MLA cache, a layer's index cache), and the NextN draft, which keeps SGLang's path
+there: its build builds nothing and leaves the draft's forward as it is.
 
 The package picks its ISA directory once, at import
 (``sgl_amd_mono.glm53.target.ISA``), so each case runs in a process of its own whose
@@ -34,10 +32,8 @@ from sgl_amd_mono.glm53 import draft as mtp
 from sgl_amd_mono.glm53 import spec as glm53
 
 TARGET, DRAFT = "GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"
-# the layers that run their own indexer (SGLang runs them where a launch cannot): the
-# dense layers, then every fourth layer from 6
-SGLANG = [0, 1, 2] + list(range(6, 78, 4))
-LAUNCHED = [i for i in range(78) if i not in SGLANG]
+# the layers that run their own indexer: the dense layers, then every fourth from 6
+INDEXER = [0, 1, 2] + list(range(6, 78, 4))
 VOCAB_ROWS = 154880 // 8
 # a dense layer's MLP at TP8, as expert-shaped slices
 DENSE_SLICES = 6
@@ -192,16 +188,18 @@ def test_config_reasons_on_gfx942(monkeypatch):
 
 # ---------------------------------------------------------------- model reasons
 def _fnuz_layers():
-    """GLM-5.3 as SGLang loads it on gfx942: FNUZ experts and absorbed W_UK / W_UV."""
-    from test_glm53_gfx942_spec import _layers
+    """GLM-5.3 as SGLang loads it on gfx942: FNUZ MLPs, absorbed W_UK / W_UV and the
+    index key cache its ROCm indexer keeps there."""
+    from test_glm53_gfx942_spec import _launch_layers
 
-    return _layers()
+    return _launch_layers()
 
 
 def _model_reasons():
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
     import sglang.srt.runtime_context as runtime_context
     from sglang.srt.layers.moe.utils import MoeRunnerBackend
-    from test_glm53_gfx942_spec import FNUZ, OCP, _absorbed, _moe
+    from test_glm53_gfx942_spec import FNUZ, OCP, _absorbed, _indexed, _moe
     from test_glm53_spec import GLM53, _dense_layer, _layer, _lp, _model
 
     weights = glm53.isa_module("weights")
@@ -224,20 +222,24 @@ def _model_reasons():
         ),
         mock.patch.object(weights, "head_weights", head),
         mock.patch.object(weights, "embedding", embedding),
+        mock.patch.object(
+            dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True
+        ),
     ):
         out = {"good": reasons(_fnuz_layers())}
-        # what gfx950 refuses on the layers SGLang runs here: an indexer other than
-        # the gfx950 fused one, a dense MLP the launches cannot slice, row-major
-        # projections, an indexer-less dense layer 1
+        # SGLang's index key cache out of the pages a launch shares
+        with mock.patch.object(
+            dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: False
+        ):
+            out["unpaged"] = reasons(_fnuz_layers())
+        # the layers that run their own indexer: a dense MLP a launch cannot slice,
+        # experts it cannot read, an index key cache it cannot share
         theirs = _fnuz_layers()
-        theirs[6] = _absorbed(
-            _layer(experts_dtype=torch.float16, shuffled=False, fused_indexer=False),
-            dtype=OCP,
-        )
-        theirs[1] = _absorbed(_dense_layer(indexer=True, inter=1600))
-        theirs[2] = _absorbed(_dense_layer(dtype=torch.float16))
+        theirs[1] = _indexed(_absorbed(_dense_layer(inter=1600, dtype=FNUZ)))
+        theirs[6] = _indexed(_absorbed(_layer(experts_dtype=OCP)))
+        _indexed(theirs[10], fp4_index_k=True)
         out["their_layers"] = reasons(theirs)
-        # the layers that launch: each tensor a launch cannot read is a reason
+        # the layers that reuse a top-k: each tensor a launch cannot read is a reason
         ours = _fnuz_layers()
         ours[3] = _moe(experts_dtype=OCP)
         ours[4] = _moe(shuffled=False)
@@ -259,7 +261,18 @@ def test_model_reasons_on_gfx942(monkeypatch):
     # this rank's LM head shard is checked; an embedding no launch can read is not
     # a refusal (the build logs it and keeps layer 0 on SGLang's embedding rows)
     assert r["asked"] == [["LM head", 8, 3]]
-    assert r["their_layers"] == []
+    # every layer is a launch: where a launch cannot share SGLang's index key cache
+    # or read a layer that runs its own indexer, the setup is refused
+    assert r["unpaged"] == [
+        "SGLang's index key cache is not in 64-token pages of 16 x 16 tiles (AITER's "
+        "preshuffled paged MQA is off)"
+    ]
+    assert r["their_layers"] == [
+        "layer 1: dense MLP: needs its 1600 intermediates a rank as at most 9 slices "
+        "of 256",
+        "layer 6: needs block-FP8, MXFP4 or bf16 experts, got torch.float8_e4m3fn",
+        "the indexer of layer 10: caches MXFP4 keys",
+    ]
     assert [x.split(":")[0] for x in r["our_layers"]] == [
         "layer 3",
         "layer 5",
@@ -317,15 +330,13 @@ def _built_on_gfx942(
     routed,
     kv_cache_dtype="fp8_e4m3",
     watchdog=300.0,
-    why=(),
     embed_why=(),
     positions=202752,
 ):
     """``glm53._build`` on the GLM-5.3 layer structure with stand-in weights and
-    runtimes, for the rows SGLang routes. ``why``: the reasons the layers that run
-    their own indexer cannot launch (none: every layer launches); ``embed_why``: the
-    reasons layer 0's launch cannot start from the step's tokens (none: it does);
-    ``positions``: the rotary tables' (the served context is 202752 tokens)."""
+    runtimes, for the rows SGLang routes. ``embed_why``: the reasons layer 0's launch
+    cannot start from the step's tokens (none: it does); ``positions``: the rotary
+    tables' (the served context is 202752 tokens)."""
     import sglang.srt.runtime_context as runtime_context
     from test_glm53_spec import _Lm
 
@@ -338,7 +349,7 @@ def _built_on_gfx942(
     model.model.layers = [
         SimpleNamespace(
             input_layernorm=norm,
-            self_attn=SimpleNamespace(indexer="indexer" if i in SGLANG else None),
+            self_attn=SimpleNamespace(indexer="indexer" if i in INDEXER else None),
             mlp=SimpleNamespace(**({"gate_up_proj": None} if i < 3 else {})),
         )
         for i in range(78)
@@ -349,7 +360,7 @@ def _built_on_gfx942(
         read.append(i)
         copies["router packed", i] = torch.zeros(1)
         return _BuildWeights(
-            index="table" if i in SGLANG else None,
+            index="table" if i in INDEXER else None,
             dense=DENSE_SLICES if i < 3 else 0,
         )
 
@@ -360,12 +371,11 @@ def _built_on_gfx942(
     emb = torch.zeros(VOCAB_ROWS, 1)
 
     def embed_reasons(model, tp, rank):
-        # asked only where every layer is a launch
         asked.append((tp, rank))
         return list(embed_why)
 
     def embedding(model, tp, rank):
-        if why or embed_why:
+        if embed_why:
             raise AssertionError("no launch reads the embedding in this build")
         return emb
 
@@ -394,7 +404,6 @@ def _built_on_gfx942(
                 lambda: SimpleNamespace(watchdog_timeout=watchdog),
             ),
             mock.patch.object(weights, "layer_weights", layer_weights),
-            mock.patch.object(admission, "indexer_reasons", lambda m, tp: list(why)),
             mock.patch.object(admission, "embed_reasons", embed_reasons),
             mock.patch.object(forward.logger, "warning", warning),
             mock.patch.object(forward.logger, "info", info),
@@ -415,7 +424,7 @@ def _built_on_gfx942(
     kind_of = {
         i: kind
         for kind, ids in admission.launch_kinds(
-            model.model.layers, sorted(built._layers), from_tokens=built.from_tokens
+            model.model.layers, from_tokens=built.from_tokens
         ).items()
         for i in ids
     }
@@ -464,16 +473,8 @@ def _built_on_gfx942(
     }
 
 
-# what keeps the layers that run their own indexer on SGLang's forward
-WHY = ("layer 6: its indexer caches MXFP4 keys",)
-
-
 def _decode_build():
     return _built_on_gfx942(range(1, 9))
-
-
-def _decode_build_without_the_indexer_layers():
-    return _built_on_gfx942(range(1, 9), why=WHY)
 
 
 # what keeps layer 0 a dense launch on SGLang's embedding rows
@@ -488,10 +489,6 @@ def _mtp_build():
     # MTP verify steps of 1 and 2 requests x 4 draft tokens, the bf16 MLA cache, the
     # fault test's watchdog
     return _built_on_gfx942((4, 8), kv_cache_dtype="auto", watchdog=20.0)
-
-
-def _mtp_build_without_the_indexer_layers():
-    return _built_on_gfx942((4, 8), kv_cache_dtype="auto", watchdog=20.0, why=WHY)
 
 
 def _two_row_build():
@@ -646,59 +643,12 @@ def test_the_gfx942_build_keeps_layer_0_on_the_embedding_rows_when_it_cannot_rea
     assert r["past_8_rows"] == "the model's forward"
 
 
-def test_the_gfx942_build_keeps_the_indexer_layers_on_sglang_when_they_cannot_launch(
-    monkeypatch,
-):
-    r = _on_gfx942(monkeypatch, "_decode_build_without_the_indexer_layers")
-    assert r["forward"] and r["widths"] == [2, 4, 8] and r["max_rows"] == 8
-    assert r["launched"] == LAUNCHED and len(LAUNCHED) == 57
-    # the reasons are logged, not a refusal
-    assert r["warned"] == [
-        "monokernel glm53_hip: on gfx942 the 21 layers that run their own indexer run "
-        "SGLang's layer forward: layer 6: its indexer caches MXFP4 keys"
-    ]
-    assert r["said"][0] == (
-        "monokernel glm53_hip: on gfx942 the 57 layers that reuse the previous "
-        "layer's top-k and the tail run as launches; the other 21 layers run "
-        "SGLang's layer forward"
-    )
-    # only their weights are read and copied; one rotary table for them
-    assert r["read"] == LAUNCHED and r["tables"] == [57] and r["copies"] == 57
-    # no layer starts from the step's tokens: the embedding is not asked about
-    assert not r["from_tokens"] and r["embed_asked"] == []
-    assert not r["layer_0_reads_embedding"]
-    # per width: one runtime for the 57 layers and the tail's; no kind with an indexer
-    assert r["kinds"] == ["shared"]
-    assert r["runtimes"] == [f"{w} {k}" for w in (2, 4, 8) for k in ("head", "shared")]
-    for w in (2, 4, 8):
-        assert r["keys"][f"{w} shared"] == {"rows": w, **SHARED_KEY}
-        assert r["keys"][f"{w} head"] == {
-            **r["keys"][f"{w} shared"],
-            "launches_per_step": 1,
-            "kv_fp8": False,
-            "head": True,
-            "vocab_rows": VOCAB_ROWS,
-        }
-        assert r["ordinals"][f"{w} shared"] == list(range(57)) and r["ops"][str(w)]
-        assert r["xin"][str(w)] == [w, 6144]
-        # a step's first launch is layer 3's: its runtime waits up to half the
-        # watchdog for the ranks' hosts; the tail keeps the framework's deadline
-        assert r["deadlines"][f"{w} shared"] == 150.0
-        assert r["deadlines"][f"{w} head"] == 60.0
-    assert r["tails"] and r["compiled"] == [1]
-    assert r["past_8_rows"] == "the model's forward"
-
-
 def test_the_gfx942_build_takes_the_widths_the_server_routes(monkeypatch):
     r = _on_gfx942(monkeypatch, "_mtp_build")
     assert r["widths"] == [4, 8] and r["launched"] == list(range(78))
     for kind in ("dense", "index", "shared"):
         assert r["keys"][f"4 {kind}"]["kv_fp8"] is False
     # the fault test's 20 s watchdog: half of it is the framework's deadline already
-    assert set(r["deadlines"].values()) == {10.0}
-    r = _on_gfx942(monkeypatch, "_mtp_build_without_the_indexer_layers")
-    assert r["widths"] == [4, 8] and r["launched"] == LAUNCHED
-    assert r["keys"]["4 shared"]["kv_fp8"] is False
     assert set(r["deadlines"].values()) == {10.0}
     r = _on_gfx942(monkeypatch, "_two_row_build")
     assert r["widths"] == [2] and r["max_rows"] == 2

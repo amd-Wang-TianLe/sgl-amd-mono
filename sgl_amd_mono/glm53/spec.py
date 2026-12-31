@@ -29,15 +29,13 @@ one bf16 rotary table (not on gfx942 where the rotary's own tables are bf16: tho
 it reads in place), and the dense layers' MLPs as expert-shaped slices.
 
 On gfx942 (MI300X) the launches run at TP8 on the FP8 checkpoint and up to 8 rows
-(``gfx942/admission.py``, ``gfx942/forward.py``). Every layer is a launch where a
-launch can share SGLang's index key cache: a step is the 78 launches, layer 0 from
-the step's tokens as above, and the tail. Where layer 0's launch cannot read the
-embedding it is a dense launch on the rows of SGLang's embedding, and where a launch
-cannot share the cache the 57 MoE layers that reuse the previous layer's top-k and
-the tail are launches and every other layer runs SGLang's layer forward. There a
-step's first launch is a dense layer's, or a layer's that reuses a top-k, and the
-runtime of that kind takes the first launch's long deadline for all its launches
-(the three dense layers', or the 57 layers').
+(``gfx942/admission.py``, ``gfx942/forward.py``). Every layer is a launch there
+too, on the index key cache SGLang's indexer keeps (a setup where a launch cannot
+share it is refused): a step is the 78 launches, layer 0 from the step's tokens as
+above, and the tail. Where layer 0's launch cannot read the embedding it is a dense
+launch on the rows of SGLang's embedding. There a step's first launch is a dense
+layer's, and the runtime of that kind takes the first launch's long deadline for
+all its launches (the three dense layers').
 """
 
 from __future__ import annotations
@@ -196,6 +194,7 @@ SGLANG_READS = {
         "widths",
         "deadline_s",
         "copies",
+        "state",
     ),
     "srt/runtime_context.py": (
         "get_device",
