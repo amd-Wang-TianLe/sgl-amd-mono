@@ -273,7 +273,9 @@ SGLANG_READS = {
 # activations, as gfx950's (``gfx942/kernel.py``). So a gfx942 KDA launch's streams
 # and FFN input rows stay much closer to SGLang's than gfx950's, and gfx942 holds
 # them to bounds of its own on top of the ones below (``gfx942/admission.py``:
-# ``BOUNDS``); gfx950 states no such table and has none of its own.
+# ``BOUNDS``): the FFN input rows of the step, and the streams on the rows the
+# launch routes to the same 8 experts as SGLang's layer routes its own
+# (``streams_same_route``). gfx950 states no such table and has none of its own.
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
