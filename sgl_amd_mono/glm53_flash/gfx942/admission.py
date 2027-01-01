@@ -96,11 +96,20 @@ CHECK_VERIFY = True
 # holds every ISA to. What an expert reads as FP8 these launches quantize as SGLang
 # does, so the streams a KDA launch writes and the FFN input rows it routes stay far
 # closer to SGLang's than the bound every ISA's streams are held to allows (a cosine,
-# set where gfx950's kernel quantizes otherwise). Each is 3x the largest relative
-# distance this check measured in serving on MI300X (as the dense bounds are of
-# theirs), rounded up to two digits
+# set where gfx950's kernel quantizes otherwise). The streams are held to their bound
+# on the rows the launch routes to the same 8 experts as SGLang's layer routes its
+# own FFN input rows to (``streams_same_route``: the largest relative distance of
+# such a row; a step without such a row has no row to hold, and its value is not a
+# number, which is past the bound). One expert of a row's 8 swapped moves that row's
+# FFN output by the expert's share of it, so a whole step's distance
+# (``kda.streams.rel``, reported) also measures the rows SGLang's own layer routed
+# elsewhere on its own input: it has no bound here, and what a launch routes
+# elsewhere on its own input that one bf16 step of one logit does not explain is
+# held to none (``kda.route_same_input_unexplained.max_abs``). Each bound is 3x the
+# largest relative distance this check measured in serving on MI300X (as the dense
+# bounds are of theirs), rounded up to two digits
 BOUNDS = {
-    "kda.streams.rel": 0.23,
+    "kda.streams_same_route.rel": 0.12,
     "kda.mlp_in.rel": 9.5e-3,
 }
 # the launches' server args. No gfx942 launch reads the MLA cache (the sparse-attention

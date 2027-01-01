@@ -332,11 +332,12 @@ def _built_on_gfx942(
     watchdog=300.0,
     embed_why=(),
     positions=202752,
+    tp_rank=0,
 ):
     """``glm53._build`` on the GLM-5.3 layer structure with stand-in weights and
     runtimes, for the rows SGLang routes. ``embed_why``: the reasons layer 0's launch
     cannot start from the step's tokens (none: it does); ``positions``: the rotary
-    tables' (the served context is 202752 tokens)."""
+    tables' (the served context is 202752 tokens); ``tp_rank``: this rank of the 8."""
     import sglang.srt.runtime_context as runtime_context
     from test_glm53_spec import _Lm
 
@@ -354,7 +355,7 @@ def _built_on_gfx942(
         )
         for i in range(78)
     ]
-    read, tables, ops, heads, asked = [], [], [], [], []
+    read, tables, ops, heads, asked, embedded = [], [], [], [], [], []
 
     def layer_weights(layer, i, tp, copies):
         read.append(i)
@@ -364,9 +365,12 @@ def _built_on_gfx942(
             dense=DENSE_SLICES if i < 3 else 0,
         )
 
+    # two tables, so that a build that swaps them shows
+    cos, sin = torch.zeros(positions, 1), torch.ones(positions, 1)
+
     def rope_tables(layers, copies):
         tables.append(len(layers))
-        return (torch.zeros(positions, 1),) * 2
+        return cos, sin
 
     emb = torch.zeros(VOCAB_ROWS, 1)
 
@@ -377,6 +381,7 @@ def _built_on_gfx942(
     def embedding(model, tp, rank):
         if embed_why:
             raise AssertionError("no launch reads the embedding in this build")
+        embedded.append((tp, rank))
         return emb
 
     head = SimpleNamespace(w_head=torch.zeros(VOCAB_ROWS, 1))
@@ -384,7 +389,7 @@ def _built_on_gfx942(
     deadline = min(60.0, 0.5 * watchdog)
     ctx = SimpleNamespace(widths=tuple(routed), deadline_s=deadline, copies={})
     parallel = SimpleNamespace(
-        tp_size=8, tp_rank=0, tp_group=SimpleNamespace(cpu_group=None)
+        tp_size=8, tp_rank=tp_rank, tp_group=SimpleNamespace(cpu_group=None)
     )
     context = SimpleNamespace(context_len=202752)
     warning, info = mock.Mock(), mock.Mock()
@@ -433,6 +438,9 @@ def _built_on_gfx942(
         "embed_asked": asked,
         # layer 0 reads this rank's embedding rows where a layer reads its router
         "layer_0_reads_embedding": built._layers[min(built._layers)].w.w_r is emb,
+        "embedded": embedded,
+        # the launches take the rotary tables as the build read them: cos, then sin
+        "tables_in_order": built.cos is cos and built.sin is sin,
         "routers": sorted({str(L.w.w_r) for i, L in built._layers.items() if i != 0}),
         "said": [c.args[0] % c.args[1:] for c in info.call_args_list],
         "warned": [c.args[0] % c.args[1:] for c in warning.call_args_list],
@@ -502,6 +510,10 @@ def _build_on_a_short_rotary_table():
     except ValueError as refused:
         return str(refused)
     return None
+
+
+def _decode_build_at_rank_5():
+    return _built_on_gfx942(range(1, 9), tp_rank=5)
 
 
 SHARED_KEY = {
@@ -667,6 +679,20 @@ def test_the_gfx942_build_refuses_a_rotary_table_shorter_than_the_context(monkey
         "GLM-5.3 monokernel: the rotary table holds 202751 positions, the server's "
         "context is 202752"
     )
+
+
+def test_the_gfx942_build_reads_this_rank_s_embedding_and_the_tables_in_order(
+    monkeypatch,
+):
+    # rank 5 of the 8: whether layer 0's launch can read the embedding is asked at
+    # this rank, and the rows it reads are this rank's, not rank 0's
+    r = _on_gfx942(monkeypatch, "_decode_build_at_rank_5")
+    assert r["from_tokens"] and r["layer_0_reads_embedding"]
+    assert r["embed_asked"] == [[8, 5]] == r["embedded"]
+    # the launches rotate with the cosines, then the sines
+    assert r["tables_in_order"]
+    # every rank compiles every width's runtimes once, from its own share on
+    assert r["widths"] == [2, 4, 8] and r["compiled"] == [1]
 
 
 # ------------------------------------------------------ the caches a launch binds

@@ -199,7 +199,7 @@ indexer on gfx942 is not the gfx950 fused one. What each bound stands on there:
 The `nextn.*` and `draft.*` bounds of `spec.NUMERICS` are gfx950's alone: on gfx942 the draft runs SGLang's forward.
 
 The kernel checks' column is one run of `test/kernels/test_glm53_gfx942_kernels.py` on 8 x MI300X (TP8, random
-weights, 2026-12-29): each number is the worst of that run's checks at 2, 4, 8, 12 and 16 rows. What a cell dates is
+weights, 2026-12-31): each number is the worst of that run's checks at 2, 4, 8, 12 and 16 rows. What a cell dates is
 from an earlier build on 2 GPUs, a TP8 shard each.
 
 The serving check's column is the server test's check mode (`TestMonokernelCheck` in

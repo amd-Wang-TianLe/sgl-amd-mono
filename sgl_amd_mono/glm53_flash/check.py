@@ -31,7 +31,10 @@ MLP or MoE is called with (``mlp_in``), and, of a MoE, the experts the launch
 routes each row to against the ones SGLang's router picks (``route``): one expert
 of a row's 8 swapped moves the row's FFN output by that expert's share of it, where
 the same 8 leave what the two sides' FP8 activations make of the difference in
-their input rows. SGLang's layer routes its own FFN input rows, which are not the
+their input rows. So the written streams are also reported on the rows routed to
+the same 8 alone (``streams_same_route``: the largest relative distance of such a
+row, not a number in a step without one), which is what an ISA's own bound of the
+streams holds. SGLang's layer routes its own FFN input rows, which are not the
 launch's to the bit, so ``route`` cannot tell a launch that routes by another rule
 from one that routes other rows. A third value does: ``route_same_input``, the
 launch's experts against what SGLang's own gate and top-k give for the LAUNCH's FFN
@@ -793,15 +796,19 @@ def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
 
 # the outputs each kind's check reports (``<kind>.<output>.<metric>``); a verify
 # step's KDA state: the verify scratch (``inter_rec``, ``inter_conv``) and how far
-# the launch moved the committed state (``committed``, which must be 0); of a MoE's
-# routing of the launch's own FFN input rows, the most of SGLang's 8 experts a row
-# leaves out (``route_same_input_missed``) and the most it leaves out that one bf16
-# step of one logit does not explain (``route_same_input_unexplained``, which must
-# be 0, and is not a number where SGLang's router gives no answer or whether such a
-# step explains a row cannot be told)
+# the launch moved the committed state (``committed``, which must be 0); of a verify
+# step's MoE layer, the largest relative distance of the written streams of a row
+# the launch routed to the same 8 experts as SGLang's layer routed its own
+# (``streams_same_route``: not a number where no row of the step is routed so); of
+# a MoE's routing of the launch's own FFN input rows, the most of SGLang's 8 experts
+# a row leaves out (``route_same_input_missed``) and the most it leaves out that one
+# bf16 step of one logit does not explain (``route_same_input_unexplained``, which
+# must be 0, and is not a number where SGLang's router gives no answer or whether
+# such a step explains a row cannot be told)
 REPORTED = {
     "kda": (
         "streams",
+        "streams_same_route",
         "conv",
         "state",
         "inter_rec",
@@ -825,6 +832,8 @@ REPORTED = {
     ),
     "dsa": (
         "streams",
+        # of a verify step's MoE layer, as a KDA layer's; no ISA's check reaches it yet
+        "streams_same_route",
         "kv",
         "index",
         "tail_k",
@@ -1057,6 +1066,21 @@ def compare(
         # against SGLang's layer's own picks, made on ITS FFN input rows
         outputs["route"], rows = _route(mine, ref["route"])
         more.update(rows)
+        # the written streams of the rows routed to the same 8 experts as SGLang's
+        # layer routed them to: the largest of those rows' distances. A row routed
+        # elsewhere is moved by the expert it lost, and is left to the step's own
+        # distance. A step without a row routed alike has no row to hold: its value
+        # is not a number, which is past a bound, so that the bound is not skipped
+        # in silence
+        alike = [
+            distance
+            for distance, missed in zip(
+                _by_row(streams, ref["streams"], S), rows["route.missed"]
+            )
+            if missed == 0
+        ]
+        far = _worst(alike) if alike else float("nan")
+        outputs["streams_same_route"] = {"rel": far}
         if ref.get("route_logits") is not None:
             more["route.gap89"] = _gap89(L, ref["route_logits"])[0]
     if answer is not None:
