@@ -356,6 +356,7 @@ def test_nightly_covers_all_active_served_agentx_models():
     assert weekly_models == nightly_models | {
         "glm52_mxfp4",
         "glm53_flash_mi300x",
+        "glm53_mi300x",
         "glm53_mxfp4_tp2",
         "minimax_m31",
         "muse_spark",
